@@ -10,6 +10,7 @@
 
 import inspect
 import unittest
+from unittest import mock
 
 
 class TestZhihuWorkflowDomOnly(unittest.TestCase):
@@ -111,7 +112,8 @@ class TestMaterialLikesGate(unittest.TestCase):
         # single 路径（extract_content）必须应用同一门槛并重新选题
         src = inspect.getsource(self.wf.extract_content)
         self.assertIn("_material_likes_pass", src)
-        self.assertIn("MATERIAL_MIN_LIKES", src)
+        self.assertIn("likes_limit = self._adaptive_min_likes(attempt)", src)
+        self.assertIn("MATERIAL_MIN_LIKES", inspect.getsource(self.wf._adaptive_min_likes))
         self.assertIn("重新选题", src)
         # 串行路径：DOM 成功 return 之前判定（并行分支的门槛判定在
         # _extract_auto_parallel 内，由 TestParallelExtract 覆盖）
@@ -211,7 +213,7 @@ class TestParallelExtract(unittest.TestCase):
         # auto 模式走并行批；manual/custom/fast_mode 保留原串行路径
         src = inspect.getsource(self.wf.extract_content)
         self.assertIn("parallel_enabled", src)
-        self.assertIn('QUESTION_SELECT_MODE == "auto"', src)
+        self.assertIn('not fast_mode and self._parallel_selection_enabled()', src)
         self.assertIn("_extract_auto_parallel(browser, attempted,", src)
         self.assertIn("attempt=attempt", src)
         self.assertIn("MAX_TOPIC_RETRY", src)
@@ -451,12 +453,17 @@ class TestZhihuWorkflowSemantics(unittest.TestCase):
         self.assertIn("return title, answer, footer, final_url", src)
 
     def test_run_single_uses_extracted_url_not_initial(self):
-        # ★ 回归：run_single 的发布 URL 必须来自 extract_content 的
-        #   最终返回值，而不是首次 select_topic 的 URL（重选题场景）。
         from workflows.base import WorkflowBase
-        src = inspect.getsource(WorkflowBase.run_single)
-        self.assertIn(
-            "title, answer, _footer, url = self.extract_content()", src)
+        workflow = WorkflowBase()
+        with mock.patch.multiple(
+            workflow, select_topic=mock.Mock(return_value="initial"),
+            extract_content=mock.Mock(return_value=("题", "素材", {}, "final")),
+            maybe_checkin_interact=mock.Mock(), generate_story_with_retry=mock.Mock(return_value=("稿件", True)),
+            save_story_file=mock.Mock(return_value="draft.md"), publish=mock.Mock(),
+        ), mock.patch("core.feedback_loop.record_story_published"):
+            self.assertTrue(workflow.run_single())
+            workflow.select_topic.assert_called_once()
+            workflow.publish.assert_called_once_with("稿件", "题", "final", "draft.md")
 
     def test_run_single_saves_draft_before_pass_decision(self):
         # ★ 回归：故事在「判定是否达标」前就落盘 + on_story 回调。

@@ -69,6 +69,7 @@ class ZhihuWorkflow(WorkflowBase):
 
         browser = self._browser()
         self._require_login(browser)
+        self.last_topic_meta = {}
 
         # 自选问题：跳过选题环节，直接进入给定问题的提取
         if QUESTION_SOURCE == "custom":
@@ -101,6 +102,16 @@ class ZhihuWorkflow(WorkflowBase):
         if QUESTION_SOURCE == "invited":
             return ZHIHU_INVITED_URL
         return ZHIHU_RECOMMEND_URL
+
+    @staticmethod
+    def _parallel_selection_enabled():
+        from config.story import QUESTION_SELECT_MODE, QUESTION_SOURCE
+        return QUESTION_SELECT_MODE == "auto" and QUESTION_SOURCE != "custom"
+
+    def _classic_material(self):
+        if self._parallel_selection_enabled():
+            return self.extract_content()
+        return super()._classic_material()
 
     def _scan_recommend(self, browser, url=None, retries=2):
         """DOM 扫描候选页：卡片解析（含热度标签）→ 评分。
@@ -194,9 +205,8 @@ class ZhihuWorkflow(WorkflowBase):
         两种候选页信号不同，自适应：
           - 创作中心推荐页：关注/回答（followers/answers）
           - 首页推荐流：赞/评论（likes/comments）
-        含义一致——互动越强越优先。随后叠加三个乘数（都只打折、不排除，
-        任何一步取不到数据/开关关闭都恒等于 1.0，不改变原打分行为）：
-          1. 题材口碑 feedback_loop.topic_genre_multiplier（读者数据学出来的）；
+        互动越强越优先。随后叠加三个乘数，只调整顺序：
+          1. 同龄赞同的题型、题材先验，样本不足时沿用历史题材口碑；
           2. 题型先验 detectors.topic_type_multiplier（2026-09-23 复盘：命题作文/
              微小说类流量池小得多——实测阅读/天中位 2.0 vs 求推荐 13.4、
              观点/讨论 28.5，写进去等于把当天配额丢进没人走的巷子）；
@@ -210,16 +220,9 @@ class ZhihuWorkflow(WorkflowBase):
             score *= 2
         if q.get("title"):
             try:
-                from config.story import (TOPIC_GENRE_PRIOR_ENABLE,
-                                          TOPIC_GENRE_PRIOR_WEIGHT,
-                                          TOPIC_GENRE_BOOST_MIN,
-                                          TOPIC_GENRE_BOOST_MAX)
-                if TOPIC_GENRE_PRIOR_ENABLE:
-                    from core.feedback_loop import topic_genre_multiplier
-                    score *= topic_genre_multiplier(
-                        q["title"], weight=TOPIC_GENRE_PRIOR_WEIGHT,
-                        min_boost=TOPIC_GENRE_BOOST_MIN,
-                        max_boost=TOPIC_GENRE_BOOST_MAX)
+                from core.feedback_loop import topic_like_multiplier, topic_genre_multiplier
+                prior = topic_like_multiplier(q["title"])
+                score *= prior if prior is not None else topic_genre_multiplier(q["title"])
             except Exception:
                 pass
             try:
@@ -289,7 +292,7 @@ class ZhihuWorkflow(WorkflowBase):
             best = self._pick_best(all_qs, hot_qs, normal_qs, avoid)
 
         if best is None:
-            tried = (f"，已尝试 {len(avoid)} 个候选均不满足要求"
+            tried = (f"，{len(avoid)} 题在历史或本轮排除集"
                      if avoid else "")
             raise RuntimeError(
                 "推荐页扫描多屏均未发现故事类问题（关键词白名单无"
@@ -312,19 +315,18 @@ class ZhihuWorkflow(WorkflowBase):
 
         log.info("")
         log.info(f"✓ 最终选择：{best['title'][:50]}...")
-        # 选题信号留痕（2026-09-23 复盘补的可观测性）：题目侧的流量信号只在
-        # 这一刻拿得到（卡片上有 关注/回答/评分/飙升标记），发布时随台账落盘后，
-        # 复盘就能把「内容不行」与「题目本来就没人看」分开——本期复盘正是因为
-        # 缺这个字段，只能按题型粗分（题型之间的阅读/天差了 13 倍）。
-        self.last_topic_meta = {
-            "q_score": round(float(best.get("score") or 0), 1),
-            "q_followers": best.get("followers"),
-            "q_answers": best.get("answers"),
-            "q_likes": best.get("likes"),
-            "q_hot": bool(best.get("is_hot")),
-        }
+        self._remember_topic(best)
         browser.open_question(best["href"])
         return best["href"]
+
+    def _remember_topic(self, question):
+        self.last_topic_meta = {
+            "q_score": round(float(question.get("score") or 0), 1),
+            "q_followers": question.get("followers"),
+            "q_answers": question.get("answers"),
+            "q_likes": question.get("likes"),
+            "q_hot": bool(question.get("is_hot")),
+        }
 
     def _select_manual(self, browser, avoid=None):
         """手动选题：DOM 解析供参考，输入编号进入（无需鼠标）。
@@ -414,7 +416,7 @@ class ZhihuWorkflow(WorkflowBase):
                     candidates.append(q)
 
         if not candidates:
-            tried = (f"，已尝试 {len(avoid)} 个候选均不满足要求"
+            tried = (f"，{len(avoid)} 题在历史或本轮排除集"
                      if avoid else "")
             raise RuntimeError(
                 "推荐页扫描多屏均未发现故事类问题（关键词白名单无"
@@ -637,13 +639,14 @@ class ZhihuWorkflow(WorkflowBase):
         if not QUESTION_AI_SCREEN:
             return None
         try:
+            from core.feedback_loop import topic_like_multiplier
             from story_scoring import screen_question_pool
             cands = [{"index": i + 1,
                       "title": r["q"]["title"],
                       "answer": r.get("answer") or "",
                       "_raw": r}
                      for i, r in enumerate(good)]
-            picked = screen_question_pool(cands, keep_best_only=False)
+            picked = screen_question_pool(cands, topic_preference=topic_like_multiplier)
             if not picked:
                 # 空列表 = LLM 成功判定全部 keep=false（不适合写故事）。
                 # 失败时 screen_question_pool 原样返回非空的 cands，不会到这里。
@@ -711,7 +714,7 @@ class ZhihuWorkflow(WorkflowBase):
 
         good.sort(key=lambda r: (r.get("footer") or {}).get("likes") or 0,
                   reverse=True)
-        # 大模型筛选：排除不适合写故事的候选后，挑最适合的 1 个（API 模式）
+        # 模型筛掉不适合写故事的候选，再用真实反馈区分相近题目。
         best = self._ai_pick_best(good)
         if best is _AI_SCREEN_REJECT_ALL:
             # 大模型判定这批候选全部不适合写故事 → 整批重新选题，绝不
@@ -719,6 +722,7 @@ class ZhihuWorkflow(WorkflowBase):
             log.warning("  大模型判定本批候选均不适合写故事，整批重新选题")
             return None, gate_reject_count
         best = best or good[0]
+        self._remember_topic(best["q"])
         footer = best.get("footer") or {}
         final_url = (normalize_question_url(best["q"]["href"])
                      or best["q"]["href"])
@@ -743,7 +747,6 @@ class ZhihuWorkflow(WorkflowBase):
             MIN_ANSWER_LENGTH,
             ENABLE_DOM_ANSWER_EXTRACTION,
             MAX_TOPIC_RETRY,
-            QUESTION_SELECT_MODE, QUESTION_SOURCE,
         )
         from applications.zhihu_story.browser_adapter import (
             normalize_question_url)
@@ -760,9 +763,14 @@ class ZhihuWorkflow(WorkflowBase):
         # 全自动选题：一批并行提取候选，取点赞最高的合格者——串行试错
         # 改为整批并行，失败原因不阻塞其他候选（manual/custom/fast_mode
         # 走下方原串行路径，行为不变）
-        parallel_enabled = (not fast_mode
-                            and QUESTION_SELECT_MODE == "auto"
-                            and QUESTION_SOURCE != "custom")
+        parallel_enabled = not fast_mode and self._parallel_selection_enabled()
+        if parallel_enabled:
+            from core import topic_ledger
+            self._require_login(browser)
+            self.last_topic_meta = {}
+            attempted.update(topic_ledger.load_seen_urls())
+            if attempted:
+                log.info("  跨轮去重：%d 题历史草稿或已答记录加入排除集", len(attempted))
 
         for attempt in range(MAX_TOPIC_RETRY + 1):
             if parallel_enabled:

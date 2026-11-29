@@ -16,6 +16,7 @@
 
 import json
 import logging
+import math
 import re
 
 from core.story_text import parse_score_json, strip_json_fences, extract_json_block
@@ -123,13 +124,16 @@ def _web_llm_generate(prompt, what="请求", *, reuse_session=True):
         return None
 
 
-def screen_question_pool(candidates, keep_best_only=False):
+def screen_question_pool(candidates, keep_best_only=False, *, topic_preference=None):
     """大模型筛选「问题+回答」候选池（硬性规则过滤后调用）。
 
     candidates: [{index, title, answer}]
     用 QUESTION_SCREEN_PROMPT 一次判定：排除不适合写故事/小说的，
     并按故事潜力排序。返回过滤后的候选列表（保序：合适的在前，
     best 置顶）；LLM 不可用/失败时原样返回（不阻断流程）。
+
+    topic_preference: 可选 callback(title) -> 数值或 None。仅在模型评分
+        与当前第一名相差不超过 1 分时用于打破近似平局，不增加模型调用。
 
     通道：API 模式走服务商 API；Web 模式走网页版大模型（同一结果）。
     """
@@ -174,36 +178,72 @@ def screen_question_pool(candidates, keep_best_only=False):
 
     try:
         data = extract_json_block(reply)
-        if not data:
-            log.warning("问题池筛选返回无法解析（沿用原候选）")
-            return candidates
-        items = {int(it.get("index")): it for it in data.get("items", [])}
-    except Exception as exc:
-        log.warning("问题池筛选解析异常：%s（沿用原候选）", exc)
+        if not isinstance(data, dict):
+            raise ValueError("返回无法解析")
+        raw_items = data.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValueError("缺少候选结论")
+        by_index = {int(candidate["index"]): candidate for candidate in candidates}
+        if len(by_index) != len(candidates):
+            raise ValueError("输入候选索引重复")
+        items = {}
+        for item in raw_items:
+            raw_index = item.get("index") if isinstance(item, dict) else None
+            if type(raw_index) is not int and not (isinstance(raw_index, str) and raw_index.isdecimal()):
+                raise ValueError("返回索引无效")
+            index = int(raw_index)
+            if index not in by_index or index in items or not isinstance(item.get("keep"), bool):
+                raise ValueError("返回索引或保留结论无效")
+            items[index] = item
+
+        kept = [dict(items[index], candidate=candidate) for index, candidate in by_index.items()
+                if index in items and items[index]["keep"]]
+        # 兼容只返回保留项的旧协议。整批否决需要每个候选都有明确结论。
+        if not kept and len(items) != len(by_index):
+            raise ValueError("整批否决缺少候选结论")
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        log.warning("问题池筛选解析失败：%s（沿用原候选）", exc)
         return candidates
 
-    kept = []
-    dropped = 0
-    for c in candidates:
-        it = items.get(int(c.get("index") or -1)) or {}
-        if it.get("keep"):
-            it = dict(it)
-            it["candidate"] = c
-            kept.append(it)
-        else:
-            dropped += 1
-    kept.sort(key=lambda it: int(it.get("score") or 0), reverse=True)
+    def _score(item):
+        value = item.get("score", 0)
+        try:
+            score = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        return score if math.isfinite(score) else 0.0
+
+    kept.sort(key=_score, reverse=True)
     best_index = data.get("best_index")
     if best_index is not None and kept:
-        keep_idx = int(best_index)
-        pos = next((i for i, it in enumerate(kept) if int(it["candidate"]["index"]) == keep_idx), None)
+        try:
+            keep_idx = int(best_index)
+        except (TypeError, ValueError):
+            keep_idx = None
+        pos = next((i for i, it in enumerate(kept)
+                    if int(it["candidate"]["index"]) == keep_idx), None)
         if pos and pos > 0:
             kept.insert(0, kept.pop(pos))
 
+    if topic_preference is not None and len(kept) > 1:
+        winner_score = _score(kept[0])
+        chosen, highest = kept[0], None
+        for item in kept:
+            if abs(_score(item) - winner_score) > 1:
+                continue
+            value = topic_preference(item["candidate"].get("title") or "")
+            if isinstance(value, (int, float)) and math.isfinite(value) and (highest is None or value > highest):
+                chosen, highest = item, value
+        if chosen is not kept[0]:
+            log.info("同龄赞同反馈改选 #%s（模型首选 #%s）",
+                     chosen["candidate"]["index"], kept[0]["candidate"]["index"])
+            kept.insert(0, kept.pop(kept.index(chosen)))
+
     result = [it["candidate"] for it in kept]
+    dropped = len(candidates) - len(result)
     log.info("问题池筛选：%d → 保留 %d（排除 %d）%s",
              len(candidates), len(result), dropped,
-             (f"，最佳 #{best_index}") if best_index is not None and best_index != -1 else "")
+             f"，首选 #{result[0]['index']}" if result else "")
     if keep_best_only and result:
         return [result[0]]
     return result

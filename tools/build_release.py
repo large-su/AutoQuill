@@ -123,7 +123,8 @@ def sync_release_metadata():
 def main():
     skip_test = "--skip-test" in sys.argv
     skip_build = "--skip-build" in sys.argv
-    if "--local" in sys.argv:
+    local = "--local" in sys.argv
+    if local:
         print("本地验证构建：包含当前工作区修改，不执行发布、不要求 main/干净工作区。")
     else:
         gate()
@@ -139,7 +140,7 @@ def main():
 
     print("\n--- PyInstaller 构建 ---")
     _run([sys.executable, "-m", "PyInstaller", "installer/AutoQuill.spec", "--noconfirm"])
-    write_build_info()
+    write_build_info(local=local)
 
     print("\n--- Inno Setup 安装包 ---")
     if not ISCC.exists():
@@ -218,14 +219,16 @@ def write_install_helper(exe=None):
     return helper
 
 
-def write_build_info():
+def write_build_info(*, local=False):
     """Installer and worker verify this against the new service's actual VERSION."""
     dest = DIST / "_internal" / "build_info.json"
     dest.parent.mkdir(parents=True, exist_ok=True)
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(ROOT),
                             capture_output=True, text=True, check=True).stdout.strip()
-    dest.write_text(json.dumps({"version": version(), "source_commit": commit}, indent=2),
-                    encoding="utf-8")
+    manifest = {"version": version(), "source_commit": None if local else commit}
+    if local:
+        manifest["base_commit"] = commit
+    dest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

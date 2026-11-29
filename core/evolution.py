@@ -83,8 +83,8 @@ def content_fingerprint(html):
     plain = re.sub(r'[\s\u200b-\u200d\ufeff]+', '', ''.join(parser.parts))
     return 'text-v1:' + _sha(plain.encode('utf-8')) if plain else None
 
-def _load():
-    p = _path()
+def _load(state_path=None):
+    p = _path() if state_path is None else state_path
     if not p.exists():
         return (_blank(), [])
     try:
@@ -767,6 +767,35 @@ def _window_observation(observations, horizon, metric):
     return min(candidates, key=lambda o: (
         o['age_days'] - horizon, o.get('source') != 'fresh',
         -datetime.fromisoformat(o['observed_at'].replace('Z', '+00:00')).timestamp()))
+
+
+def topic_like_samples(state_path, *, since, as_of, horizon):
+    """Return one measured like count per published work in the age window."""
+    data, _ = _load(state_path)
+    if data is None:
+        return []
+    samples = []
+    for article in data['articles'].values():
+        title = str(article.get('title') or '').strip()
+        published = _date(article.get('publish_date'))
+        if not title or published is None or not since <= published <= as_of:
+            continue
+        observations = []
+        for observation in article.get('observations', []):
+            if observation.get('source') != 'fresh':
+                continue
+            stamp = release_windows.timestamp(observation.get('observed_at'))
+            if stamp is None or stamp.date() > as_of:
+                continue
+            age = (stamp.date() - published).days
+            if horizon <= age <= horizon + 3:
+                observations.append(dict(observation, age_days=age,
+                                         observed_at=stamp.isoformat(),
+                                         likes=_number(observation.get('likes'))))
+        selected = _window_observation(observations, horizon, 'likes')
+        if selected is not None:
+            samples.append((title, selected['likes']))
+    return samples
 
 
 def _feedback_statistics(articles, horizon, metric):

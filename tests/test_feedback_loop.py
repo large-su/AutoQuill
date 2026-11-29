@@ -7,6 +7,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+from datetime import date
 from unittest import mock
 
 import core.feedback_loop as fb
@@ -25,6 +26,10 @@ class FeedbackLoopTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.perf = pathlib.Path(self.tmp.name) / "story_performance.jsonl"
         self.ledger = pathlib.Path(self.tmp.name) / "published_topics.jsonl"
+        self.state = pathlib.Path(self.tmp.name) / "data" / "state" / "evolution.json"
+        data_root = mock.patch.object(fb.paths, "DATA_ROOT", self.tmp.name)
+        data_root.start()
+        self.addCleanup(data_root.stop)
         self._p1 = mock.patch.object(fb, "_perf_path",
                                      lambda: self.perf)
         self._p2 = mock.patch.object(tl, "_ledger_path",
@@ -54,6 +59,55 @@ class FeedbackLoopTest(unittest.TestCase):
         with open(self.perf, "w", encoding="utf-8") as f:
             for r in recs:
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    def _write_evolution(self, articles):
+        self.state.parent.mkdir(parents=True, exist_ok=True)
+        self.state.write_text(json.dumps({"articles": {
+            aid: dict(aid=aid, title=title, publish_date=published, observations=observations)
+            for aid, title, published, observations in articles
+        }}), encoding="utf-8")
+
+    def test_topic_samples_use_same_age_real_votes_known_at_cutoff(self):
+        from core.evolution import topic_like_samples
+
+        self._write_evolution([
+            ("1", "甜文故事", "2026-11-01", [
+                {"source": "fresh", "observed_at": "2026-11-07", "likes": 2},
+                {"source": "fresh", "observed_at": "2026-11-08T10:00:00+08:00", "likes": 0},
+                {"source": "fresh", "observed_at": "2026-11-09", "likes": 500},
+            ]),
+            ("2", "悬疑故事", "2026-11-01", [
+                {"source": "legacy", "observed_at": "2026-11-08", "likes": 99},
+                {"source": "fresh", "observed_at": "2026-11-08T16:00:00Z", "likes": 10},
+                {"source": "fresh", "observed_at": "2026-11-08", "likes": None},
+            ]),
+            ("3", "重生故事", "2026-09-01", [
+                {"source": "fresh", "observed_at": "2026-09-08", "likes": 200},
+            ]),
+        ])
+        args = {"since": date(2026, 10, 1), "horizon": 7}
+        self.assertEqual(topic_like_samples(self.state, as_of=date(2026, 11, 8), **args),
+                         [("甜文故事", 0)])
+        self.assertEqual(topic_like_samples(self.state, as_of=date(2026, 11, 9), **args),
+                         [("甜文故事", 0), ("悬疑故事", 10)])
+
+    def test_recent_like_prior_uses_question_type_and_respects_switch(self):
+        titles_and_votes = [("有没有好看的悬疑故事", 8)] * 15 + [("以窗外为开头写一篇悬疑小说", 1)] * 15
+        self._write_evolution([
+            (str(i), title, "2026-11-10", [{"source": "fresh", "observed_at": "2026-11-17", "likes": votes}])
+            for i, (title, votes) in enumerate(titles_and_votes)
+        ])
+        cutoff = date(2026, 11, 28)
+        liked, other = [fb.topic_like_multiplier(title, as_of=cutoff)
+                        for title, _ in (titles_and_votes[0], titles_and_votes[-1])]
+        self.assertGreater(liked, 1)
+        self.assertLess(other, 1)
+        self.assertIsNone(fb.topic_like_multiplier(titles_and_votes[0][0], as_of=date(2026, 11, 16)))
+        with mock.patch("config.story.FEEDBACK_LOOP_ENABLE", False):
+            self.assertIsNone(fb.topic_like_multiplier(titles_and_votes[0][0], as_of=cutoff))
+            with mock.patch.object(fb, "_cached_summary") as old_feedback:
+                self.assertEqual(fb.topic_genre_multiplier("悬疑故事"), 1)
+                old_feedback.assert_not_called()
 
     # ---------------- 发布落账 ----------------
 

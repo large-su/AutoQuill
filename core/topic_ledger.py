@@ -78,7 +78,7 @@ def record(url, title="", meta=None):
                     "chars", "chapters", "mode",
                     "q_score", "q_followers", "q_answers", "q_likes", "q_hot"):
             val = meta.get(key)
-            if val:
+            if val is not None and val != "":
                 rec[key] = str(val)
     try:
         from core.version import VERSION

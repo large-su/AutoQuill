@@ -76,6 +76,42 @@ class QuestionScreenTest(unittest.TestCase):
         out = story_scoring.screen_question_pool(_cands(), keep_best_only=True)
         self.assertEqual([c["index"] for c in out], [4])
 
+    def test_topic_preference_only_breaks_near_score_tie(self):
+        reply = ('{"items": [{"index":2,"keep":true,"score":9},'
+                 '{"index":4,"keep":true,"score":8}], "best_index":2}')
+        self._patch_llm(reply)
+        out = story_scoring.screen_question_pool(
+            _cands(), topic_preference=lambda title: 10 if "狗血" in title else 1)
+        self.assertEqual([c["index"] for c in out], [4, 2])
+
+    def test_topic_preference_cannot_override_clear_model_winner(self):
+        reply = ('{"items": [{"index":2,"keep":true,"score":10},'
+                 '{"index":4,"keep":true,"score":8}], "best_index":2}')
+        self._patch_llm(reply)
+        out = story_scoring.screen_question_pool(
+            _cands(), topic_preference=lambda title: 100 if "狗血" in title else 0)
+        self.assertEqual([c["index"] for c in out], [2, 4])
+
+    def test_missing_or_malformed_rejections_do_not_reject_all(self):
+        for reply in (
+            '{"items": [], "best_index":-1}',
+            '{"items": [{"index":1,"keep":false}], "best_index":-1}',
+            ('{"items": [{"index":1,"keep":false},{"index":1,"keep":false},'
+             '{"index":2,"keep":false},{"index":3,"keep":false},{"index":4,"keep":false}]}'),
+            ('{"items": [{"index":1,"keep":"false"},{"index":2,"keep":false},'
+             '{"index":3,"keep":false},{"index":4,"keep":false}]}'),
+            ('{"items": [{"index":1.5,"keep":false},{"index":2,"keep":false},'
+             '{"index":3,"keep":false},{"index":4,"keep":false}]}'),
+        ):
+            with self.subTest(reply=reply):
+                self._patch_llm(reply)
+                self.assertEqual(story_scoring.screen_question_pool(_cands()), _cands())
+
+    def test_partial_reply_still_keeps_explicitly_accepted_candidates(self):
+        self._patch_llm('{"items": [{"index":4,"keep":true,"score":8}]}')
+        out = story_scoring.screen_question_pool(_cands())
+        self.assertEqual([c["index"] for c in out], [4])
+
 
 if __name__ == "__main__":
     unittest.main()

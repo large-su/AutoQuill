@@ -168,6 +168,10 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
     # 单次运行（传统模式：生成即发布）
     # ============================================================
 
+    def _classic_material(self):
+        self.select_topic()
+        return self.extract_content()
+
     def run_single(self, on_extracted=None, on_story=None):
         """传统模式：选题→提取→采样生成→校验→发布
 
@@ -180,23 +184,16 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
         # 此字段由生成重试写入，必须在每次完整链路开始时清空，避免上一轮
         # 废稿的原因被误展示为本轮失败原因。
         self.last_failure_reason = ""
-        url = self.select_topic()
-        # footer（读者互动数据）在单条流程中用不上（此流程不走元学习入池），
-        # 但签名必须对齐 extract_content 的返回值。★ url 取 extract_content
-        # 返回的最终 URL：不可回答重选题后，实际提取的题可能与首次选题
-        # 不同（线上发布曾导航到被跳过的旧题而失败）
-        title, answer, _footer, url = self.extract_content()
+        title, answer, footer, url = self._classic_material()
         if on_extracted:
             try:
-                on_extracted(title, answer, _footer, url)
+                on_extracted(title, answer, footer, url)
             except Exception:
                 log.warning("on_extracted 回调失败", exc_info=True)
-        # 打卡互动：提取成功后、生成开始前（此刻参考回答页就在眼前，
-        # 关注/赞同/评论按钮零额外导航即可点到；无上下文时是空操作）。
-        # 把实际读取的回答链接保留下来，供评论与晚间巡检定位。
+        # 传入实际读取的回答链接，供评论与晚间巡检定位。
         self.maybe_checkin_interact(url, story={
             "title": title or "", "text": answer or "",
-            "url": (_footer or {}).get("answer_url") or url or ""})
+            "url": (footer or {}).get("answer_url") or url or ""})
 
         # ★ 生成带反馈重试：无输出/过短/格式不合规都自动重试，最多
         # STORY_GENERATE_MAX_ATTEMPTS 次；重试时把上一版的失败原因

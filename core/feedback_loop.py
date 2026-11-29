@@ -22,6 +22,8 @@ import pathlib
 import re
 import statistics
 import time
+from collections import defaultdict
+from functools import lru_cache
 
 from core import paths, topic_ledger
 
@@ -30,6 +32,10 @@ log = logging.getLogger(__name__)
 _PERF_NAME = "story_performance.jsonl"
 _SEED_MIN_N = 2          # 题材先验最少观测数，不足回落全局中位
 _CACHE_TTL_SECONDS = 600.0
+_LIKE_LOOKBACK_DAYS = 56
+_LIKE_HORIZON_DAYS = 7
+_LIKE_MIN_SAMPLE = 30
+_LIKE_PRIOR_WEIGHT = 12
 
 _cache = {"mtime_ns": None, "at": 0.0, "data": None}
 
@@ -388,12 +394,13 @@ def topic_genre_multiplier(title, weight=None, min_boost=None,
     [min_boost, max_boost]；无数据 / 未知题材 / 关闭权重 → 1.0（不干预）。
     默认参数来自 config.story（TOPIC_GENRE_*）。
     """
-    from config.story import (TOPIC_GENRE_PRIOR_WEIGHT,
+    from config.story import (FEEDBACK_LOOP_ENABLE, TOPIC_GENRE_PRIOR_ENABLE,
+                              TOPIC_GENRE_PRIOR_WEIGHT,
                               TOPIC_GENRE_BOOST_MIN, TOPIC_GENRE_BOOST_MAX)
     w = TOPIC_GENRE_PRIOR_WEIGHT if weight is None else weight
     lo = TOPIC_GENRE_BOOST_MIN if min_boost is None else min_boost
     hi = TOPIC_GENRE_BOOST_MAX if max_boost is None else max_boost
-    if not w or w <= 0:
+    if not FEEDBACK_LOOP_ENABLE or not TOPIC_GENRE_PRIOR_ENABLE or not w or w <= 0:
         return 1.0
     try:
         s = _cached_summary()
@@ -410,3 +417,62 @@ def topic_genre_multiplier(title, weight=None, min_boost=None,
     except Exception:
         log.debug("题材先验加权不可用（回退 1.0）", exc_info=True)
         return 1.0
+
+
+@lru_cache(maxsize=4)
+def _recent_topic_likes(state_path, mtime_ns, as_of):
+    """Cache one set of priors per data file, revision and business date."""
+    from core.detectors import classify_genre, classify_topic_type
+    from core.evolution import topic_like_samples
+
+    samples = topic_like_samples(
+        state_path, as_of=as_of, since=as_of - datetime.timedelta(days=_LIKE_LOOKBACK_DAYS),
+        horizon=_LIKE_HORIZON_DAYS)
+    if len(samples) < _LIKE_MIN_SAMPLE:
+        return None
+    # Keep a single viral story from setting the policy for a whole genre.
+    ceiling = statistics.quantiles([likes for _, likes in samples], n=10, method="inclusive")[8]
+    overall = statistics.mean(min(likes, ceiling) for _, likes in samples)
+    if not overall:
+        return None
+    by_type, by_genre, by_pair = defaultdict(list), defaultdict(list), defaultdict(list)
+    for title, likes in samples:
+        topic_type, genre = classify_topic_type(title), classify_genre(title)
+        capped = min(likes, ceiling)
+        by_type[topic_type].append(capped)
+        by_genre[genre].append(capped)
+        by_pair[topic_type, genre].append(capped)
+    return overall, by_type, by_genre, by_pair
+
+
+def _smooth_likes(values, baseline):
+    return (sum(values) + _LIKE_PRIOR_WEIGHT * baseline) / (len(values) + _LIKE_PRIOR_WEIGHT)
+
+
+def topic_like_multiplier(title, *, as_of=None):
+    """Recent, same-age like prior for a question. None means insufficient evidence."""
+    from config.story import (FEEDBACK_LOOP_ENABLE, TOPIC_GENRE_PRIOR_ENABLE,
+                              TOPIC_GENRE_PRIOR_WEIGHT, TOPIC_GENRE_BOOST_MIN,
+                              TOPIC_GENRE_BOOST_MAX)
+    from core.detectors import classify_genre, classify_topic_type
+    from core.release_windows import ZH_TZ
+
+    weight = TOPIC_GENRE_PRIOR_WEIGHT
+    if not title or not FEEDBACK_LOOP_ENABLE or not TOPIC_GENRE_PRIOR_ENABLE or weight <= 0:
+        return None
+    state_path = pathlib.Path(paths.data("data", "state", "evolution.json"))
+    try:
+        revision = state_path.stat().st_mtime_ns
+    except OSError:
+        return None
+    today = as_of or datetime.datetime.now(ZH_TZ).date()
+    prior = _recent_topic_likes(state_path, revision, today)
+    if prior is None:
+        return None
+    overall, by_type, by_genre, by_pair = prior
+    topic_type, genre = classify_topic_type(title), classify_genre(title)
+    base = (_smooth_likes(by_type.get(topic_type, ()), overall) +
+            _smooth_likes(by_genre.get(genre, ()), overall)) / 2
+    score = _smooth_likes(by_pair.get((topic_type, genre), ()), base)
+    boost = 1 + weight * (score / overall - 1)
+    return max(TOPIC_GENRE_BOOST_MIN, min(TOPIC_GENRE_BOOST_MAX, boost))
