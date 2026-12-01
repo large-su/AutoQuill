@@ -1874,17 +1874,17 @@
       ],
       "writing_code_id": "7f19b16cc2d910e0f0fa2d06f3c02e96da6985ef9f8e9dd1ba5376a4e79c9e34",
       "provenance": "git-tag",
-      "interval_end": "2026-11-29T04:39:56+00:00"
+      "interval_end": "2026-11-29T12:43:07+08:00"
     },
     {
       "version": "5.15.0",
       "tag": "v5.15.0",
-      "commit": null,
-      "source_commit": null,
+      "commit": "21c8f06d510ccac7692d94fa37af1eb99e2ec58f",
+      "source_commit": "21c8f06d510ccac7692d94fa37af1eb99e2ec58f",
       "parent": "23ed68a24e3d7bd715d8cd22c39ce39ec10e2776",
       "date": "2026-11-29",
-      "released_at": "2026-11-29T04:39:56+00:00",
-      "release_time_source": "build-time-estimate",
+      "released_at": "2026-11-29T12:43:07+08:00",
+      "release_time_source": "git-commit",
       "summary": "v5.15.0: 按同龄赞同反馈改进经典自动选题",
       "summaries": [
         "v5.15.0: 按同龄赞同反馈改进经典自动选题"
@@ -1917,6 +1917,44 @@
         "config/story.py",
         "story_scoring.py"
       ],
+      "writing_code_id": "4399865513148cb9a5be89ee049966f37f63d5346da6f453bbbf981f9f90ceb0",
+      "provenance": "git-tag",
+      "interval_end": "2026-12-01T00:36:23+00:00"
+    },
+    {
+      "version": "5.15.1",
+      "tag": "v5.15.1",
+      "commit": null,
+      "source_commit": null,
+      "parent": "21c8f06d510ccac7692d94fa37af1eb99e2ec58f",
+      "date": "2026-12-01",
+      "released_at": "2026-12-01T00:36:23+00:00",
+      "release_time_source": "build-time-estimate",
+      "summary": "v5.15.1: 修复元宝模型选择并简化小版本发布",
+      "summaries": [
+        "v5.15.1: 修复元宝模型选择并简化小版本发布"
+      ],
+      "changed_file_count": 16,
+      "changed_files": [
+        "AGENTS.md",
+        "CHANGELOG.md",
+        "CONTRIBUTING.md",
+        "README.md",
+        "core/version.py",
+        "docs/DEVELOPER.md",
+        "docs/QA-PLAYBOOK.md",
+        "docs/RELEASE-GUIDE.md",
+        "docs/WEB-PROVIDERS.md",
+        "installer/AutoQuill.iss",
+        "tests/test_release_flow.py",
+        "tests/test_yuanbao_options.py",
+        "tools/release.py",
+        "web_drivers/site_options.py",
+        "webui/static/app.js",
+        "webui/static/index.html"
+      ],
+      "change_kind": "engineering",
+      "writing_files_changed": [],
       "writing_code_id": "4399865513148cb9a5be89ee049966f37f63d5346da6f453bbbf981f9f90ceb0",
       "provenance": "working-tree",
       "pending": true,

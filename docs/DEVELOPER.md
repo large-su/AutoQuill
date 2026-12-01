@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | **适用版本** | v5.11.0 起 |
-| **最后更新** | 2026-11-29 |
+| **最后更新** | 2026-12-01 |
 | **状态** | 活跃 |
 | **说明** | 架构分层、运行方式、CLI 命令、配置参考与扩展指南 |
 
@@ -147,8 +147,7 @@ python tools/auto_test.py --quick        # 后端单测 + Python/app.js 语法�
 python tools/auto_test.py                # 再加前端 Playwright 全流程 + 服务端日志检查
 ```
 
-**提交门禁**：任何提交前必须 py_compile + 全量测试通过；发版走 `tools/build_release.py`
-（门禁：工作区干净 + 分支 main → 全量测试 → PyInstaller → Inno Setup → SHA256）。
+**提交与发布检查**：按改动执行相关测试及 Python/JS 语法检查，复用仍有效的结果；大范围改动再扩大验证。发布统一走 `tools/release.py`，小更新默认跳过远程 CI。版本分级、构建和资产校验见 [发布规范](RELEASE-GUIDE.md)。
 
 ---
 

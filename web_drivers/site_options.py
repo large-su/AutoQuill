@@ -203,23 +203,45 @@ class _Doubao(_Menu):
 
 class _Yuanbao(_Menu):
     trigger = 'button[aria-label="切换模型"]'
+    model_rows = '[role="menu"][aria-label="模型列表"] [role="menuitemradio"]'
+    mode_rows = '[role="menu"]:not([aria-label="模型列表"]) [role="menuitemradio"]'
+
+    def open(self):
+        from web_drivers.browser_pool import _check_cancel
+        _check_cancel()
+        entry = _visible(self.page, 'button[aria-label="选择模型"]')
+        if not entry.count():
+            _visible(self.page, self.trigger).first.click(timeout=5000)
+        entry.first.wait_for(state="visible", timeout=5000)
 
     def models(self):
         self.open()
         _visible(self.page, 'button[aria-label="选择模型"]').first.hover(timeout=5000)
-        self.page.wait_for_timeout(200)
-        return _rows(_visible(self.page, '[role="menu"][aria-label="模型列表"] [role="menuitemradio"]'),
-                     "span.text-sm")
+        # The hover submenu is populated asynchronously. An elapsed delay does
+        # not establish that the selected model has reached the DOM.
+        _visible(self.page, self.model_rows + '[aria-checked="true"]').first.wait_for(
+            state="visible", timeout=5000)
+        return _rows(_visible(self.page, self.model_rows), "span.text-sm")
 
     def choose(self, model):
+        rows = self.models()
+        if model not in {r["id"] for r in rows}:
+            raise ValueError("元宝模型已不可用")
+        if any(r["id"] == model and r["selected"] for r in rows):
+            return
+        target = _visible(self.page, self.model_rows).filter(
+            has=self.page.locator("span.text-sm", has_text=_exact(model)))
+        target.first.click(timeout=5000)
         self.models()
-        _visible(self.page, '[role="menu"][aria-label="模型列表"] [role="menuitemradio"]').filter(
-            has=self.page.locator("span.text-sm", has_text=_exact(model))).first.click(timeout=5000)
-        self.page.wait_for_timeout(200)
+        _visible(self.page, self.model_rows + '[aria-checked="true"]').filter(
+            has=self.page.locator("span.text-sm", has_text=_exact(model))).first.wait_for(
+                state="visible", timeout=5000)
 
     def options(self):
         self.open()
-        rows = _rows(_visible(self.page, '[role="menu"]:not([aria-label="模型列表"]) [role="menuitemradio"]'),
+        _visible(self.page, self.mode_rows + '[aria-checked="true"]').first.wait_for(
+            state="visible", timeout=5000)
+        rows = _rows(_visible(self.page, self.mode_rows),
                      "span.text-sm span.truncate")
         current = next((r["id"] for r in rows if r["selected"]), "")
         return [_option("mode", "回答模式", rows, current)] if rows else []
@@ -227,9 +249,16 @@ class _Yuanbao(_Menu):
     def set_option(self, key, value):
         if key != "mode":
             return super().set_option(key, value)
+        specs = self.options()
+        if not specs or value not in {c["id"] for c in specs[0]["choices"]}:
+            raise ValueError("元宝回答模式已不可用")
+        target = _visible(self.page, self.mode_rows).filter(
+            has=self.page.locator("span.truncate", has_text=_exact(value)))
+        target.first.click(timeout=5000)
         self.open()
-        _visible(self.page, '[role="menu"]:not([aria-label="模型列表"]) [role="menuitemradio"]').filter(
-            has=self.page.locator("span.truncate", has_text=_exact(value))).first.click(timeout=5000)
+        _visible(self.page, self.mode_rows + '[aria-checked="true"]').filter(
+            has=self.page.locator("span.truncate", has_text=_exact(value))).first.wait_for(
+                state="visible", timeout=5000)
 
 
 class _Qianwen(_Menu):

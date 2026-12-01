@@ -1,6 +1,6 @@
 # AutoQuill Agent 入口
 
-- **提交、打包、tag 或 Release**：先读 [发布规范](docs/RELEASE-GUIDE.md)，通过 `tools/release.py` 执行。发布提交以版本号开头，资产只有 EXE 与 SHA256。
+- **提交、打包、tag 或 Release**：日常小更新完成本地相关检查后默认发布补丁版，不触发或等待远程 CI。版本分级与一键流程见 [发布规范](docs/RELEASE-GUIDE.md)，统一通过 `tools/release.py` 执行；本机更新和发布后使用验收由用户完成。
 - **文档与目录调整**：读 [贡献规范](CONTRIBUTING.md) 和 [目录职责](docs/REPOSITORY-GUIDE.md)。当前说明保留在 `docs/`，历史复盘在 `docs/archive/`。
 - **功能开发**：按需查 [架构文档](docs/DEVELOPER.md)；测试范围按 [QA 手册](docs/QA-PLAYBOOK.md) 选择。普通小改执行相关测试一次。
 - **CI 失败**：查看失败的 job、attempt 与日志中的最终异常；以提交 SHA 关联修复和重跑，区分测试问题与运行时代码问题。

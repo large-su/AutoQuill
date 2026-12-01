@@ -108,7 +108,7 @@ class ReleaseFlowTests(unittest.TestCase):
                     mock.patch.object(release, 'run') as run:
                 output = io.StringIO()
                 with redirect_stdout(output), self.assertRaisesRegex(RuntimeError, '资产/tag 可能已经发布'):
-                    release.main(['-m', 'fix: new behavior'])
+                    release.main(['-m', 'fix: new behavior', '--with-ci'])
             self.assertNotIn('发布完成：', output.getvalue())
             commands = [call.args[0] for call in run.call_args_list]
             self.assertTrue(any(cmd[:3] == ['gh', 'release', 'create'] for cmd in commands))
@@ -118,12 +118,53 @@ class ReleaseFlowTests(unittest.TestCase):
                          "v5.0.7: make it faster\n\nDetails")
         self.assertEqual(release.normalize_message("v4.1.0: old title", "5.0.7"),
                          "v5.0.7: old title")
+        self.assertEqual(release.normalize_message("fix: checked", "5.0.7", with_ci=True),
+                         "v5.0.7: checked")
+        with self.assertRaisesRegex(RuntimeError, "跳过标记"):
+            release.normalize_message("fix: checked [skip ci]", "5.0.7", with_ci=True)
+        with self.assertRaisesRegex(RuntimeError, "跳过标记"):
+            release.normalize_message("fix: checked\n\nskip-checks: true", "5.0.7", with_ci=True)
+
+    def test_commit_message_puts_default_marker_in_body(self):
+        self.assertEqual(release._commit_message("fix: checked", "5.0.7"),
+                         "v5.0.7: checked\n\n[skip ci]")
+
+    def test_commit_release_writes_marker_to_commit_body(self):
+        captured = {}
+        def fake_run(command, **_kwargs):
+            if "-F" in command:
+                captured["message"] = Path(command[command.index("-F") + 1]).read_text(encoding="utf-8")
+            return SimpleNamespace(returncode=0)
+        with mock.patch.object(release, "run", side_effect=fake_run), \
+                mock.patch.object(release, "out", return_value=" M changed.py"):
+            release.commit_release("fix: checked", "5.0.7")
+        self.assertEqual(captured["message"], "v5.0.7: checked\n\n[skip ci]")
+        self.assertEqual(release._commit_message("fix: checked\n\nDetails", "5.0.7"),
+                         "v5.0.7: checked\n\nDetails\n\n[skip ci]")
+        self.assertEqual(release._commit_message("fix: checked\n\n[skip ci]", "5.0.7"),
+                         "v5.0.7: checked\n\n[skip ci]")
+
+    def test_commit_release_reuses_only_matching_ci_strategy(self):
+        with mock.patch.object(release, "run"), \
+                mock.patch.object(release, "out", side_effect=["", "v5.0.7: old", "v5.0.7: old\n\n[skip ci]"]):
+            release.commit_release("fix: next", "5.0.7")
+        with mock.patch.object(release, "run"), \
+                mock.patch.object(release, "out", side_effect=["", "v5.0.7: old", "v5.0.7: old"]):
+            release.commit_release("fix: next", "5.0.7", with_ci=True)
+        with mock.patch.object(release, "run"), \
+                mock.patch.object(release, "out", side_effect=["", "v5.0.7: old", "v5.0.7: old"]):
+            with self.assertRaisesRegex(RuntimeError, "策略不一致"):
+                release.commit_release("fix: next", "5.0.7")
 
     def test_known_and_unknown_test_selection(self):
         self.assertEqual(release.select_tests(["core/update_api.py"]), ["tests.test_updater"])
         self.assertEqual(release.select_tests(["core/surprise_runtime.py"]), ["tests"])
         self.assertEqual(release.select_tests(["README.md", "core/version.py"]), [])
         self.assertEqual(release.select_tests(["README.md"], full=True), ["tests"])
+        self.assertEqual(release.select_tests(["web_drivers/site_options.py"]), [
+            "tests.test_web_capabilities",
+            "tests.test_web_preferences_routes",
+            "tests.test_web_provider_drivers", "tests.test_yuanbao_options"])
 
     def test_local_hash_mismatch_is_detectable(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -189,16 +230,21 @@ class ReleaseFlowTests(unittest.TestCase):
         self.assertTrue(all(not str(part).endswith('.zip') for part in command))
 
     def test_plan_has_no_network_mutations_or_message_requirement(self):
-        with mock.patch.object(release, 'version', return_value='5.0.7'), \
-                mock.patch.object(release, 'changed_paths', return_value=[]), \
-                mock.patch.object(release, 'out', return_value=''), \
-                mock.patch.object(release, 'run') as run, \
-                mock.patch.object(release, '_preflight') as preflight, \
-                mock.patch.object(build_release, 'sync_release_metadata') as sync:
-            self.assertEqual(release.main(['--plan']), 0)
-        run.assert_not_called()
-        preflight.assert_not_called()
-        sync.assert_not_called()
+        for args, strategy in ((['--plan'], '[skip ci]'),
+                               (['--plan', '--with-ci'], '等待精确提交通过')):
+            with self.subTest(args=args), mock.patch.object(release, 'version', return_value='5.0.7'), \
+                    mock.patch.object(release, 'changed_paths', return_value=[]), \
+                    mock.patch.object(release, 'out', return_value=''), \
+                    mock.patch.object(release, 'run') as run, \
+                    mock.patch.object(release, '_preflight') as preflight, \
+                    mock.patch.object(build_release, 'sync_release_metadata') as sync:
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(release.main(args), 0)
+                self.assertIn(strategy, output.getvalue())
+            run.assert_not_called()
+            preflight.assert_not_called()
+            sync.assert_not_called()
 
     def test_published_digest_mismatch_is_rejected_without_full_download(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -238,20 +284,45 @@ class ReleaseFlowTests(unittest.TestCase):
                     mock.patch.object(evolution_history, 'refresh_history') as history, \
                     mock.patch.object(release, 'run_checks'), \
                     mock.patch.object(release, 'commit_release') as commit, \
-                    mock.patch.object(release, 'validate_published_assets'), \
-                    mock.patch.object(release, 'wait_for_ci'), \
+                    mock.patch.object(release, 'validate_published_assets') as validate_assets, \
+                    mock.patch.object(release, 'wait_for_ci') as wait, \
                     mock.patch.object(release, 'out', return_value='a' * 40), \
                     mock.patch.object(release, 'run') as run:
                 self.assertEqual(release.main(['-m', 'fix: new behavior']), 0)
-            commit.assert_called_once_with('fix: new behavior', '5.0.7')
+            commit.assert_called_once_with('fix: new behavior', '5.0.7', with_ci=False)
             history.assert_called_once_with(root, current_version='5.0.7',
                                             pending_summary='v5.0.7: new behavior')
             commands = [call.args[0] for call in run.call_args_list]
             self.assertEqual(sum('build_release.py' in str(part) for cmd in commands for part in cmd), 1)
             self.assertIn(['git', 'push', '--atomic', 'origin', 'main', 'v5.0.7'], commands)
+            wait.assert_not_called()
+            validate_assets.assert_called_once()
             self.assertFalse(any('--tags' in cmd or 'delete' in cmd for cmd in commands))
             upload = next(cmd for cmd in commands if cmd[:3] == ['gh', 'release', 'create'])
             self.assertEqual(upload[-2:], [str(exe), str(exe.with_suffix('.exe.sha256'))])
+
+    def test_with_ci_success_waits_for_exact_commit_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'release').mkdir()
+            (root / 'release/release_notes_5.0.7.md').write_text('# v5.0.7', encoding='utf-8')
+            exe = root / 'release/AutoQuill-Setup-5.0.7.exe'
+            exe.write_bytes(b'package')
+            exe.with_suffix('.exe.sha256').write_text(release._sha256(exe), encoding='utf-8')
+            with mock.patch.object(release, 'ROOT', root), \
+                    mock.patch.object(release, 'version', return_value='5.0.7'), \
+                    mock.patch.object(release, 'changed_paths', return_value=[]), \
+                    mock.patch.object(release, '_preflight'), \
+                    mock.patch.object(build_release, 'sync_release_metadata'), \
+                    mock.patch.object(evolution_history, 'refresh_history'), \
+                    mock.patch.object(release, 'run_checks'), \
+                    mock.patch.object(release, 'commit_release'), \
+                    mock.patch.object(release, 'validate_published_assets'), \
+                    mock.patch.object(release, 'wait_for_ci') as wait, \
+                    mock.patch.object(release, 'out', return_value='a' * 40), \
+                    mock.patch.object(release, 'run'):
+                self.assertEqual(release.main(['-m', 'fix: new behavior', '--with-ci']), 0)
+            wait.assert_called_once_with('a' * 40, timeout=900)
 
     def test_explicit_full_download_uses_private_dir_and_rejects_bad_bytes(self):
         with tempfile.TemporaryDirectory() as directory:

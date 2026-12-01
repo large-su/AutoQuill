@@ -605,13 +605,14 @@ function renderWebPreferences(pref) {
   const row = $("webPreferenceRow");
   const box = $("webPreferencesControls");
   const hint = $("webPreferencesHint");
-  if (!row || !box || !hint) return;
+  const hintText = $("webPreferencesHintText");
+  if (!row || !box || !hint || !hintText) return;
   row.hidden = !webDriverCurrent;
   box.innerHTML = "";
   const catalog = pref && pref.catalog;
   const models = preferenceModelCatalog(pref);
   if (!catalog || catalog.status !== "ready" || !models.length) {
-    hint.textContent = (catalog && catalog.message) || "请点击对应网站的“检查状态”以发现可选模型与强度。";
+    hintText.textContent = (catalog && catalog.message) || "点击“刷新模型选项”即可发现当前网站提供的模型和回答模式。";
     return;
   }
   const model = document.createElement("select");
@@ -665,7 +666,7 @@ function renderWebPreferences(pref) {
   if (removed.length) parts.push("移除：" + removed.join("、"));
   if (updated.length) parts.push("参数更新：" + updated.join("、"));
   parts.push(validatedItem ? "当前模型与参数已有经典模式验收记录（版本 " + (validatedItem.version || "未知") + "）。" : "当前模型与参数尚未完成经典模式验收。");
-  hint.textContent = parts.join(" ");
+  hintText.textContent = parts.join(" ");
 }
 
 async function loadWebPreferences(name) {
@@ -754,6 +755,46 @@ async function checkWebAccount(name, wrap) {
     if (name === webDriverCurrent) loadWebPreferences(name);
   } catch (e) {
     if (state) state.textContent = "暂无法确认：" + e.message;
+  }
+}
+
+let webPreferencesRefreshBusy = false;
+async function refreshWebPreferences() {
+  const name = webDriverCurrent;
+  const button = $("btnRefreshWebPreferences");
+  const hintText = $("webPreferencesHintText");
+  if (!name || webPreferencesRefreshBusy || !button) return;
+  webPreferencesRefreshBusy = true;
+  const requestId = ++webPreferencesRequest;
+  button.disabled = true;
+  button.textContent = "刷新中…";
+  try {
+    const r = await fetch("/api/setup/web-account-check", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      const detail = typeof data.detail === "string" ? data.detail : "刷新失败";
+      throw new Error(detail);
+    }
+    // A provider switch can complete while the check is in flight. Do not
+    // let the old response overwrite the newly selected provider's settings.
+    if (requestId !== webPreferencesRequest || name !== webDriverCurrent) return;
+    await loadWebPreferences(name);
+    // Load the fresh catalog first, then retain an account/refresh failure
+    // message. Otherwise loadWebPreferences would immediately replace it.
+    if (data.status !== "ready" && name === webDriverCurrent && hintText) {
+      hintText.textContent = data.message || "暂无法刷新，请先登录并检查网站状态。";
+    }
+  } catch (e) {
+    if (requestId === webPreferencesRequest && name === webDriverCurrent && hintText) {
+      hintText.textContent = "刷新模型选项失败：" + e.message;
+    }
+  } finally {
+    button.disabled = false;
+    button.textContent = "刷新模型选项";
+    webPreferencesRefreshBusy = false;
   }
 }
 
@@ -859,6 +900,7 @@ async function applyWebDriver() {
 }
 
 webDriverSel.addEventListener("change", applyWebDriver);
+$("btnRefreshWebPreferences").addEventListener("click", refreshWebPreferences);
 
 function syncWebDriverUI() {
   // Login state is per provider and can be prepared before switching the

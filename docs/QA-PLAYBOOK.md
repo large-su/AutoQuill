@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | **适用版本** | v5.11.0 起 |
-| **最后更新** | 2026-11-05 |
+| **最后更新** | 2026-12-01 |
 | **状态** | 活跃 |
 | **说明** | 测试、校验、打包脚本清单与发布前检查清单 |
 
@@ -116,14 +116,14 @@ python tools/release.py --message-file logs/release-commit.txt
 发布说明的惯例：正文用 `CHANGELOG.md` 对应版本段 + 「测试」+「安装提示（SmartScreen / 数据保留 / sha256 校验）」；
 发完把同一份说明存一份到 `release/release_notes_x.y.z.md`（`release/` 不入库，仅本机留档）。
 默认核对本地 SHA、GitHub API digest 与线上 SHA 文件；完整 EXE 回下载使用 `--verify-download`。
-相关测试仅执行一次。CI 在 main 推送后完整回归，tag 不重复触发；发布入口等待该提交的 Windows/Linux 最终结果，不重复触发 CI。若失败，按 run/attempt/job 的最终异常处理，修复后用 `python tools/release.py --check-ci HEAD` 独立验收。
+相关测试只执行一次，复用当前改动仍有效的结果。普通小更新默认跳过远程 CI，完成本地检查、打包与发布资产校验即可交付，由用户更新后实际使用验收。需要跨平台 CI 时显式加 `--with-ci`；该模式按提交 SHA 等待 Windows/Linux 最终结果，失败后可用 `python tools/release.py --check-ci HEAD` 独立复查。
 隔离安装演练用于安装器、外部宿主或退出/重启生命周期变更，普通界面小改无需重复。
 固定步骤和验证分级见 [发布指南](RELEASE-GUIDE.md)。
 
 ## 三、关键说明
 
 - **版本号唯一入口**：`core/version.py`。`build_release.py` 构建时自动把版本号注入 `installer/AutoQuill.iss`（手工改 iss 会被覆盖）。
-- **CI**：`.github/workflows/test.yml` 在 main 推送或手动触发时运行 `tests/run_all.py`，Windows/Linux 各一项；tag 不重复运行。
+- **CI**：日常发布提交带 `[skip ci]`，跳过 main 的自动 CI。`--with-ci` 发布及普通开发推送沿用 `.github/workflows/test.yml` 的 Windows/Linux 检查，tag 不重复运行。
 - **产物不入库**：dist/、release/、build/ 永远不提交，发版产物在 `release/` 下。
 - **官网安装包未签名**：用户下载时可能见 SmartScreen 提示，点「更多信息 → 仍要运行」即可（README FAQ 有说明）。
 

@@ -111,7 +111,7 @@ Release 标题为 `v5.0.7 — AutoQuill`，tag 为 `v5.0.7`。
 ## 7. 版本号规范
 
 - `core/version.py` 是**唯一事实来源**，tag 为 `v<VERSION>`；
-- 遵循语义化版本：修复 `PATCH`、新增向后兼容功能 `MINOR`、不兼容变更 `MAJOR`；
+- 版本递增按 [发布规范](docs/RELEASE-GUIDE.md) 的项目约定；主版本仅在用户明确要求时修改；
 - `README.md`、`installer/AutoQuill.iss` 的版本号由 `tools/release.py`
   在提交前自动同步，不再为构建后的版本回写另做提交。
 
@@ -121,5 +121,5 @@ Release 标题为 `v5.0.7 — AutoQuill`，tag 为 `v5.0.7`。
 - 使用配置好的 Git 身份，不在命令里临时改作者；中文或多行提交说明使用 UTF-8 文件。
 - 通过统一发布入口做一次版本提交；`main` 和本次 tag 一起原子推送，不推送所有历史 tag。
 - 不自动删除或移动已发布 tag，不删除既有 Release 后重建。
-- 文档调整只提交代码；普通小版本执行相关测试，完整回归由 main 的 CI 在后台跑一次。
+- 普通小更新通过本地相关检查后打包发布，默认跳过远程 CI；纯文档调整通常只提交，除非随功能一同发版或用户要求发布。
 - 固定步骤与加测条件见 [发布指南](docs/RELEASE-GUIDE.md)。

@@ -672,7 +672,10 @@
         <div class="st-row" id="webPreferenceRow" hidden>
           <div class="st-k">站内模型与强度</div>
           <div class="st-ctl" id="webPreferencesControls"></div>
-          <div class="st-d" id="webPreferencesHint">请先检查当前网站状态以发现可选模型。</div>
+          <div class="st-d" id="webPreferencesHint">
+            <button class="btn ghost" id="btnRefreshWebPreferences" type="button">刷新模型选项</button>
+            <span id="webPreferencesHintText">点击“刷新模型选项”即可发现当前网站提供的模型和回答模式。</span>
+          </div>
         </div>
         <div class="st-row" id="webDriverAccountsRow" hidden>
           <div class="st-k">网页版账号</div>
