@@ -93,6 +93,27 @@ class TestRuntimeMode(unittest.TestCase):
         config._apply_webui_model_override()
         self.assertEqual(config.LLM_MODE, "api")
 
+    def test_existing_generation_budget_override_is_preserved(self):
+        """升级默认值不覆盖用户此前在设置中明确选过的 3 次尝试。"""
+        import config
+        from config import story
+        original = story.STORY_GENERATE_MAX_ATTEMPTS
+        try:
+            with open(self._tmpfile, "w", encoding="utf-8") as f:
+                json.dump({"story_tunables": {
+                    "STORY_GENERATE_MAX_ATTEMPTS": 3,
+                    "CLEAN_MAX_GEN_ATTEMPTS": 3,
+                }}, f)
+            story.STORY_GENERATE_MAX_ATTEMPTS = 2
+            old_clean = story.CLEAN_MAX_GEN_ATTEMPTS
+            story.CLEAN_MAX_GEN_ATTEMPTS = 2
+            config._apply_webui_model_override()
+            self.assertEqual(story.STORY_GENERATE_MAX_ATTEMPTS, 3)
+            self.assertEqual(story.CLEAN_MAX_GEN_ATTEMPTS, 3)
+        finally:
+            story.STORY_GENERATE_MAX_ATTEMPTS = original
+            story.CLEAN_MAX_GEN_ATTEMPTS = old_clean
+
 
 class TestRuntimeBrowserHeadless(unittest.TestCase):
     """浏览器模式运行时切换（调试 False=前台 / 工作 True=无头）。"""

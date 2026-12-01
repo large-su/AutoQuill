@@ -93,12 +93,10 @@ def generate_story(question_title, reference_answer=None, recipe=None,
     print("  ── 生成内容结束 ──")
     print()
 
-    if error and not full_content:
-        log.error(f"API 调用失败：{error}")
+    if error:
+        log.error("API 生成未完成：%s（已接收 %d 字符，不作为成稿）",
+                  error, len(full_content or ''))
         return None
-
-    if error and full_content:
-        log.warning(f"API 部分失败（{error}），使用已接收内容（{len(full_content)} 字符）")
 
     log.info(f"  ✓ 流式生成完成！耗时 {elapsed:.1f}s | {len(full_content)} 字符")
 
@@ -295,11 +293,10 @@ def generate_story_clean(question_title, reference_answer=None, feedback=None,
     print("  ── 生成内容结束 ──")
     print()
 
-    if error and not full_content:
-        log.error(f"API 调用失败：{error}")
+    if error:
+        log.error("API 生成未完成：%s（已接收 %d 字符，不作为成稿）",
+                  error, len(full_content or ''))
         return None
-    if error and full_content:
-        log.warning(f"API 部分失败（{error}），使用已接收内容（{len(full_content)} 字符）")
 
     # 只做无侵入清洗：去 AI 废话前缀；不做格式强制改写
     cleaned = clean_story_output(full_content)

@@ -529,14 +529,15 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
 
         retried_ok = 0
         if non_compliant:
-            from config.story import ENABLE_FORMAT_RETRY, BATCH_QUALITY_FIRST
+            from config.story import (ENABLE_FORMAT_RETRY, BATCH_QUALITY_FIRST,
+                                      STORY_GENERATE_MAX_ATTEMPTS)
             if quality_first:
                 log.warning(f"  质量优先：{len(non_compliant)} 篇经带反馈重试仍不合格，标记废稿（不发布）")
                 for m in non_compliant:
                     m["story"] = None
-            elif not ENABLE_FORMAT_RETRY:
+            elif not ENABLE_FORMAT_RETRY or STORY_GENERATE_MAX_ATTEMPTS <= 1:
                 log.info(f"  ENABLE_FORMAT_RETRY=False，"
-                         f"跳过 {len(non_compliant)} 篇不合规文章的重试")
+                         f"或生成尝试预算为1，跳过 {len(non_compliant)} 篇不合规文章的重试")
             else:
                 log.info(f"\n  重试 {len(non_compliant)} 篇不合规文章...")
                 if LLM_MODE == "api":

@@ -141,6 +141,10 @@ class ReviewChannelTests(unittest.TestCase):
             result = editor.review_story('题', '她开门收下了花。')
         self.assertTrue(result['passed']); request.assert_not_called()
 
+    def test_two_digit_explicit_range_is_a_contract(self):
+        self.assertIsNone(editor.length_review('写80–120字微故事', '花' * 100))
+        self.assertEqual(editor.length_review('写80–120字微故事', '花' * 79)['status'], 'revise')
+
     def test_question_budget_keeps_reference_unchanged_in_all_material_modes(self):
         from story_prompt import build_story_prompt
         reference = '参考对白：每节600-800字，这句话属于原文，不是本题要求。'
@@ -151,7 +155,7 @@ class ReviewChannelTests(unittest.TestCase):
             if material != 'recipe':
                 self.assertIn(reference, prompt)
             self.assertIn('本题总篇幅', prompt)
-            self.assertIn('各节篇幅按本题总预算分配', prompt)
+            self.assertIn('每节不另设最低字数', prompt)
 
     def test_cancel_propagates(self):
         from web_drivers.browser_pool import WorkflowCancelled
@@ -170,7 +174,8 @@ class ReviewWorkflowTests(unittest.TestCase):
         self.good = {'status': 'passed', 'passed': True, 'issues': [], 'reason': ''}
 
     def test_classic_revision_uses_existing_budget_and_feedback(self):
-        with patch.object(self.workflow, 'generate_story', return_value=self.story) as generate, \
+        with patch.object(story_config, 'STORY_EDITOR_ENABLE', True), \
+             patch.object(self.workflow, 'generate_story', return_value=self.story) as generate, \
              patch('core.story_text.validate_story_format', return_value=(10, True, {})), \
              patch('core.story_editor.review_story', side_effect=[self.bad, self.good]):
             story, ok = self.workflow.generate_story_with_retry('题', '', max_attempts=2)
@@ -179,15 +184,17 @@ class ReviewWorkflowTests(unittest.TestCase):
         self.assertIn('补足相处和回应', generate.call_args.kwargs['feedback'])
 
     def test_unavailable_review_keeps_local_draft_and_stops_requests(self):
-        with patch.object(self.workflow, 'generate_story', return_value=self.story) as generate, \
+        with patch.object(story_config, 'STORY_EDITOR_ENABLE', True), \
+             patch.object(self.workflow, 'generate_story', return_value=self.story) as generate, \
              patch('core.story_text.validate_story_format', return_value=(10, True, {})), \
              patch('core.story_editor.review_story', return_value=editor.unavailable('无结果')):
             story, ok = self.workflow.generate_story_with_retry('题', '', max_attempts=3)
         self.assertFalse(ok); self.assertEqual(story, self.story); generate.assert_called_once()
 
-    def test_clean_editor_still_runs_when_originality_is_disabled(self):
+    def test_clean_editor_is_opt_in_when_originality_is_disabled(self):
         with patch.object(self.workflow, 'generate_clean_story', return_value=self.story) as generate, \
              patch.object(story_config, 'CLEAN_AUDIT_ENABLE', False), \
+             patch.object(story_config, 'STORY_EDITOR_ENABLE', True), \
              patch('core.story_editor.review_story', side_effect=[self.bad, self.good]):
             story, audit = self.workflow.generate_clean_with_retry('题', '', max_attempts=2)
         self.assertTrue(audit['passed'])
@@ -214,9 +221,19 @@ class ReviewWorkflowTests(unittest.TestCase):
     def test_clean_unavailable_stops_with_failed_audit(self):
         with patch.object(self.workflow, 'generate_clean_story', return_value=self.story) as generate, \
              patch.object(story_config, 'CLEAN_AUDIT_ENABLE', False), \
+             patch.object(story_config, 'STORY_EDITOR_ENABLE', True), \
              patch('core.story_editor.review_story', return_value=editor.unavailable('无结果')):
             story, audit = self.workflow.generate_clean_with_retry('题', '', max_attempts=3)
         self.assertFalse(audit['passed']); generate.assert_called_once()
+
+    def test_default_clean_path_does_not_invoke_optional_editor(self):
+        with patch.object(self.workflow, 'generate_clean_story', return_value=self.story), \
+             patch.object(story_config, 'CLEAN_AUDIT_ENABLE', False), \
+             patch.object(story_config, 'STORY_EDITOR_ENABLE', False), \
+             patch('core.story_editor.review_story') as review:
+            _story, audit = self.workflow.generate_clean_with_retry('题', '', max_attempts=1)
+        self.assertTrue(audit['passed'])
+        review.assert_not_called()
 
 
 if __name__ == '__main__': unittest.main()

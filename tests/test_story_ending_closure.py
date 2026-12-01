@@ -33,13 +33,9 @@ class EndingClosureTest(unittest.TestCase):
                 learned, mode = self._prompt(True, material)
                 legacy, _ = self._prompt(False, material)
                 self.assertEqual(learned.count(COMPLETE_ENDING_STYLE_RULE), 1)
-                self.assertNotIn(DEAI_STYLE_RULE, learned)
+                self.assertEqual(learned.count(DEAI_STYLE_RULE), 1)
                 self.assertEqual(legacy.count(DEAI_STYLE_RULE), 1)
                 self.assertNotIn(COMPLETE_ENDING_STYLE_RULE, legacy)
-                self.assertEqual(
-                    learned.replace(COMPLETE_ENDING_STYLE_RULE, ""),
-                    legacy.replace(DEAI_STYLE_RULE, ""),
-                )
                 self.assertEqual(learned.count(READER_EXPERIENCE_RULE), 1)
 
     def test_retry_feedback_stays_after_ending_rule(self):
@@ -51,16 +47,10 @@ class EndingClosureTest(unittest.TestCase):
                            message.rfind(COMPLETE_ENDING_STYLE_RULE))
 
     def test_only_contradictory_ending_instruction_changes(self):
-        old_line = '- 结尾停在画面或悬念上，禁止"这件事让我明白……"式升华收尾'
-        new_line = ('- 结尾按题意兑现主线；题目要求完整结局时，不新增未解释的谜团或续篇悬念。'
-                    '可用已经发生的动作或画面收束，禁止"这件事让我明白……"式升华收尾')
-        self.assertIn(old_line, DEAI_STYLE_RULE)
-        self.assertNotIn(old_line, COMPLETE_ENDING_STYLE_RULE)
-        self.assertEqual(COMPLETE_ENDING_STYLE_RULE,
-                         DEAI_STYLE_RULE.replace(old_line, new_line))
+        self.assertNotIn('禁止"这件事让我明白……"式升华收尾', DEAI_STYLE_RULE)
+        self.assertIn('结尾按题意兑现主线', COMPLETE_ENDING_STYLE_RULE)
         message, _ = self._prompt(True)
-        self.assertIn(new_line, message)
-        self.assertNotIn(old_line, message)
+        self.assertIn('结尾按题意兑现主线', message)
 
     def test_clean_prompt_is_byte_for_byte_independent(self):
         with patch("config.story.STORY_ENDING_CLOSURE_ENABLE", False):

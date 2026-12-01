@@ -36,7 +36,7 @@ def api_config():
                   "AUTHOR_PROFILE",
                   "ENABLE_FORMAT_RETRY", "STORY_EDITOR_ENABLE", "MIN_ANSWER_LENGTH",
                   "ENABLE_MATERIAL_LIKES_GATE", "MATERIAL_MIN_LIKES",
-                  "MAX_TOPIC_RETRY", "STORY_GENERATE_MAX_ATTEMPTS",
+                  "MAX_TOPIC_RETRY", "STORY_GENERATE_MAX_ATTEMPTS", "CLEAN_MAX_GEN_ATTEMPTS",
                   ):
             cfg[k] = getattr(sconfig, k, None)
     except Exception as exc:
@@ -60,6 +60,7 @@ _TUNABLE_KEYS = {
     "MIN_ANSWER_LENGTH": (int, 100, 5000),
     "MATERIAL_MIN_LIKES": (int, 0, 100000),
     "STORY_GENERATE_MAX_ATTEMPTS": (int, 1, 10),
+    "CLEAN_MAX_GEN_ATTEMPTS": (int, 1, 10),
     "STORY_EDITOR_ENABLE": (bool, 0, 1),
 }
 
@@ -71,8 +72,7 @@ class _TunableSpec(BaseModel):
 
 @router.post("/api/config")
 def api_set_tunable(spec: _TunableSpec):
-    """运行时修改选题参数（MAX_TOPIC_RETRY / MIN_ANSWER_LENGTH /
-    MATERIAL_MIN_LIKES，整型并限幅），持久化到 webui_model.json
+    """运行时修改创作参数（含生成尝试与可选全文精审），持久化到 webui_model.json
     （story_tunables 字段），下次启动自动恢复。"""
     from config import story
     if spec.key not in _TUNABLE_KEYS:

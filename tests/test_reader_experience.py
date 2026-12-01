@@ -17,7 +17,7 @@ class ReaderExperienceTest(unittest.TestCase):
             clean, mode = build_clean_prompt('题目要求温柔日常', '参考风格。')
             self.assertEqual(mode, '纯净模式')
             self.assertNotIn('## **N**', clean)
-            self.assertEqual(clean.count(READER_EXPERIENCE_RULE), 1)
+            self.assertNotIn(READER_EXPERIENCE_RULE, clean)
             for material in ('sample', 'reference', 'recipe', 'recipe_and_reference'):
                 with self.subTest(material=material), patch('config.story.STORY_MATERIAL_MODE', material):
                     message, _ = build_story_prompt('题目', '参考风格。', recipe={}, opening_auto=False)
@@ -34,7 +34,10 @@ class ReaderExperienceTest(unittest.TestCase):
                     retry, _ = builder('题目', '参考风格。', feedback='请修正原创问题', **kwargs)
                 self.assertEqual(new.replace(READER_EXPERIENCE_RULE, ''), old)
                 self.assertEqual(new_mode, old_mode)
-                self.assertGreater(retry.index('请修正原创问题'), retry.index(READER_EXPERIENCE_RULE))
+                if builder is build_story_prompt:
+                    self.assertGreater(retry.index('请修正原创问题'), retry.index(READER_EXPERIENCE_RULE))
+                else:
+                    self.assertGreater(retry.index('请修正原创问题'), retry.index('## 知乎问题'))
 
     def test_clean_workflow_records_clean_and_toggle_creates_new_scheme(self):
         with tempfile.TemporaryDirectory() as folder:

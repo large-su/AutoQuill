@@ -7,19 +7,21 @@ import unittest
 from unittest import mock
 
 
-class PromptSelfCheckTest(unittest.TestCase):
+class PromptCompositionTest(unittest.TestCase):
 
-    def test_build_prompt_contains_self_check_section(self):
+    def test_build_prompt_keeps_topic_first_composition_guidance(self):
         from story_prompt import build_story_prompt
         msg, _ = build_story_prompt("测试问题")
-        self.assertIn("发布前自检", msg)
-        self.assertIn("引言：正文第一行必须直接是故事正文", msg)
+        self.assertIn("篇幅与排版", msg)
+        self.assertIn("不强加章节数量", msg)
+        self.assertNotIn("引言：正文第一行必须直接是故事正文", msg)
 
-    def test_self_check_constant_mirrors_validator_deductions(self):
+    def test_compatibility_constant_has_no_old_format_quotas(self):
         from story_prompt import FORMAT_SELF_CHECK_RULE
-        self.assertGreater(len(FORMAT_SELF_CHECK_RULE), 100)
-        for kw in ("引言", "章节", "量化克制", "环境空镜", "篇幅"):
-            self.assertIn(kw, FORMAT_SELF_CHECK_RULE)
+        self.assertIn("题目有字数上限", FORMAT_SELF_CHECK_RULE)
+        self.assertIn("自然段", FORMAT_SELF_CHECK_RULE)
+        for quota in ("至少 6", "不少于 4000", "量化克制", "环境空镜"):
+            self.assertNotIn(quota, FORMAT_SELF_CHECK_RULE)
 
 
 class WebFailoverTest(unittest.TestCase):
@@ -288,16 +290,17 @@ class PriorObservationAgeTest(unittest.TestCase):
 class PromptSpecRegressionTest(unittest.TestCase):
     """P2/P4：篇幅口径与命名规则（2026-09-23 复盘）。"""
 
-    def test_length_is_a_floor_not_a_target(self):
+    def test_length_is_driven_by_the_question(self):
         from story_prompt import FORMAT_SELF_CHECK_RULE as R
-        self.assertIn("不少于 4000 字", R)
-        self.assertIn("5000-7000", R)
+        self.assertIn("没有指定篇幅时", R)
+        self.assertNotIn("4000", R)
+        self.assertNotIn("5000-7000", R)
         self.assertNotIn("每节 500-800 字", R)
 
     def test_naming_rule_is_advisory(self):
         from story_prompt import DEAI_STYLE_RULE as D
         self.assertNotIn("硬性·最高优先级", D)
-        self.assertIn("【建议】", D)
+        self.assertIn("不按词语黑名单", D)
 
 
 if __name__ == "__main__":

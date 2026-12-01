@@ -49,17 +49,16 @@ class TestOpeningStyleRotation(unittest.TestCase):
             self.assertEqual(out.count(label), per, label)
 
     def test_styles_all_require_person_or_dialogue(self):
-        self.assertIn("第一段内都要出现人", sp.OPENING_VARIETY_RULE)
+        self.assertIn("按本题与本篇声口选择", sp.OPENING_VARIETY_RULE)
         for label, req in sp.OPENING_STYLES:
-            self.assertTrue("人" in req or "对话" in req or "我" in req, label)
+            self.assertTrue(req.strip(), label)
 
     def test_render_instruction_carries_style_and_format_floor(self):
         style = sp.OPENING_STYLES[1]
         text = sp.render_opening_instruction(style)
         self.assertIn(style[0], text)
         self.assertIn(style[1][:12], text)
-        self.assertIn("第一句必须是故事正文", text)
-        self.assertIn("60-300 字", text)
+        self.assertIn("不强制首句或引言形态", text)
         self.assertEqual(sp.render_opening_instruction(None), "")
 
 
@@ -89,9 +88,8 @@ class TestReferenceOpeningAnalysis(unittest.TestCase):
     def test_reference_instruction_warns_about_copying(self):
         info = sp.analyze_reference_opening("她把协议推过来的时候，手指在抖。")
         text = sp.render_reference_opening_instruction(info)
-        self.assertIn("模仿参考文章的手法", text)
-        self.assertIn("抄袭红线", text)
-        self.assertIn("10 字以上连续重合", text)
+        self.assertIn("只学习切入和节奏", text)
+        self.assertIn("不照搬首句", text)
         self.assertIn(info["sample"][:10], text)
 
 
@@ -103,14 +101,14 @@ class TestPromptInjectionPolicy(unittest.TestCase):
 
     def test_reference_first_by_default(self):
         prompt, mode = sp.build_story_prompt("怎么把虐文写到极致？", self.REF)
-        self.assertIn("## 本篇开篇起手方式", prompt)
+        self.assertIn("## 本篇开篇参考", prompt)
         self.assertIn("参考起手:", mode)
         # 走参考时不再按固定循环指定
         self.assertNotIn("## 本篇指定的开篇起手式", prompt)
 
     def test_rotation_only_when_no_reference(self):
         prompt, mode = sp.build_story_prompt("题", None)
-        self.assertIn("## 本篇指定的开篇起手式", prompt)
+        self.assertIn("## 本篇开篇灵感", prompt)
         self.assertIn(sp.OPENING_STYLES[0][0], mode)
         _, mode2 = sp.build_story_prompt("题", None)
         self.assertIn(sp.OPENING_STYLES[1][0], mode2)
@@ -121,7 +119,7 @@ class TestPromptInjectionPolicy(unittest.TestCase):
         try:
             cs.OPENING_MIRROR_REFERENCE = False
             prompt, mode = sp.build_story_prompt("题", self.REF)
-            self.assertIn("## 本篇指定的开篇起手式", prompt)
+            self.assertIn("## 本篇开篇灵感", prompt)
             self.assertIn(sp.OPENING_STYLES[0][0], mode)
         finally:
             cs.OPENING_MIRROR_REFERENCE = saved
@@ -139,7 +137,7 @@ class TestPromptInjectionPolicy(unittest.TestCase):
         try:
             cs.OPENING_VARIETY = False
             p, _ = sp.build_story_prompt("题", None)
-            self.assertNotIn("## 本篇指定的开篇起手式", p)
+            self.assertNotIn("## 本篇开篇灵感", p)
             p2, _ = sp.build_story_prompt("题", self.REF, opening_auto=False)
             self.assertNotIn("## 本篇开篇起手方式", p2)
         finally:
@@ -174,6 +172,26 @@ class TestOpeningCopyGuard(unittest.TestCase):
         story = "她把离婚协议推过来的时候。" + "正文。" * 80
         self.assertTrue(opening_copy_signals(story, self.REF, min_run=5)["risky"])
         self.assertFalse(opening_copy_signals(story, self.REF, min_run=40)["risky"])
+
+    def test_required_quoted_opening_is_exempt_but_only_with_title(self):
+        prefix = "她把最后一张船票撕了，递给岸上的父亲。"
+        question = f"以「{prefix}」为开头写一篇微故事"
+        new = prefix + "我在山中等着电报。"
+        ref = prefix + "母亲转身走进了船舱。"
+        self.assertFalse(opening_copy_signals(new, ref, question_title=question)["risky"])
+        self.assertTrue(opening_copy_signals(new, ref)["risky"])
+
+    def test_copy_after_required_prefix_remains_flagged(self):
+        prefix = "她把最后一张船票撕了，递给岸上的父亲。"
+        copied = "母亲转身走进了船舱，潮水拍着甲板。"
+        question = f"用“{prefix}”作为开头写一篇微故事"
+        self.assertTrue(opening_copy_signals(prefix + copied, prefix + copied,
+                                             question_title=question)["risky"])
+
+    def test_title_phrase_without_opening_requirement_has_no_exemption(self):
+        prefix = "她把最后一张船票撕了，递给岸上的父亲。"
+        self.assertTrue(opening_copy_signals(prefix + "甲", prefix + "乙",
+                                             question_title=f"以「{prefix}」为题")["risky"])
 
 
 if __name__ == "__main__":

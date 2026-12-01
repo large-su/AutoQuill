@@ -178,28 +178,26 @@ class GenerationMixin:
                 parts.append(f"原因：{v}")
             else:
                 parts.append(f"{k}：{v}")
-            if k == "章节":
-                parts.append("将现有情节按推进分成至少6节，标题用 `## **1**`、`## **2**` 等阿拉伯数字；不要把全文再重述一遍")
-            elif k == "环境空镜":
-                parts.append("将连续纯景物段落合并进人物正在进行的行动，保留影响处境的环境细节")
         return "；".join(parts)
 
     def generate_story_with_retry(self, title, answer, max_attempts=None,
                                   min_length=500):
-        """生成故事；无输出 / 过短 / 格式不合规时带失败原因反馈重试。
+        """生成故事；仅必要边界失败时带反馈重试。
 
         带反馈的重试会把上一版的问题传给下一轮；经安全门槛的完整稿在
         全文编辑开启时可以定向修订，其余失败仍从头创作。
 
-        达到 STORY_GENERATE_MAX_ATTEMPTS（默认 3）次仍未产出合格文本时，
+        达到 STORY_GENERATE_MAX_ATTEMPTS（默认 2）次仍未产出合格文本时，
         返回最高分版本（可能非空，调用方存盘供人工核对）且 ok=False。
 
         Web 通道同样做 clean_story_output + fix_story_format。
-        返回 (story, ok)：ok=True 表示最后一次产出格式合规且不少于
-        min_length；ok=False 表示多次尝试仍未合格（story 为最高分版本）。
+        题目明确的字数范围独立于可选全文精审；普通风格诊断不触发重写。
+        返回 (story, ok)：ok=True 表示通过必要边界；ok=False 表示多次
+        尝试仍未通过（story 为最高分版本）。
         """
         from config import LLM_MODE
         from config.story import STORY_EDITOR_ENABLE, STORY_GENERATE_MAX_ATTEMPTS
+        from core.story_length import explicit_range_issue, is_explicit_short_form
         from core.story_text import (
             clean_story_output, fix_story_format, validate_story_format,
         )
@@ -215,6 +213,7 @@ class GenerationMixin:
         # 原文引用，不适合直接放进自动化台账或界面。
         self.last_failure_reason = ""
         self._web_fail_consecutive = 0  # 每轮任务重置 Web 断路器计数
+        requested_short_form = is_explicit_short_form(title)
 
         for attempt in range(max_attempts):
             generate_kwargs = {'feedback': last_reason}
@@ -232,7 +231,9 @@ class GenerationMixin:
                             attempt + 1, max_attempts)
                 continue
 
-            if len(story) < min_length:
+            # A question's explicit short-form contract takes precedence over
+            # the generic production-length floor.
+            if not requested_short_form and len(story) < min_length:
                 if best is None or len(story) > len(best):
                     best = story
                     best_chain = getattr(self, '_last_story_model_chain', None)
@@ -246,7 +247,7 @@ class GenerationMixin:
             # 开篇抄袭红线（2026-09-19）：本篇的起手方式是模仿参考文章的，
             # 模仿手法可以、抄开头不行——引言与参考开头连续重合达阈值即判抄，
             # 带反馈重写（重试仍命中则整轮弃稿，宁可不发也不冒险）。
-            risk = opening_copy_signals(story, answer)
+            risk = opening_copy_signals(story, answer, question_title=title)
             if risk["risky"]:
                 if best is None or len(story) > len(best):
                     best = story
@@ -270,8 +271,23 @@ class GenerationMixin:
                             attempt + 1, max_attempts)
                 continue
 
+            length_issue = explicit_range_issue(title, story)
+            if length_issue:
+                if best is None or len(story) > len(best):
+                    best = story
+                    best_chain = getattr(self, '_last_story_model_chain', None)
+                last_reason = length_issue['reason'] + '；' + length_issue['feedback']
+                self.last_failure_reason = "故事篇幅不符合题目要求：" + length_issue['reason']
+                # This is a safe, deterministic revision of a complete draft.
+                revision_source = story
+                log.warning("故事篇幅不符合题目要求，第 %d/%d 次修订…", attempt + 1, max_attempts)
+                continue
+
             fmt_score, is_valid, details = validate_story_format(story)
             if is_valid:
+                if not STORY_EDITOR_ENABLE:
+                    self.last_failure_reason = ""
+                    return story, True
                 from core.story_editor import review_story, revision_feedback
                 review = review_story(title, story)
                 if review['passed']:
@@ -297,10 +313,6 @@ class GenerationMixin:
             last_reason = (self._format_format_failure(details)
                            or f"格式不合规（{fmt_score}/10）")
             self.last_failure_reason = "故事格式不合规：" + last_reason
-            # Only the opt-in editorial workflow can reuse a full draft. When
-            # disabled, preserve the legacy fresh-generation retry behavior.
-            if STORY_EDITOR_ENABLE:
-                revision_source = story
             log.warning("故事格式不合规（%d/10），第 %d/%d 次重试…",
                         fmt_score, attempt + 1, max_attempts)
 
@@ -372,7 +384,9 @@ class GenerationMixin:
         返回 (story, audit)：audit 为最后一次审核的 dict（含 passed）；
         story 为最后一次生成文本（可能 None）。
         """
-        from config.story import CLEAN_AUDIT_ENABLE, CLEAN_MAX_GEN_ATTEMPTS
+        from config.story import (CLEAN_AUDIT_ENABLE, CLEAN_MAX_GEN_ATTEMPTS,
+                                  STORY_EDITOR_ENABLE)
+        from core.story_length import explicit_range_issue
         max_attempts = max_attempts or CLEAN_MAX_GEN_ATTEMPTS
         last_audit = None
         best = None
@@ -435,7 +449,21 @@ class GenerationMixin:
             else:
                 from core.originality import audit_originality
                 last_audit = audit_originality(title, story, answer)
+            # Never use a possibly copied draft as the source of a targeted
+            # length revision.  Originality must pass first.
             if last_audit.get('passed'):
+                length_issue = explicit_range_issue(title, story)
+                if length_issue:
+                    last_audit = {
+                        'passed': False, 'verdict': '篇幅不符',
+                        'reasons': [length_issue['reason'], length_issue['feedback']],
+                        'signals': {}, 'llm_detail': None, 'originality': None,
+                    }
+                    revision_source = story
+                    log.warning("纯净模式篇幅不符合题目要求，第 %d/%d 次修订…",
+                                attempt + 1, max_attempts)
+                    continue
+            if last_audit.get('passed') and STORY_EDITOR_ENABLE:
                 from core.story_editor import review_story
                 review = review_story(title, story)
                 last_audit['editor_review'] = review

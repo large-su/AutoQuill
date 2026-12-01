@@ -45,6 +45,7 @@ class TestServerAPI(unittest.TestCase):
         self.assertIn("LLM_MODE", cfg)
         self.assertIn("STORY_MATERIAL_MODE", cfg)
         self.assertIn("AUTHOR_PROFILE", cfg)
+        self.assertIn("CLEAN_MAX_GEN_ATTEMPTS", cfg)
         # 值不该含 API key（安全约束：只读速览不暴露密钥）
         blob = str(cfg)
         self.assertNotIn("sk-", blob)
@@ -95,6 +96,20 @@ class TestServerAPI(unittest.TestCase):
             self.assertIs(self.client.get("/api/config").json()["STORY_EDITOR_ENABLE"], False)
         finally:
             story.STORY_EDITOR_ENABLE = orig
+
+    def test_clean_generation_attempts_tunable_roundtrip(self):
+        from config import story
+        orig = story.CLEAN_MAX_GEN_ATTEMPTS
+        try:
+            with mock.patch("config._save_webui_state") as save_state:
+                r = self.client.post("/api/config", json={
+                    "key": "CLEAN_MAX_GEN_ATTEMPTS", "value": 3})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()["value"], 3)
+            self.assertEqual(story.CLEAN_MAX_GEN_ATTEMPTS, 3)
+            self.assertEqual(save_state.call_args.kwargs["story_tunables"]["CLEAN_MAX_GEN_ATTEMPTS"], 3)
+        finally:
+            story.CLEAN_MAX_GEN_ATTEMPTS = orig
 
     def test_config_tunable_clamped(self):
         # 超范围值被限幅（MAX_TOPIC_RETRY 上限 10）

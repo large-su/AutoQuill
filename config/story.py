@@ -186,25 +186,25 @@ STORY_MATERIAL_MODE = "sample"
 REFERENCE_NARRATIVE_SAMPLE_ENABLE = True
 
 # 读者体验实验：同一次生成内提示开篇承诺、选择后果与结尾兑现。
-# False 可恢复原提示词行为；状态进入演进方案指纹，便于后续对照。
+# False 只撤去本层指导；状态进入演进方案指纹，便于后续对照。
 READER_EXPERIENCE_ENABLE = True
 
 # 读者承诺实验：用题意驱动的阅读承诺替换经典模板中的通用爽文硬套路。
-# 纯净模式已有独立读者自检，不额外叠加。False 时逐字使用此前的经典模板，
-# 便于和旧方案做可归因对照；不影响 READER_EXPERIENCE/CRAFT 的独立开关。
+# 纯净模式不叠加本层。False 使用 V6 的简短基础模板，不恢复旧爽文硬套路；
+# 不影响 READER_EXPERIENCE/CRAFT 的独立开关。
 READER_CONTRACT_ENABLE = True
 
 # 阅读学习实验：人物选择、细节变义和规则代价，只注入抽象技法。
-# 与读者自检独立；False 可撤回本轮指导，保留 v5.2.0 的叙事兑现指导。
+# 与读者体验独立；False 只撤去技法层。
 # 不读取本地会员正文/学习笔记，不增加模型请求。
 CRAFT_LEARNING_ENABLE = True
 
 # 全文终稿编辑：正常稿增加一次审核请求；实质问题沿用既有重试预算。
-# 不可用时留存本地稿、停止本篇发布；False 可恢复只做原有检查的流程。
-STORY_EDITOR_ENABLE = True
+# 默认关闭；主动启用后，不可用时留存本地稿并停止本篇发布。
+STORY_EDITOR_ENABLE = False
 
-# 结尾兑现实验：经典模式消除强制留悬念与完整结局的冲突；False 精确恢复旧
-# DEAI_STYLE_RULE，便于同题对照和回滚。纯净模式不读取此开关。
+# 结尾指导：经典模式按题意收束；False 只撤去本句，不恢复旧强制留钩规则。
+# 纯净模式不读取此开关。
 STORY_ENDING_CLOSURE_ENABLE = True
 
 # ============================================================
@@ -385,10 +385,9 @@ STORY_GENERATE_CONCURRENCY_AUTO = True
 STORY_GENERATE_CONCURRENCY_MIN = 3
 STORY_GENERATE_CONCURRENCY_MAX = 10
 
-# 故事生成最大尝试次数（含首次）。生成失败/过短/格式不合规时，会把
-# 上一次的具体失败原因（字数/章节/长段/引号等）反馈注入重试 prompt，
-# 带反馈重试的收敛率远高于同 prompt 盲目重试。值 >=1；1 = 不重试。
-STORY_GENERATE_MAX_ATTEMPTS = 3
+# 故事生成最大尝试次数（含首次）。默认只留首稿加一次必要修复：无输出、
+# 显性内容污染、照抄风险或题目明确字数契约不符才会重试。值 >=1；1 = 不重试。
+STORY_GENERATE_MAX_ATTEMPTS = 2
 
 # ============================================================
 # 纯净模式（工作台 · 完整链路）：只保留最少必要限制
@@ -405,7 +404,7 @@ STORY_GENERATE_MAX_ATTEMPTS = 3
 
 # 纯净模式「生成 + 原创审核」的最大尝试次数（含首次）。审核不过时
 # 会把审核意见注入重试 prompt 重新创作；值 >=1；1 = 不重试。
-CLEAN_MAX_GEN_ATTEMPTS = 3
+CLEAN_MAX_GEN_ATTEMPTS = 2
 
 # 纯净模式是否启用「洗稿/抄袭对比审核」（False = 生成后直接发布，
 # 仅供需要完全零限制时关闭；默认开启以守住原创底线）
@@ -424,12 +423,12 @@ CLEAN_MIN_LIKES_FLOOR = 20
 # ============================================================
 # 纯净模式段落长度分布审核（生成后与参考回答做纯数学对比）
 # ============================================================
-# 参考回答的段落长短是「风格学习」里可量化的一部分：生成守则里已注入
-# 参考段落特征，审核阶段再实测生成文的段落分布，差异过大判不合格并重写。
+# 默认关闭，避免把段落形态差异当成原创问题。主动启用时才注入参考段落
+# 特征并检查分布；这是一项文风模仿实验，与抄袭检测独立。
 #   - bucket_diff：短(<50字)/中(50-150)/长(>150) 三段占比向量的 L1 距离/2，
 #     0=分布完全一致，1=完全相反；超过上限判不合格
 #   - avg_ratio：min(平均段长)/max(平均段长)；低于下限判不合格
 #     （如参考平均 30 字/段、生成平均 200 字/段 → avg_ratio≈0.15）
-CLEAN_PARAGRAPH_AUDIT_ENABLE = True
+CLEAN_PARAGRAPH_AUDIT_ENABLE = False
 CLEAN_PARAGRAPH_BUCKET_DIFF_MAX = 0.55
 CLEAN_PARAGRAPH_AVG_MIN_RATIO = 0.30

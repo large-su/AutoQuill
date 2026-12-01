@@ -138,7 +138,16 @@ def _lcs_with_snippet(a, b):
     return best, a[max(0, end - best):end]
 
 
-def opening_copy_signals(new_text, ref_text, min_run=None):
+def _mandated_opening_prefix(question_title):
+    """Return only a literally quoted opening that the question requires."""
+    match = re.search(
+        r'(?:以|用)\s*[「“"]([^」”"]{1,160})[」”"]\s*(?:作为|为|作)?\s*开头',
+        str(question_title or ''),
+    )
+    return _clean_chars(match.group(1), _OPENING_STORY_CHARS) if match else ''
+
+
+def opening_copy_signals(new_text, ref_text, min_run=None, *, question_title=None):
     """开篇是否与参考回答开头过度重合（学起手式 != 抄开头）。
 
     返回 {"run": 最长连续重合字数, "snippet": 重合片段, "risky": run >= min_run}。
@@ -151,6 +160,12 @@ def opening_copy_signals(new_text, ref_text, min_run=None):
             min_run = OPENING_MIN_RUN
     a = _clean_chars(new_text, _OPENING_STORY_CHARS)
     b = _clean_chars(ref_text, _OPENING_REF_CHARS)
+    mandated = _mandated_opening_prefix(question_title)
+    # A quoted required opening is shared by design.  Exempt exactly that
+    # literal prefix only when both texts really start with it; any copied
+    # continuation remains subject to the unchanged threshold.
+    if mandated and a.startswith(mandated) and b.startswith(mandated):
+        a, b = a[len(mandated):], b[len(mandated):]
     run, snippet = _lcs_with_snippet(a, b)
     return {"run": run, "snippet": snippet, "risky": run >= int(min_run)}
 

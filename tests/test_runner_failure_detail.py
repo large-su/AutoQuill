@@ -145,7 +145,8 @@ class RunnerFailureDetailTest(unittest.TestCase):
 
         workflow = WorkflowBase()
         story = '她把信放回桌上，决定明天再来。' * 50
-        with patch.object(workflow, 'select_topic', return_value='unused'), \
+        with patch('config.story.STORY_EDITOR_ENABLE', True), \
+                patch.object(workflow, 'select_topic', return_value='unused'), \
                 patch.object(workflow, 'extract_content', return_value=('题', '', {}, 'unused')), \
                 patch.object(workflow, 'maybe_checkin_interact'), \
                 patch.object(workflow, 'generate_story', return_value=story), \

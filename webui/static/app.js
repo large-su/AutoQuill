@@ -16,7 +16,9 @@ const CFG_LABELS = {
   QUESTION_SOURCE: "选题来源",
   STORY_MATERIAL_MODE: "素材模式", AUTHOR_PROFILE: "作者风格",
   ENABLE_FORMAT_RETRY: "格式重试", MIN_ANSWER_LENGTH: "最短回答",
-  STORY_EDITOR_ENABLE: "全文编辑复核",
+  STORY_EDITOR_ENABLE: "可选全文精审",
+  STORY_GENERATE_MAX_ATTEMPTS: "常规创作尝试",
+  CLEAN_MAX_GEN_ATTEMPTS: "纯净创作尝试",
   MAX_TOPIC_RETRY: "选题重试",
   ENABLE_STORY_FILTER: "故事过滤", ENABLE_MATERIAL_LIKES_GATE: "点赞门槛",
   MATERIAL_MIN_LIKES: "最低点赞",
@@ -324,12 +326,14 @@ async function openStory(name) {
 /* ---------- 配置速览 ---------- */
 
 /* 创作参数：前端可修改（POST /api/config，持久化到 webui_model.json），在设置弹窗中编辑 */
-const TUNABLE_KEYS = new Set(["MAX_TOPIC_RETRY", "MIN_ANSWER_LENGTH", "MATERIAL_MIN_LIKES", "STORY_EDITOR_ENABLE"]);
+const TUNABLE_KEYS = new Set(["MAX_TOPIC_RETRY", "MIN_ANSWER_LENGTH", "MATERIAL_MIN_LIKES", "STORY_GENERATE_MAX_ATTEMPTS", "CLEAN_MAX_GEN_ATTEMPTS", "STORY_EDITOR_ENABLE"]);
 const TUNABLE_HINTS = {
   MAX_TOPIC_RETRY: "首答不合格时最多重试次数（默认 5）",
   MIN_ANSWER_LENGTH: "首答最短字数，低于则重试（默认 500）",
   MATERIAL_MIN_LIKES: "素材最低点赞门槛（默认 200；纯净模式同样生效）",
-  STORY_EDITOR_ENABLE: "每稿增加一次全文复核；复核失败会留稿并停止发布",
+  STORY_GENERATE_MAX_ATTEMPTS: "含首稿在内的尝试上限；默认 2，即首稿加一次必要修复",
+  CLEAN_MAX_GEN_ATTEMPTS: "含首稿在内的纯净创作上限；默认 2，即首稿加一次必要修复",
+  STORY_EDITOR_ENABLE: "默认关闭。开启后每稿会额外请求全文精审；复核失败或不可用会留稿并停止发布",
 };
 
 /* 设置操作状态条（顶栏下方）：设置项修改即自动提交，成败在此反馈 */

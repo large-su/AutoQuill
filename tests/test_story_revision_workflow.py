@@ -89,7 +89,7 @@ class RevisionWorkflowTests(unittest.TestCase):
         self.assertEqual(story, self.revised)
         self.assertNotIn("previous_story", call.call_args_list[1].kwargs)
 
-    def test_safe_format_failure_is_revised_and_rechecked(self):
+    def test_format_failure_restarts_instead_of_reusing_style_draft(self):
         chains = [{"model": "format-initial"}, {"model": "format-revision"}]
 
         def generate(*_args, **_kwargs):
@@ -105,7 +105,7 @@ class RevisionWorkflowTests(unittest.TestCase):
             story, ok = self.workflow.generate_story_with_retry("题", "参考", max_attempts=2)
         self.assertTrue(ok)
         self.assertEqual(story, self.revised)
-        self.assertEqual(call.call_args_list[1].kwargs["previous_story"], self.draft)
+        self.assertNotIn("previous_story", call.call_args_list[1].kwargs)
         self.assertEqual(validate.call_count, 2)
         review.assert_called_once_with("题", self.revised)
         self.assertEqual(self.workflow._last_story_model_chain, {"model": "format-revision"})
@@ -136,6 +136,7 @@ class RevisionWorkflowTests(unittest.TestCase):
 
     def test_clean_revision_only_after_originality_passes(self):
         with patch.object(story_config, "CLEAN_AUDIT_ENABLE", False), \
+             patch.object(story_config, "STORY_EDITOR_ENABLE", True), \
              patch.object(self.workflow, "generate_clean_story", side_effect=[self.draft, self.revised]) as call, \
              patch("core.story_text.story_content_issues", return_value=[]), \
              patch("core.story_editor.review_story", side_effect=[REVISE, PASS]):
@@ -146,6 +147,7 @@ class RevisionWorkflowTests(unittest.TestCase):
 
     def test_clean_content_failure_starts_a_fresh_story(self):
         with patch.object(story_config, "CLEAN_AUDIT_ENABLE", False), \
+             patch.object(story_config, "STORY_EDITOR_ENABLE", True), \
              patch.object(self.workflow, "generate_clean_story", side_effect=[self.draft, self.revised]) as call, \
              patch("core.story_text.story_content_issues", side_effect=[[{"message": "污染"}], []]), \
              patch("core.story_editor.review_story", return_value=PASS):
@@ -158,12 +160,38 @@ class RevisionWorkflowTests(unittest.TestCase):
         rejected = {"passed": False, "verdict": "洗稿", "reasons": ["结构相似"]}
         accepted = {"passed": True, "verdict": "原创", "reasons": []}
         with patch.object(story_config, "CLEAN_AUDIT_ENABLE", True), \
+             patch.object(story_config, "STORY_EDITOR_ENABLE", True), \
              patch.object(self.workflow, "generate_clean_story", side_effect=[self.draft, self.revised]) as call, \
              patch("core.story_text.story_content_issues", return_value=[]), \
              patch("core.originality.audit_originality", side_effect=[rejected, accepted]), \
              patch("core.story_editor.review_story", return_value=PASS):
             story, audit = self.workflow.generate_clean_with_retry("题", "参考", max_attempts=2)
         self.assertEqual(story, self.revised)
+        self.assertTrue(audit["passed"])
+        self.assertNotIn("previous_story", call.call_args_list[1].kwargs)
+
+    def test_clean_explicit_length_revision_reuses_safe_draft(self):
+        short, fitted = "甲" * 70, "乙" * 100
+        with patch.object(story_config, "CLEAN_AUDIT_ENABLE", False), \
+             patch.object(story_config, "STORY_EDITOR_ENABLE", False), \
+             patch.object(self.workflow, "generate_clean_story", side_effect=[short, fitted]) as call, \
+             patch("core.story_text.story_content_issues", return_value=[]):
+            story, audit = self.workflow.generate_clean_with_retry("写80～120字微故事", "", max_attempts=2)
+        self.assertEqual(story, fitted)
+        self.assertTrue(audit["passed"])
+        self.assertEqual(call.call_args_list[1].kwargs["previous_story"], short)
+
+    def test_clean_copied_short_draft_never_becomes_length_revision_source(self):
+        short, fresh = "甲" * 70, "乙" * 100
+        rejected = {"passed": False, "verdict": "洗稿", "reasons": ["结构相似"]}
+        accepted = {"passed": True, "verdict": "原创", "reasons": []}
+        with patch.object(story_config, "CLEAN_AUDIT_ENABLE", True), \
+             patch.object(story_config, "STORY_EDITOR_ENABLE", False), \
+             patch.object(self.workflow, "generate_clean_story", side_effect=[short, fresh]) as call, \
+             patch("core.story_text.story_content_issues", return_value=[]), \
+             patch("core.originality.audit_originality", side_effect=[rejected, accepted]):
+            story, audit = self.workflow.generate_clean_with_retry("写80～120字微故事", "参考", max_attempts=2)
+        self.assertEqual(story, fresh)
         self.assertTrue(audit["passed"])
         self.assertNotIn("previous_story", call.call_args_list[1].kwargs)
 

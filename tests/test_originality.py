@@ -142,8 +142,8 @@ class TestCleanPrompt(unittest.TestCase):
         self.assertIn("知乎问题", msg)
         self.assertIn(_REF_TEXT[:12], msg)
         self.assertIn("严禁抄袭", msg)
-        self.assertIn("严禁洗稿", msg)
-        self.assertIn("学习参考高赞回答的风格", msg)
+        self.assertIn("洗稿", msg)
+        self.assertIn("不能照搬或换皮重写", msg)
         # 刻意不注入格式硬约束
         self.assertNotIn("## **N**", msg)
 
@@ -155,14 +155,19 @@ class TestCleanPrompt(unittest.TestCase):
         self.assertIn("审核判定：洗稿", msg)
 
     def test_paragraph_stats_learned_from_reference(self):
-        # 参考是短句成段 → prompt 注入对应段落特征，引导学习段落长度
+        # 段落模仿仅在主动启用时注入，默认不限制故事的排版自由。
+        from unittest import mock
         from story_prompt import build_clean_prompt
         ref = "第一段。\n\n第二段。\n\n第三段。\n\n第四段。\n\n第五段。"
-        msg, _ = build_clean_prompt("题目", ref)
+        with mock.patch("config.story.CLEAN_PARAGRAPH_AUDIT_ENABLE", False):
+            msg, _ = build_clean_prompt("题目", ref)
+        self.assertNotIn("参考回答的段落特征", msg)
+        with mock.patch("config.story.CLEAN_PARAGRAPH_AUDIT_ENABLE", True):
+            msg, _ = build_clean_prompt("题目", ref)
         self.assertIn("参考回答的段落特征", msg)
         self.assertIn("短段", msg)          # 全部 <50 字 → 以短段为主
         self.assertIn("平均每段 4 字", msg)
-        self.assertIn("段落不要", msg)
+        self.assertIn("按本题内容组织自然段", msg)
 
     def test_paragraph_stats_skip_when_no_reference(self):
         from story_prompt import build_clean_prompt
@@ -454,9 +459,11 @@ class TestParagraphSimilarity(unittest.TestCase):
     _LONG_PARA = "这是一段特别长的铺陈文字，用来模拟生成故事里的大长段。" * 6
 
     def test_ref_short_vs_new_long_fails(self):
+        from unittest import mock
         from core.originality import paragraph_similarity
         new_long = self._LONG_PARA + "\n\n" + self._LONG_PARA + "\n\n" + self._LONG_PARA
-        r = paragraph_similarity(self._REF_SHORT, new_long)
+        with mock.patch("config.story.CLEAN_PARAGRAPH_AUDIT_ENABLE", True):
+            r = paragraph_similarity(self._REF_SHORT, new_long)
         self.assertFalse(r["ok"])
         self.assertGreater(r["bucket_diff"], 0.55)
         self.assertLess(r["avg_ratio"], 0.3)
@@ -481,9 +488,11 @@ class TestParagraphSimilarity(unittest.TestCase):
             story_cfg.CLEAN_PARAGRAPH_AUDIT_ENABLE = orig
 
     def test_audit_paragraph_only_fail(self):
+        from unittest import mock
         from core.originality import audit_originality
         new_long = self._LONG_PARA + "\n\n" + self._LONG_PARA + "\n\n" + self._LONG_PARA
-        r = audit_originality("题目", new_long, self._REF_SHORT, enable_llm=False)
+        with mock.patch("config.story.CLEAN_PARAGRAPH_AUDIT_ENABLE", True):
+            r = audit_originality("题目", new_long, self._REF_SHORT, enable_llm=False)
         self.assertFalse(r["passed"])
         self.assertEqual(r["verdict"], "段落长度不符")
         self.assertTrue(any("段落" in x for x in r["reasons"]))

@@ -13,6 +13,47 @@ log = logging.getLogger(__name__)
 
 
 class BatchGenerationMixin:
+    @staticmethod
+    def _fast_story_eligibility(story, mat):
+        """No-LLM boundary shared by the optional concurrent batch paths."""
+        from core.originality import opening_copy_signals
+        from core.story_length import explicit_range_issue, is_explicit_short_form
+        from core.story_text import story_content_issues, validate_story_format
+
+        title = str(mat.get('title') or '')
+        if not story or not str(story).strip():
+            return False, "生成无正文", 0
+        if not is_explicit_short_form(title) and len(story) < 500:
+            return False, "正文少于常规 500 字", 0
+        issues = story_content_issues(story)
+        if issues:
+            return False, "正文内容检查未通过：" + "；".join(
+                issue['message'] for issue in issues[:3]), 0
+        risk = opening_copy_signals(story, mat.get('answer') or '',
+                                    question_title=title)
+        if risk.get('risky'):
+            return False, "开篇与参考回答存在连续文本重合", 0
+        length_issue = explicit_range_issue(title, story)
+        if length_issue:
+            return False, length_issue['reason'], 0
+        score, valid, details = validate_story_format(story)
+        if not valid:
+            return False, "正文可用性检查未通过：" + str(details), score
+        return True, "", score
+
+    @classmethod
+    def _record_fast_story(cls, mat, story):
+        """Keep a rejected body for local inspection, but never mark it publishable."""
+        ok, reason, score = cls._fast_story_eligibility(story, mat)
+        mat['story'] = story or None
+        mat['ok'] = ok
+        mat['format_score'] = score
+        if reason:
+            mat['failure_reason'] = reason
+        else:
+            mat.pop('failure_reason', None)
+        return ok
+
     # ============================================================
     # 质量优先批量生成（v4.7.2 回顾：旧批量曾为效率牺牲质量；
     # 本组方法与单轮链路同质：每篇走带失败原因反馈的重试循环）
@@ -141,6 +182,7 @@ class BatchGenerationMixin:
                     reverse=True)
         return scored
 
+    @staticmethod
     def _get_gen_concurrency():
         """读取故事并行生成的并发数配置。"""
         from config.story import STORY_GENERATE_CONCURRENCY
@@ -235,8 +277,7 @@ class BatchGenerationMixin:
                     ok = False
                     try:
                         story = future.result()
-                        if story and len(story) >= 500:
-                            mat['story'] = story
+                        if self._record_fast_story(mat, story):
                             mat['md_path'] = self.save_story_file(
                                 story, mat['index'],
                                 model_chain=(progress.get(mat['index']) or {}).get('model_chain') or
@@ -244,8 +285,8 @@ class BatchGenerationMixin:
                             )
                             ok = True
                         else:
-                            mat['story'] = None
-                            log.warning(f"  任务 {mat['index']} 生成结果不合格")
+                            log.warning("  任务 %s 生成结果不合格：%s",
+                                        mat['index'], mat.get('failure_reason', '无正文'))
                     except Exception as e:
                         mat['story'] = None
                         log.error(f"  任务 {mat['index']} 异常：{e}")
@@ -337,8 +378,13 @@ class BatchGenerationMixin:
         # 映射结果回 materials（与串行同款清洗与保存）
         for i, mat in enumerate(materials):
             story = results[i] if i < len(results) else None
-            if story and len(story) >= 500:
+            if self._record_fast_story(mat, story):
                 story = fix_story_format(clean_story_output(story))
+                # DOM replies are normalized after their initial eligibility;
+                # recheck the final body before it becomes a candidate.
+                if not self._record_fast_story(mat, story):
+                    log.warning("  ✗ 任务 %s 清洗后不合格：%s", mat['index'], mat['failure_reason'])
+                    continue
                 mat['story'] = story
                 chains = getattr(runner, 'model_chains', [])
                 mat['md_path'] = self.save_story_file(
@@ -347,8 +393,8 @@ class BatchGenerationMixin:
                 log.info(f"  ✓ 任务 {mat['index']} 并行生成成功"
                          f"（{len(story)} 字符）")
             else:
-                mat['story'] = None
-                log.warning(f"  ✗ 任务 {mat['index']} 并行生成失败")
+                log.warning("  ✗ 任务 %s 生成失败：%s", mat['index'],
+                            mat.get('failure_reason', '无正文'))
 
         from web_drivers import reset_driver
         reset_driver()  # 兜底关单例页（并行本身不用单例）
@@ -366,16 +412,18 @@ class BatchGenerationMixin:
                     mat['title'], mat['answer'],
                     recipe=mat.get('recipe')
                 )
-                if story and len(story) >= 500:
+                if self._record_fast_story(mat, story):
                     story = fix_story_format(clean_story_output(story))
+                    if not self._record_fast_story(mat, story):
+                        log.warning("    ✗ 清洗后不合格：%s", mat['failure_reason'])
+                        continue
                     mat['story'] = story
                     mat['md_path'] = self.save_story_file(
                         story, mat['index']
                     )
                     log.info(f"    ✓ 生成成功（{len(story)} 字符）")
                 else:
-                    mat['story'] = None
-                    log.warning("    ✗ 生成失败或过短")
+                    log.warning("    ✗ 生成失败：%s", mat.get('failure_reason', '无正文'))
             except (WorkflowCancelled, WebInteractionError):
                 raise
             except Exception as e:
@@ -448,11 +496,9 @@ class BatchGenerationMixin:
                 mat = future_to_mat[future]
                 try:
                     retry_story = future.result()
-                    if retry_story and len(retry_story) >= 500:
-                        retry_fmt, retry_valid, _ = validate_story_format(
-                            retry_story
-                        )
-                        if retry_valid and retry_fmt > mat['format_score']:
+                    if self._record_fast_story(mat, retry_story):
+                        retry_fmt = mat['format_score']
+                        if retry_fmt > 0:
                             mat['story'] = retry_story
                             mat['format_score'] = retry_fmt
                             mat['md_path'] = self.save_story_file(
@@ -492,9 +538,7 @@ class BatchGenerationMixin:
         """Web 并行重试不合规文章（复用并行调度器，保留 fmt_score 严格大于语义）。"""
         from story_prompt import build_story_prompt
         from story_generation import _load_author_profile_or_none
-        from core.story_text import (
-            clean_story_output, fix_story_format, validate_story_format
-        )
+        from core.story_text import clean_story_output, fix_story_format
         from web_drivers.parallel import ParallelWebRunner
         from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
 
@@ -536,24 +580,23 @@ class BatchGenerationMixin:
         retried_ok = 0
         for i, mat in enumerate(non_compliant):
             retry_story = results[i] if i < len(results) else None
-            if retry_story and len(retry_story) >= 500:
+            if retry_story:
                 retry_story = fix_story_format(
                     clean_story_output(retry_story)
                 )
-                retry_fmt, retry_valid, _ = validate_story_format(
-                    retry_story
-                )
-                if retry_valid and retry_fmt > mat['format_score']:
-                    mat['story'] = retry_story
-                    mat['format_score'] = retry_fmt
-                    chains = getattr(runner, 'model_chains', [])
-                    mat['md_path'] = self.save_story_file(
-                        retry_story, f"{mat['index']}_retry",
-                        model_chain=(chains[i] if i < len(chains) else None) or {'channel': 'unknown'}
-                    )
-                    compliant.append(mat)
-                    retried_ok += 1
-                    log.info(f"  ✓ 任务 {mat['index']} 重试合规（{retry_fmt}/10）")
+                if self._record_fast_story(mat, retry_story):
+                    retry_fmt = mat['format_score']
+                    if retry_fmt > 0:
+                        mat['story'] = retry_story
+                        mat['format_score'] = retry_fmt
+                        chains = getattr(runner, 'model_chains', [])
+                        mat['md_path'] = self.save_story_file(
+                            retry_story, f"{mat['index']}_retry",
+                            model_chain=(chains[i] if i < len(chains) else None) or {'channel': 'unknown'}
+                        )
+                        compliant.append(mat)
+                        retried_ok += 1
+                        log.info(f"  ✓ 任务 {mat['index']} 重试合规（{retry_fmt}/10）")
                 else:
                     log.info(f"  ✗ 任务 {mat['index']} 重试仍不合规，标记废稿")
             else:
@@ -565,9 +608,7 @@ class BatchGenerationMixin:
 
     def _batch_retry_web_serial(self, non_compliant, compliant):
         """Web 串行重试不合规文章（原有逻辑）"""
-        from core.story_text import (
-            clean_story_output, fix_story_format, validate_story_format
-        )
+        from core.story_text import clean_story_output, fix_story_format
         from web_drivers.browser_pool import WorkflowCancelled, WebInteractionError
 
         retried_ok = 0
@@ -579,22 +620,21 @@ class BatchGenerationMixin:
                     mat['title'], mat['answer'],
                     recipe=mat.get('recipe')
                 )
-                if retry_story and len(retry_story) >= 500:
+                if retry_story:
                     retry_story = fix_story_format(
                         clean_story_output(retry_story)
                     )
-                    retry_fmt, retry_valid, _ = validate_story_format(
-                        retry_story
-                    )
-                    if retry_valid and retry_fmt > mat['format_score']:
-                        mat['story'] = retry_story
-                        mat['format_score'] = retry_fmt
-                        mat['md_path'] = self.save_story_file(
-                            retry_story, f"{mat['index']}_retry"
-                        )
-                        compliant.append(mat)
-                        retried_ok += 1
-                        log.info(f"  ✓ 重试合规（{retry_fmt}/10）")
+                    if self._record_fast_story(mat, retry_story):
+                        retry_fmt = mat['format_score']
+                        if retry_fmt > 0:
+                            mat['story'] = retry_story
+                            mat['format_score'] = retry_fmt
+                            mat['md_path'] = self.save_story_file(
+                                retry_story, f"{mat['index']}_retry"
+                            )
+                            compliant.append(mat)
+                            retried_ok += 1
+                            log.info(f"  ✓ 重试合规（{retry_fmt}/10）")
                     else:
                         log.info("  ✗ 重试仍不合规，标记废稿")
             except (WorkflowCancelled, WebInteractionError):

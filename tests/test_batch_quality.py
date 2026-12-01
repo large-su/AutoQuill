@@ -122,6 +122,112 @@ class RunOneStoryQualityTest(unittest.TestCase):
         self.assertFalse(mat["ok"])
 
 
+class FastBatchEligibilityTest(unittest.TestCase):
+    def test_microfiction_range_and_normal_story_are_accepted(self):
+        micro = {"title": "写80～120字微故事", "answer": "参考回答"}
+        normal = {"title": "普通故事", "answer": "参考回答"}
+        self.assertTrue(BatchGenerationMixin._fast_story_eligibility("甲" * 100, micro)[0])
+        self.assertTrue(BatchGenerationMixin._fast_story_eligibility("乙" * 500, normal)[0])
+
+    def test_fast_path_rejects_wrong_range_copy_and_meta(self):
+        micro = {"title": "写80～120字微故事", "answer": "参考回答"}
+        self.assertFalse(BatchGenerationMixin._fast_story_eligibility("甲" * 70, micro)[0])
+        copied = "这是完全相同的参考开头文本。" + "甲" * 600
+        copy_mat = {"title": "普通故事", "answer": copied + "其余参考"}
+        self.assertFalse(BatchGenerationMixin._fast_story_eligibility(copied, copy_mat)[0])
+        meta = {"title": "普通故事", "answer": "参考"}
+        self.assertFalse(BatchGenerationMixin._fast_story_eligibility(
+            "写作计划：先安排人物冲突。" + "甲" * 600, meta)[0])
+
+    def test_rejected_fast_body_is_retained_but_not_publishable(self):
+        mat = {"title": "写80～120字微故事", "answer": "参考"}
+        self.assertFalse(BatchGenerationMixin._record_fast_story(mat, "甲" * 70))
+        self.assertEqual(mat["story"], "甲" * 70)
+        self.assertFalse(mat["ok"])
+        self.assertIn("题目要求80～120字", mat["failure_reason"])
+
+
+class FastBatchPathIntegrationTest(unittest.TestCase):
+    class _Fast(BatchGenerationMixin):
+        def __init__(self):
+            self.saved = []
+
+        def save_story_file(self, story, index=None, model_chain=None):
+            self.saved.append((story, index, model_chain))
+            return f"output/{index}.md"
+
+    def test_api_fast_path_accepts_microfiction_and_preserves_chain(self):
+        fake = self._Fast()
+        mat = {"index": 1, "title": "写80～120字微故事", "answer": "参考"}
+        def generate(_title, _answer, task_id, progress, **_kwargs):
+            progress[task_id] = {"model_chain": {"channel": "api"}}
+            return "甲" * 100
+        with mock.patch("story_generation.generate_story_parallel", side_effect=generate), \
+             mock.patch("config.story.STORY_GENERATE_CONCURRENCY_AUTO", False), \
+             mock.patch("config.story.STORY_GENERATE_CONCURRENCY", 1):
+            fake._batch_generate_api([mat], lambda *_: None, lambda: None)
+        self.assertTrue(mat["ok"])
+        self.assertEqual(mat["story"], "甲" * 100)
+        self.assertEqual(fake.saved[0][2], {"channel": "api"})
+
+    def test_web_serial_fast_path_accepts_microfiction(self):
+        fake = self._Fast()
+        fake._generate_web = mock.Mock(return_value="乙" * 100)
+        mat = {"index": 1, "title": "写80～120字微故事", "answer": "参考"}
+        with mock.patch("web_drivers.reset_driver"):
+            fake._batch_generate_web_serial([mat])
+        self.assertTrue(mat["ok"])
+        self.assertEqual(fake.saved[0][0], "乙" * 100)
+
+    def test_fast_run_batch_budget_one_does_not_retry_or_publish_bad_body(self):
+        from workflows.base import WorkflowBase
+        import config
+        workflow = WorkflowBase()
+        material = {"title": "写80～120字微故事", "answer": "参考", "url": "u"}
+        calls = []
+        def generate(*args, **_kwargs):
+            calls.append(args[0])
+            return "甲" * 70
+        with mock.patch.object(config, "LLM_MODE", "api"), \
+             mock.patch("config.story.BATCH_QUALITY_FIRST", False), \
+             mock.patch("config.story.STORY_EDITOR_ENABLE", False), \
+             mock.patch("config.story.STORY_GENERATE_MAX_ATTEMPTS", 1), \
+             mock.patch.object(workflow, "collect_materials_batch", return_value=[material]), \
+             mock.patch.object(workflow, "_ai_screen_questions", side_effect=lambda rows, _n: rows), \
+             mock.patch.object(workflow, "save_story_file", return_value="output/bad.md"), \
+             mock.patch.object(workflow, "publish") as publish, \
+             mock.patch("story_generation.generate_story_parallel", side_effect=generate), \
+             mock.patch("config.story.STORY_GENERATE_CONCURRENCY_AUTO", False), \
+             mock.patch("config.story.STORY_GENERATE_CONCURRENCY", 1):
+            self.assertEqual(workflow.run_batch(1, 1), 0)
+        self.assertEqual(len(calls), 1)
+        publish.assert_not_called()
+
+    def test_fast_run_batch_retries_once_and_publishes_repaired_microfiction(self):
+        from workflows.base import WorkflowBase
+        import config
+        workflow = WorkflowBase()
+        material = {"title": "写80～120字微故事", "answer": "参考", "url": "u"}
+        drafts = ["甲" * 70, "乙" * 100]
+        def generate(*_args, **_kwargs):
+            return drafts.pop(0)
+        with mock.patch.object(config, "LLM_MODE", "api"), \
+             mock.patch("config.story.BATCH_QUALITY_FIRST", False), \
+             mock.patch("config.story.STORY_EDITOR_ENABLE", False), \
+             mock.patch("config.story.STORY_GENERATE_MAX_ATTEMPTS", 2), \
+             mock.patch.object(workflow, "collect_materials_batch", return_value=[material]), \
+             mock.patch.object(workflow, "_ai_screen_questions", side_effect=lambda rows, _n: rows), \
+             mock.patch.object(workflow, "save_story_file", return_value="output/story.md"), \
+             mock.patch.object(workflow, "publish", return_value=True) as publish, \
+             mock.patch("story_generation.generate_story_parallel", side_effect=generate), \
+             mock.patch("workflows.workflow_batch.time.sleep", return_value=None), \
+             mock.patch("config.story.STORY_GENERATE_CONCURRENCY_AUTO", False), \
+             mock.patch("config.story.STORY_GENERATE_CONCURRENCY", 1):
+            self.assertEqual(workflow.run_batch(1, 1), 1)
+        self.assertEqual(drafts, [])
+        publish.assert_called_once()
+
+
 class BatchQualityGenerationTest(unittest.TestCase):
 
     def test_api_quality_parallel_processes_all(self):

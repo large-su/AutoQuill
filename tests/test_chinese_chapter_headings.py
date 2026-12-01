@@ -14,11 +14,10 @@ class ChineseMarkdownChapterHeadingTest(unittest.TestCase):
         text = self._story([f"## **{n}**" for n in "一二三四五六"])
         self.assertEqual(count_chapter_headings(text), 6)
 
-    def test_chinese_markdown_heading_first_line_lacks_intro(self):
+    def test_chinese_markdown_heading_first_line_is_usable(self):
         text = self._story([f"## **{n}**" for n in "一二三四五六"], intro="")
         score, valid, details = validate_story_format(text.lstrip())
-        self.assertFalse(valid)
-        self.assertIn("引言", details)
+        self.assertEqual((score, valid, details), (10, True, {}))
 
     def test_chinese_markdown_story_valid_with_chapters(self):
         text = self._story([f"## **{n}**" for n in "一二三四五六"])

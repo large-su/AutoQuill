@@ -78,6 +78,13 @@ class TestFingerprints(unittest.TestCase):
         hits = C.match_fingerprints(CHAT_UNRELATED)
         self.assertEqual(C.fingerprint_weight(hits), 0)
 
+    def test_v6_classic_and_clean_prompts_are_still_recognized(self):
+        from story_prompt import build_story_prompt, build_clean_prompt
+        for build in (build_story_prompt, build_clean_prompt):
+            prompt, _ = build('题目', '参考正文')
+            hits = C.match_fingerprints(prompt)
+            self.assertGreaterEqual(C.fingerprint_weight(hits), C.CONFIRM_WEIGHT)
+
     def test_single_weak_hit_is_not_confirmed(self):
         hits = C.match_fingerprints("这篇故事潜力如何")
         self.assertEqual(hits, ["故事潜力"])

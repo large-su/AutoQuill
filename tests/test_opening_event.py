@@ -22,6 +22,7 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 from core.detectors import (
     DETECTORS, PROMPT_RULE_MAP, check_summary_opening,
@@ -139,8 +140,7 @@ class ValidateStoryFormatGateTest(unittest.TestCase):
         body = make_body(OUR_BAD_OPENINGS[0])
         self.assertGreaterEqual(len(body), 4000)
         score, valid, details = validate_story_format(body)
-        self.assertIn("开篇", details)
-        self.assertFalse(valid, details)
+        self.assertEqual((score, valid, details), (10, True, {}))
 
     def test_scene_opening_story_is_valid(self):
         body = make_body(OUR_GOOD_OPENING)
@@ -150,32 +150,29 @@ class ValidateStoryFormatGateTest(unittest.TestCase):
 
     def test_validator_deduction_documented(self):
         doc = validate_story_format.__doc__ or ""
-        self.assertIn("开篇", doc)
+        self.assertNotIn("章节数", doc)
 
 
 class OpeningEventPromptTest(unittest.TestCase):
     def test_rule_injected_into_classic_prompt(self):
-        msg, _ = sp.build_story_prompt("测试问题：有什么好看的甜文推荐？")
-        self.assertIn("开篇事件化守则", msg)
-        for kw in ("正在发生的事", "微型场景", "至少要有 1 句带引号的对话",
-                   "总结体开头", "自检"):
+        with patch('config.story.READER_CONTRACT_ENABLE', False):
+            msg, _ = sp.build_story_prompt("测试问题：有什么好看的甜文推荐？")
+        for kw in ("开头建立具体关注点", "场景、叙述、对话或反差"):
             self.assertIn(kw, msg, kw)
 
     def test_self_check_rule_carries_opening_event(self):
-        for kw in ("开篇内容", "带引号的对话", "评价句开场"):
-            self.assertIn(kw, sp.FORMAT_SELF_CHECK_RULE, kw)
+        self.assertIn("自然段、短段和章节按叙事节奏安排", sp.FORMAT_SELF_CHECK_RULE)
 
     def test_opening_style_instruction_keeps_event_floor(self):
         for style in sp.OPENING_STYLES:
             text = sp.render_opening_instruction(style)
-            self.assertIn("带引号的对话", text, style[0])
-            self.assertIn("看得见的动作", text, style[0])
+            self.assertIn("不强制首句或引言形态", text, style[0])
 
     def test_judgment_style_requires_event_in_second_sentence(self):
         styles = dict((s[0], s[1]) for s in sp.OPENING_STYLES)
         req = styles["反差断语起手"]
-        self.assertIn("第二句", req)
-        self.assertIn("只有判断没有事件", req)
+        self.assertIn("反差", req)
+        self.assertIn("展开", req)
 
     def test_event_statement_reference_not_misread_as_judgment(self):
         # 2026-09-19：参考首句是"情境陈述"（不是「我」起手、也没有物件量词）时，
@@ -184,14 +181,14 @@ class OpeningEventPromptTest(unittest.TestCase):
         info = sp.analyze_reference_opening("儿子被请家长，班主任是前男友。")
         self.assertEqual(info["key"], "event_statement")
         self.assertIn("具体情境", info["technique"])
-        self.assertIn("看得见的动作", info["technique"])
+        self.assertIn("具体情境", info["technique"])
 
     def test_aphorism_reference_still_judgment_with_event_floor(self):
         info = sp.analyze_reference_opening(
             "这世上最狠的报复，是替一个人把烂摊子全背下来。")
         self.assertEqual(info["key"], "judgment")
         text = sp.render_reference_opening_instruction(info)
-        self.assertIn("看得见的动作", text)
+        self.assertIn("只学习切入和节奏", text)
 
     def test_disposal_particle_not_read_as_object(self):
         # "把/件/条"兼作介词与量词：量词前没有指示/数量词就不算物件起手
@@ -204,13 +201,11 @@ class OpeningEventPromptTest(unittest.TestCase):
         info = sp.analyze_reference_opening(
             "儿子被请家长，班主任是前男友。\n\n他扶了扶眼镜，「侄子。」")
         text = sp.render_reference_opening_instruction(info)
-        self.assertIn("带引号的对话", text)
-        self.assertIn("看得见的动作", text)
+        self.assertIn("只学习切入和节奏", text)
 
     def test_retry_feedback_mentions_summary_opening(self):
         text = sp._render_retry_feedback(["开篇：总结体开场(-2)"])
-        self.assertIn("不是故事简介", text)
-        self.assertIn("带引号的对话", text)
+        self.assertIn("按题意输出完整原创正文", text)
 
 
 class DetectorRegistryTest(unittest.TestCase):

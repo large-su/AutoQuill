@@ -14,7 +14,7 @@ class RevisionPromptTests(unittest.TestCase):
                 '第三人称，完整结局', '参考不应再次注入', recipe={'hook': '旧配方不再注入'},
                 feedback='补足两人的相互选择', previous_story=draft)
         self.assertIn(draft, prompt)
-        self.assertGreater(prompt.index('## 发布前自检'), prompt.index(draft) + len(draft))
+        self.assertGreater(prompt.index('## 篇幅与排版'), prompt.index(draft) + len(draft))
         self.assertIn('补足两人的相互选择', prompt)
         self.assertIn('第三人称，完整结局', prompt)
         self.assertNotIn('参考不应再次注入', prompt)
@@ -60,15 +60,15 @@ class RevisionPromptTests(unittest.TestCase):
                  patch('config.story.STORY_MATERIAL_MODE', material):
                 prompt, _ = build_story_prompt('写4000到5000字的故事', '自创参考。',
                                                recipe={'hook': '一个具体问题'}, opening_auto=False)
-            self.assertEqual(prompt.count('## 发布前自检'), 1)
+            self.assertEqual(prompt.count('## 篇幅与排版'), 1)
             self.assertNotIn('每节 600-800 字', prompt)
             self.assertNotIn('每节不少于', prompt)
             self.assertNotIn('5000-7000', prompt)
-            self.assertIn('第一节接着推进', prompt)
-            self.assertIn('谁知道什么', prompt)
+            self.assertIn('不强加章节数量', prompt)
+            self.assertIn('题目有字数上限就不能超过', prompt)
             # Fixed tiny material catches accidental re-stacking of the old
             # repeated rules, independently of production reference length.
-            self.assertLess(len(prompt), 4200)
+            self.assertLess(len(prompt), 2000)
 
 
 if __name__ == '__main__':

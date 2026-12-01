@@ -70,8 +70,8 @@ class TestGenerateStoryWithRetry(unittest.TestCase):
         import config
         config.LLM_MODE = self._orig_llm_mode
 
-    def test_succeeds_on_second_attempt_with_feedback(self):
-        """首版格式不合规 → 重试版合规 → 返回合规版，且重试带了反馈。"""
+    def test_style_only_format_diagnostics_do_not_trigger_rewrite(self):
+        """章节/篇幅等风格诊断不能把可读稿推入重写循环。"""
         calls = []
 
         def fake_gen(title, answer, feedback=None):
@@ -84,11 +84,10 @@ class TestGenerateStoryWithRetry(unittest.TestCase):
             story, ok = self.wf.generate_story_with_retry("题", "参考")
 
         self.assertTrue(ok)
-        self.assertEqual(story, _valid_story())
-        # 第 1 次无反馈；第 2 次带上一版失败原因（格式分支的内容）
+        self.assertEqual(story, _long_invalid_story())
+        # 仅是旧格式规则的诊断，因此不应请求第二版。
         self.assertIsNone(calls[0])
-        self.assertIsNotNone(calls[1])
-        self.assertIn("章节", calls[1])
+        self.assertEqual(len(calls), 1)
 
     def test_opening_copy_risk_triggers_rewrite(self):
         """开篇与参考回答连续重合（模仿起手式变成了抄开头）→ 判抄、带反馈重写。
@@ -144,8 +143,8 @@ class TestGenerateStoryWithRetry(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("字数过短", calls[1])
 
-    def test_exhaust_returns_best_and_false_all_with_feedback(self):
-        """多版都不合规 → 返回最高分版本 + ok=False，且每轮重试带反馈。"""
+    def test_style_diagnostics_do_not_exhaust_retry_budget(self):
+        """不再因旧格式分数耗尽生成预算。"""
         calls = []
 
         def fake_gen(title, answer, feedback=None):
@@ -157,13 +156,10 @@ class TestGenerateStoryWithRetry(unittest.TestCase):
             story, ok = self.wf.generate_story_with_retry(
                 "题", "参考", max_attempts=3)
 
-        self.assertFalse(ok)
+        self.assertTrue(ok)
         self.assertEqual(story, _long_invalid_story())
-        self.assertEqual(len(calls), 3)
-        # 第 1 次无反馈，第 2/3 次都带反馈
+        self.assertEqual(len(calls), 1)
         self.assertIsNone(calls[0])
-        self.assertIsNotNone(calls[1])
-        self.assertIsNotNone(calls[2])
 
     def test_no_output_returns_none_and_false(self):
         """模型无输出 → 返回 (None, False)，不崩溃。"""
@@ -182,9 +178,34 @@ class TestGenerateStoryWithRetry(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(m.call_count, 1)
 
-    def test_max_attempts_default_is_three(self):
-        """重试上限默认 3（含首次），可配置。"""
-        self.assertEqual(story_config.STORY_GENERATE_MAX_ATTEMPTS, 3)
+    def test_explicit_microfiction_range_overrides_generic_minimum(self):
+        """80–120 字题不应被默认 500 字门槛改写成长篇。"""
+        story = "甲" * 100
+        with mock.patch.object(self.wf, "generate_story", return_value=story) as generate, \
+             mock.patch("core.story_text.validate_story_format", return_value=(10, True, {})), \
+             mock.patch("core.story_editor.review_story") as review:
+            result, ok = self.wf.generate_story_with_retry("写80～120字微故事", "")
+        self.assertTrue(ok)
+        self.assertEqual(result, story)
+        generate.assert_called_once()
+        review.assert_not_called()
+
+    def test_microfiction_intent_without_numeric_range_overrides_generic_minimum(self):
+        story = "甲" * 120
+        with mock.patch.object(self.wf, "generate_story", return_value=story) as generate, \
+             mock.patch("core.story_text.validate_story_format", return_value=(10, True, {})):
+            result, ok = self.wf.generate_story_with_retry("可以用雨夜开头写一篇微故事吗？", "")
+        self.assertTrue(ok)
+        self.assertEqual(result, story)
+        generate.assert_called_once()
+
+    def test_long_form_number_does_not_trigger_short_form_intent(self):
+        from core.story_length import is_explicit_short_form
+        self.assertFalse(is_explicit_short_form("请写10000字长篇故事"))
+
+    def test_max_attempts_default_is_two(self):
+        """默认首稿加一次必要修复；可由设置显式上调。"""
+        self.assertEqual(story_config.STORY_GENERATE_MAX_ATTEMPTS, 2)
 
 
 class TestRetryFeedbackRendering(unittest.TestCase):
@@ -197,9 +218,6 @@ class TestRetryFeedbackRendering(unittest.TestCase):
             feedback=["字数过短（仅 1234 字，要求至少 500 字）"])
         self.assertIn("上一稿需要重新创作的原因", user_message)
         self.assertIn("字数过短（仅 1234 字", user_message)
-        self.assertIn("至少6节", user_message)
-        self.assertIn("未指定篇幅时写约4500-5500字", user_message)
-        self.assertEqual(user_message.count("## 发布前自检"), 1)
 
     def test_build_prompt_without_feedback_is_unchanged(self):
         from story_prompt import build_story_prompt

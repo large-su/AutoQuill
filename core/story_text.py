@@ -557,256 +557,32 @@ def restore_bare_chapter_headings(text):
 
 
 def fix_story_format(text):
-    """
-    对 LLM 生成的故事做格式后处理，自动修复常见格式问题。
-
-    修复项：
-    1. 中文引号 "" "" → 「」
-    2. 标题行检测与删除（第一行是 # 标题 或 **标题** → 移除）
-    3. AI 废话前缀删除
-    3.5 状态机智能断句：句末标点后插入换行（引号/括号内不受影响）
-    3.6 破折号替换：非对话区域 —— → ，（去 AI 化）
-    3.7 分割线清除：删除章节内的 --- / *** / ~~~ 等装饰性分隔线
-    4. 孤立单换行 → 双换行
-    5. 压缩多余空行
-
-    返回修复后的文本。
-    """
-    if not text or not text.strip():
+    if not text or not str(text).strip():
         return text
-
-    # --- 1. 中文引号替换 ---
-    # 成对替换：左引号→「，右引号→」
-    text = text.replace('“', '「').replace('”', '」')
-    text = text.replace('„', '「').replace('‟', '」')
-    # 半角双引号也替换（常出现在 AI 输出中）
-    # 用状态机配对：奇数次出现的 " → 「，偶数次 → 」
-    result_chars = []
-    dq_count = 0
-    for ch in text:
-        if ch == '"':
-            dq_count += 1
-            result_chars.append('「' if dq_count % 2 == 1 else '」')
-        else:
-            result_chars.append(ch)
-    text = ''.join(result_chars)
-
-    # --- 2. 标题行检测与删除 ---
-    # 检测第一非空行是否为标题（# 标题 / **标题**），是则删除整行
-    lines = text.split('\n')
-    first_non_empty_idx = None
-    for i, line in enumerate(lines):
-        if line.strip():
-            first_non_empty_idx = i
-            break
-    if first_non_empty_idx is not None:
-        first_line = lines[first_non_empty_idx].strip()
-        # H1 标题：# 某某某（但排除空 # 和 ## **N** 章节标题）
-        is_h1 = bool(re.match(r'^#\s+(?!\*\*\d+\*\*).+', first_line))
-        # 纯加粗标题行：**某某某**（整行只有一组加粗）
-        is_bold_title = bool(re.match(r'^\*\*[^*]+\*\*$', first_line))
-        if is_h1 or is_bold_title:
-            lines.pop(first_non_empty_idx)
-            text = '\n'.join(lines).lstrip()
-
-    # --- 3. AI 废话前缀删除 ---
-    ai_prefixes = ['好的，', '好的!', '好的！', '收到，', '收到！', '明白，', '明白！',
-                   '以下是', '根据您', '当然可以', '没问题',
-                   '好的\n', '收到\n', '明白\n']
-    stripped = text.lstrip()
-    for prefix in ai_prefixes:
-        if stripped.startswith(prefix):
-            stripped = stripped[len(prefix):].lstrip()
-            break
-    text = stripped
-
-    # --- 3.4 丢失的章节标题补回（只读到 innerText 的通道只剩裸章节号）---
-    # DeepSeek 2026-09-19 事故：## **N** 被渲染成 h2 元素，innerText 只剩
-    # "1/2/3…"，格式校验「章节 0 个」必扣 4 分 → 字数略欠的合规稿直接判废。
-    # 驱动侧已改为逐块重建 markdown（base.MARKDOWN_REBUILD_JS），这里是
-    # 文本侧兜底：判据从严（见 restore_bare_chapter_headings）。
-    text = restore_bare_chapter_headings(text)
-
-    # --- 3.5 状态机智能断句 ---
-    # 在引号/括号/书名号外的句号、问号、感叹号后强制插入双换行
-    text = enforce_short_sentences(text)
-
-    # --- 3.6 破折号替换 ---
-    # AI 生成的故事经常过度使用 ——，这是最明显的 AI 写作痕迹之一。
-    # 对话「」内的 ——（如「等等——」）保留，其余替换为逗号。
-    text = replace_em_dashes(text)
-
-    # --- 3.7 分割线清除 ---
-    # 模型在章节内常插入装饰性分隔线，章节是连续叙事，不应有分割线
-    # 匹配独立成行的：---  ***  ___  ~~~  ───  ……
-    text = re.sub(r'^\s*[-*=_~─]{3,}\s*$', '', text, flags=re.MULTILINE)
-    text = re.sub(r'^\s*[.。…]{4,}\s*$', '', text, flags=re.MULTILINE)
-    # 清除因此产生的连续空行（后面 step 5 会统一压缩）
-
-    # --- 4. 孤立单\n → \n\n（知乎需要空行才能正确分段）---
-    # (?<!\n)\n(?!\n) 匹配前后都不是\n的孤立换行符
-    text = re.sub(r'(?<!\n)\n(?!\n)', '\n\n', text)
-
-    # --- 5. 压缩3个以上连续换行为2个（清理多余空行）---
-    text = re.sub(r'\n{3,}', '\n\n', text)
-
-    return text.strip()
+    normalized = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    return normalized.strip()
 
 
 # ============================================================
 # 格式合规检测
 # ============================================================
 
+# The default validator is a usability/content gate, not a literary grader.
+# Chapter count, opening shape, paragraph length, punctuation, quotes, numeric
+# density and target length remain available to independent tools, but cannot
+# trigger an automatic rewrite or publication rejection here.
 def validate_story_format(text):
-    """
-    对故事文本做格式合规检测，返回 (score, is_valid, details)。
-
-    评分规则（基础分 10，及格线 >= 6；引言缺失一票否决，直接 is_valid=False）：
-    0. 引言：第一非空行必须是故事正文；是章节标题/标签/分割线则缺引言，减 4 分并强制不合格
-    1. 章节标题至少 6 个，少 1 个减 1 分，封顶减 4 分。认三种形态：
-       规范 ## **N**、容错「第N章」、丢语法的裸章节号（独占一行的 1-2 位数字）
-    2. 长段落检测（阈值=PARA_LENGTH_THRESHOLD 字）：
-       >5% 减 2 分，>10% 减 3 分，>20% 减 5 分
-    3. 对话引号：中文引号 "" "" 出现 >= 5 次减 5 分
-    4. 字数：<4000 减 2 分；<2000 额外减 3 分
-    5. AI 废话前缀：出现减 2 分；首行是写作计划/自我汇报 → 减 2 分且一票否决
-    6. 量化密度：命中减 1-2 分（软性）
-    7. 环境空镜：空镜开场减 2 / 纯景段减 1（软性）
-    8. 开篇总结体：引言是故事简介/情绪自述（无场景无对话）减 2 分，并一票否决
-    """
-    if not text or not text.strip():
-        return 0, False, {"章节": -10, "字数": 0, "原因": "空文本"}
-
-    score = 10
-    details = {}
-    content_issues = story_content_issues(text)
-    if content_issues:
-        details["内容"] = "；".join(issue["message"] for issue in content_issues[:3])
-        if len(content_issues) > 3:
-            details["内容"] += f"（另有 {len(content_issues) - 3} 处）"
-
-    # --- 0. 引言存在性（先于章节检测：第一节之前必须有独立引言段）---
-    # 判定极简（用户要求）：只看第一个非空行。它是正文故事文字 → 有引言；
-    # 它是章节标题（## **N** / 第一章 / 裸章节号）、'引言/引子'标签、
-    # 或分割线 → 缺引言。不限制长度/句数——模型产出 1-2 句干脆开场即算达标。
-    # ★ 引言缺失是一票否决项：上来就是章节标题的故事直接判不合格，
-    #   扣分之外还强制 is_valid=False，防止"其他项满分冲抵"放行。
-    intro_ok = False
-    intro_reason = None
-    for line in text.split(chr(10)):
-        s = line.strip()
-        if not s:
-            continue  # 跳过前导空行
-        if is_chapter_heading_line(s):
-            intro_reason = ("开头直接是章节标题、缺少引言段（请在正文最前面"
-                            "补 3-8 句、60-300 字的引言，先抛冲突/钩子再进入章节）")
-        elif s.startswith(("引言", "引子")) and len(s) < 12:
-            intro_reason = "第一段是'引言/引子'标签而非正文（去掉标签，直接写引言正文）"
-        elif re.match(r'^[\-\*_]{3,}\s*$', s):
-            intro_reason = "第一段是分割线、缺少引言正文"
-        else:
-            intro_ok = True  # 第一个非空行是正文 → 有引言
-        break
-    if not intro_ok:
-        score -= 4
-        details["引言"] = f"{intro_reason or '正文第一段缺失'}(-4)"
-
-    # --- 1. 章节标题检测（规范 ## **N** + 容错：第N章 / 裸章节号）---
-    chapter_count = count_chapter_headings(text)
-    if chapter_count < 6:
-        penalty = min(6 - chapter_count, 4)  # 封顶减 4 分
-        score -= penalty
-        details["章节"] = f"{chapter_count}个(-{penalty})"
-
-    # --- 2. 长段落检测（三级分档，避免正常叙事被误杀）---
-    paras = [l for l in text.split('\n') if l.strip() and not l.strip().startswith('#')]
-    if paras:
-        long_paras = sum(1 for p in paras if len(p.strip()) > PARA_LENGTH_THRESHOLD)
-        ratio = long_paras / len(paras)
-        if ratio > 0.20:
-            score -= 5
-            details["长段"] = f"{ratio:.0%}({long_paras}段>{PARA_LENGTH_THRESHOLD}字)(-5)"
-        elif ratio > 0.10:
-            score -= 3
-            details["长段"] = f"{ratio:.0%}({long_paras}段>{PARA_LENGTH_THRESHOLD}字)(-3)"
-        elif ratio > 0.05:
-            score -= 2
-            details["长段"] = f"{ratio:.0%}({long_paras}段>{PARA_LENGTH_THRESHOLD}字)(-2)"
-
-    # --- 3. 对话引号检测 ---
-    cn_quotes = len(re.findall(r'["“”„‟]', text))
-    if cn_quotes >= 5:
-        score -= 5
-        details["引号"] = f"{cn_quotes}次(-5)"
-
-    # --- 4. 字数检测（门槛对齐 8节×500字=4000字）---
-    char_count = len(text)
-    if char_count < 4000:
-        score -= 2
-        details["字数"] = f"{char_count}字(-2)"
-    if char_count < 2000:
-        score -= 3
-        details["字数"] = f"{char_count}字(-2-3)"
-
-    # --- 5. AI 废话前缀 / 首行是写作计划（自我汇报）---
-    # 2026-09-20 真机事故：模型把「我严格遵循…格式、文风要求，采用反差断语
-    # 开篇打造合规引言，搭建 6 + 章节…」当成第一行，清洗没认出来 → 直接
-    # 当引言发布。这类首行不是故事正文，与「引言缺失」同级：扣分 + 一票否决。
-    first_100 = text[:100]
-    ai_prefixes = ['好的', '收到', '明白', '以下是', '根据您', '当然可以', '没问题']
-    first_line = next((ln for ln in text.split(chr(10)) if ln.strip()), "")
-    plan_intro = _is_meta_plan_line(first_line)
-    if plan_intro or any(p in first_100 for p in ai_prefixes):
-        score -= 2
-        details["废话"] = ("首行是写作计划/自我汇报，不是故事正文(-2)"
-                          if plan_intro else "-2")
-
-    # --- 6. 量化密度（防数字堆砌 AI 味）：软性减分 + 反馈提示 ---
-    qd = check_quant_density(text)
-    if qd.get("flagged"):
-        if qd.get("stack_ratio", 0) > QUANT_STACK_RATIO:
-            score -= 2
-            details["量化"] = f"{qd.get('reason', '')}(-2)"
-        else:
-            score -= 1
-            details["量化"] = f"{qd.get('reason', '')}(-1)"
-
-    # --- 7. 惰性环境空镜（死描写）：空镜开场/纯景段 → 软性减分 + 反馈 ---
-    sd = check_scene_dump(text)
-    if sd.get("flagged"):
-        if sd.get("open_flagged"):
-            score -= 2  # 空镜开场最劝退
-            details["环境空镜"] = f"{sd.get('reason', '')}(-2)"
-        else:
-            score -= 1
-            details["环境空镜"] = f"{sd.get('reason', '')}(-1)"
-
-    # --- 8. 开篇总结体（简介式引言）：减分 + 否决 + 重试反馈 ---
-    # 用户口径（2026-09-19）："前五六句既没有情节推进，也没有冲突，全是情绪和环境，
-    # 每个字都认识却抓不住重点"。引言是"微型场景"还是"故事简介"是硬形态，可判定。
-    # ★ 本项与"引言缺失"同为一票否决：开篇写成故事简介 = 读者第一屏读不下去，
-    #   属于"宁可不发也不发废稿"的问题（用户 2026-09-19 口径）。
-    so = check_summary_opening(text)
-    opening_bad = bool(so.get("flagged"))
-    if opening_bad:
-        score -= 2
-        details["开篇"] = f"{so.get('reason', '')}(-2)"
-
-    score = max(score, 0)
-    if content_issues:
-        # 批量重试按分数择优；非法正文归零，保证合格重写稿能替换它。
-        score = 0
-    # 一票否决三项：① 引言缺失（上来就是章节标题）；② 开篇是总结体（引言写成
-    # 了故事简介/情绪自述）；③ 首行是写作计划（模型把"我严格遵循…要求"
-    # 当正文）。其余项满分也不能放行。
-    # 保持三元组契约；内容门禁独立于普通格式项，直接否决。
-    is_valid = (score >= 6 and intro_ok and not opening_bad and not plan_intro
-                and not content_issues)
-
-    log.info(f"  格式检测：{score}/10 {'✓合规' if is_valid else '✗不合规'}"
-             f"{' (' + ', '.join(f'{k}:{v}' for k, v in details.items()) + ')' if details else ''}")
-
-    return score, is_valid, details
+    if not text or not str(text).strip():
+        return 0, False, {"原因": "空文本"}
+    issues = story_content_issues(text)
+    if issues:
+        details = {"内容": "；".join(issue["message"] for issue in issues[:3])}
+        if len(issues) > 3:
+            details["内容"] += f"（另有 {len(issues) - 3} 处）"
+        log.info("  故事正文可用性：0/10 ✗含明确非故事/元内容")
+        return 0, False, details
+    log.info("  故事正文可用性：10/10 ✓可用（文学质量由独立评分/编辑负责）")
+    return 10, True, {}
 
 
 # ============================================================

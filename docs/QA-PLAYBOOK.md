@@ -44,6 +44,8 @@ python -m unittest tests.test_updater tests.test_update_ui
 ```
 
 ### 大范围或公共模块改动（完整回归）
+
+V6 写作改动按[写作策略](WRITING-STRATEGY.md)验收：自然段、引号、破折号、不同开篇与短篇可正常输出；空稿、照抄、明确非故事内容、题目数字范围不符继续拦截。覆盖经典四素材模式、极简纯净、可选精审、定向篇幅修订与批量并行路径；真实样稿使用隔离数据目录，不自动公开发布。API 流中断的部分正文不能当成成功稿。
 ```bash
 python tests/run_all.py
 # 前端交互大改时按需运行 Playwright 全流程

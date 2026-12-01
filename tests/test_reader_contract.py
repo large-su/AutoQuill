@@ -40,13 +40,8 @@ class ReaderContractTest(unittest.TestCase):
                 if material != 'recipe':
                     self.assertIn(self.REFERENCE, message)
 
-    def test_disable_selects_original_template_verbatim(self):
-        for material, legacy_marker in (
-            ('sample', '开篇前 ~1000 字只铺垫'),
-            ('reference', '开篇前 ~1000 字只铺垫'),
-            ('recipe', '至少 2 层套娃真相'),
-            ('recipe_and_reference', '至少 2 层套娃真相'),
-        ):
+    def test_disable_keeps_short_title_driven_base(self):
+        for material in ('sample', 'reference', 'recipe', 'recipe_and_reference'):
             with self.subTest(material=material), \
                  patch('config.story.STORY_MATERIAL_MODE', material), \
                  patch('config.story.READER_CONTRACT_ENABLE', False):
@@ -54,8 +49,11 @@ class ReaderContractTest(unittest.TestCase):
                     self.TITLE, self.REFERENCE, recipe=self.RECIPE,
                     opening_auto=False,
                 )
-                self.assertIn(legacy_marker, message)
+                self.assertIn(self.TITLE, message)
                 self.assertNotIn('这篇故事要让读者看到哪个具体问题被解决', message)
+                for hard_rule in ('开篇前 ~1000 字只铺垫', '至少 2 层套娃真相',
+                                  '一次打脸四部曲', '每节末尾留钩子'):
+                    self.assertNotIn(hard_rule, message)
 
     def test_clean_does_not_gain_duplicate_guidance_and_retry_stays_last(self):
         with patch('config.story.READER_CONTRACT_ENABLE', True):
@@ -64,7 +62,7 @@ class ReaderContractTest(unittest.TestCase):
         self.assertEqual(mode, '纯净模式')
         self.assertNotIn('## 阅读承诺（按题意取舍）', message)
         self.assertNotIn('## **N**', message)
-        self.assertGreater(message.index('修正原创问题'), message.index('## 读者体验'))
+        self.assertGreater(message.index('修正原创问题'), message.index('## 知乎问题'))
 
     def test_clean_disable_is_exactly_the_previous_prompt(self):
         with patch('config.story.READER_CONTRACT_ENABLE', False):

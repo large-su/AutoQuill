@@ -27,10 +27,19 @@ class CraftLearningTest(unittest.TestCase):
                     learned, new_mode = builder('温柔日常，第三人称，不要反转', '原创风格样本。', **kwargs)
                     retry, _ = builder('温柔日常，第三人称，不要反转', '原创风格样本。', feedback='请修正上次的问题', **kwargs)
                 self.assertEqual(old_mode, new_mode)
-                self.assertEqual(learned.count(CRAFT_LEARNING_RULE), 1)
+                if mode == 'clean':
+                    self.assertNotIn(CRAFT_LEARNING_RULE, learned)
+                else:
+                    self.assertEqual(learned.count(CRAFT_LEARNING_RULE), 1)
                 self.assertEqual(learned.replace(CRAFT_LEARNING_RULE, ''), baseline)
-                self.assertEqual(learned.count(READER_EXPERIENCE_RULE), 1)
-                self.assertGreater(retry.index('请修正上次的问题'), retry.index(CRAFT_LEARNING_RULE))
+                if mode == 'clean':
+                    self.assertNotIn(READER_EXPERIENCE_RULE, learned)
+                else:
+                    self.assertEqual(learned.count(READER_EXPERIENCE_RULE), 1)
+                if mode == 'clean':
+                    self.assertGreater(retry.index('请修正上次的问题'), retry.index('## 知乎问题'))
+                else:
+                    self.assertGreater(retry.index('请修正上次的问题'), retry.index(CRAFT_LEARNING_RULE))
                 if mode == 'clean':
                     self.assertNotIn('## **N**', learned)
 
@@ -38,7 +47,7 @@ class CraftLearningTest(unittest.TestCase):
         with patch('config.story.READER_EXPERIENCE_ENABLE', False), \
              patch('config.story.CRAFT_LEARNING_ENABLE', True):
             message, _ = build_clean_prompt('题目', '')
-        self.assertIn(CRAFT_LEARNING_RULE, message)
+        self.assertNotIn(CRAFT_LEARNING_RULE, message)
         self.assertNotIn(READER_EXPERIENCE_RULE, message)
 
     def test_generation_scheme_records_toggle_without_private_notes(self):

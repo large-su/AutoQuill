@@ -176,53 +176,48 @@ class TestReplaceEmDashes(unittest.TestCase):
 
 
 class TestFixStoryFormat(unittest.TestCase):
-    def test_curly_quotes_normalized(self):
+    def test_quotes_are_preserved(self):
         out = fix_story_format("她说“你好”他说”再见“")
-        self.assertIn("「你好」", out)
+        self.assertEqual(out, "她说“你好”他说”再见“")
 
-    def test_h1_title_removed(self):
+    def test_h1_title_preserved(self):
         out = fix_story_format("# 故事标题\n\n正文第一行。")
-        self.assertNotIn("# 故事标题", out)
+        self.assertIn("# 故事标题", out)
 
-    def test_bold_title_removed(self):
+    def test_bold_title_preserved(self):
         out = fix_story_format("**故事标题**\n\n正文第一行。")
-        self.assertNotIn("**故事标题**", out)
+        self.assertIn("**故事标题**", out)
 
-    def test_ai_prefix_stripped(self):
+    def test_ai_prefix_preserved_for_content_gate(self):
         out = fix_story_format("好的，马上为您创作。\n\n正文。")
-        self.assertFalse(out.startswith("好的"))
+        self.assertTrue(out.startswith("好的"))
 
-    def test_em_dashes_replaced(self):
+    def test_em_dashes_preserved(self):
         out = fix_story_format("他想了想——然后点头。")
-        self.assertIn("，", out)
-        self.assertNotIn("——", out)
+        self.assertIn("——", out)
 
-    def test_separator_lines_removed(self):
+    def test_separator_lines_preserved(self):
         out = fix_story_format("正文。\n\n---\n\n另一段。")
-        self.assertNotIn("---", out)
+        self.assertIn("---", out)
 
-    def test_single_newlines_merged_to_double(self):
+    def test_single_newlines_preserved(self):
         out = fix_story_format("第一行。\n第二行。")
-        self.assertEqual(out, "第一行。\n\n第二行。")
+        self.assertEqual(out, "第一行。\n第二行。")
 
-    def test_triple_newlines_compressed(self):
+    def test_extra_newlines_preserved(self):
         out = fix_story_format("第一段。\n\n\n\n第二段。")
-        self.assertNotIn("\n\n\n", out)
+        self.assertIn("\n\n\n", out)
 
     def test_empty_input(self):
         self.assertIsNone(fix_story_format(None))
         self.assertEqual(fix_story_format("   "), "   ")
 
-    def test_bare_chapter_numbers_restored_to_markdown(self):
-        # ★ 2026-09-19 事故回归：网页端把 ## **N** 渲染成 h2，只读 innerText
-        # 的通道（DeepSeek）只剩裸章节号 → 格式校验「章节 0 个」必扣 4 分，
-        # 字数略欠的合规稿被判废（当天 5 轮里 4 篇完整稿是这么丢的）
+    def test_plain_numeric_lines_are_not_rewritten_by_default(self):
+        # DOM 驱动负责恢复实际标题；通用后处理不能猜测数字行的含义。
         text = "\n\n".join(["引言第一段。", "1", "第一章正文。",
                               "2", "第二章正文。", "3", "第三章正文。"])
         out = fix_story_format(text)
-        self.assertIn("## **1**", out)
-        self.assertIn("## **3**", out)
-        self.assertEqual(count_chapter_headings(out), 3)
+        self.assertEqual(out, text)
 
     def test_bare_numbers_not_looking_like_chapters_kept(self):
         # 判据从严：倒计时 3/2/1 与只有两行的数字不动（不是章节骨架）
@@ -255,14 +250,12 @@ class TestValidateStoryFormat(unittest.TestCase):
         self.assertTrue(valid, details)
         self.assertGreaterEqual(score, 6)
 
-    def test_missing_intro_penalized(self):
-        # 第一行直接是章节标题 → 缺引言 -2 分且 details 带 引言 键
+    def test_missing_intro_is_still_usable(self):
         para = "这是正文内容。" * 7
         chapters = [f"## **{i}**\n\n" + (para + "\n\n") * 14 + para for i in range(1, 9)]
         body = "\n\n".join(chapters)
         score, valid, details = validate_story_format(body)
-        self.assertIn("引言", details)
-        self.assertGreaterEqual(details["引言"] if isinstance(details["引言"], str) else "", "")
+        self.assertEqual((score, valid, details), (10, True, {}))
 
     def test_first_line_story_text_is_intro(self):
         # 第一行是短句正文 → 有引言，不扣分（用户诉求：任一正文开头即达标）
@@ -270,8 +263,7 @@ class TestValidateStoryFormat(unittest.TestCase):
         score, valid, details = validate_story_format(body)
         self.assertNotIn("引言", details)
 
-    def test_meta_plan_first_line_vetoes(self):
-        # 首行是写作计划/自我汇报 = 不是故事正文：与"引言缺失"同级，一票否决
+    def test_meta_plan_remains_a_content_gate(self):
         para = "这是正文内容。" * 7
         chapters = [f"## **{i}**\n\n" + (para + "\n\n") * 14 + para
                     for i in range(1, 9)]
@@ -280,25 +272,25 @@ class TestValidateStoryFormat(unittest.TestCase):
         body = plan + "\n\n" + "\n\n".join(chapters)
         score, valid, details = validate_story_format(body)
         self.assertFalse(valid, details)
-        self.assertIn("废话", details)
+        self.assertIn("内容", details)
 
-    def test_missing_chapters_penalized(self):
+    def test_missing_chapters_are_usable(self):
         body = "## **1**\n\n" + "这是正文。" * 500 + "\n\n## **2**\n\n" + "这是正文。" * 500
         score, valid, _ = validate_story_format(body)
-        self.assertLessEqual(score, 6)
+        self.assertEqual((score, valid), (10, True))
 
-    def test_ai_prefix_penalized(self):
+    def test_ai_prefix_is_usable_without_explicit_meta_content(self):
         body = "好的，这是故事开头。" + "正文。" * 3000 + "\n\n## **1**\n\n正文。" * 6
         score, valid, details = validate_story_format(body)
-        self.assertIn("废话", details)
+        self.assertEqual((score, valid, details), (10, True, {}))
 
-    def test_long_paragraph_penalized(self):
+    def test_long_paragraph_is_usable(self):
         long_para = "这是超长段落内容。" * 30  # 300+ 字
         body = "## **1**\n\n" + long_para + "\n\n## **2**\n\n" + long_para + "\n\n"
         body += "## **3**\n\n" + long_para + "\n\n## **4**\n\n" + long_para + "\n\n"
         body += "## **5**\n\n" + long_para + "\n\n## **6**\n\n" + long_para
         score, valid, details = validate_story_format(body)
-        self.assertIn("长段", details)
+        self.assertEqual((score, valid, details), (10, True, {}))
 
     def test_bare_chapter_numbers_counted(self):
         # ★ 2026-09-19：丢 markdown 语法的通道只剩裸章节号（1/2/3…），
@@ -323,12 +315,10 @@ class TestValidateStoryFormat(unittest.TestCase):
         self.assertNotIn("章节", details, details)
         self.assertTrue(valid, details)
 
-    def test_bare_number_first_line_is_missing_intro(self):
-        # 裸章节号也是章节标题：开头就是它 → 缺引言（一票否决）
+    def test_bare_number_first_line_is_usable(self):
         body = "1\n\n## **1**\n\n" + "这是正文。" * 600
         score, valid, details = validate_story_format(body)
-        self.assertIn("引言", details)
-        self.assertFalse(valid)
+        self.assertEqual((score, valid, details), (10, True, {}))
 
     def test_prose_number_line_not_counted_as_chapter(self):
         # 正文里的普通数字行（带文字）不算章节，避免凭空加分

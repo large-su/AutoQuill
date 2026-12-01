@@ -1,15 +1,15 @@
-﻿# AutoQuill v5.15.1
+﻿# AutoQuill v6.0.0
 
 本地的**知乎故事创作助手**：自动选题 → 学习指定作者的文风生成故事 → 写入知乎草稿。
 一键安装，无需 Python、无需命令行。
 
 | 项目 | 内容 |
 |---|---|
-| **当前版本** | v5.15.1|
+| **当前版本** | v6.0.0|
 | **平台** | Windows 10 / 11（x64） |
 | **发布页** | [Releases](https://github.com/large-su/AutoQuill/releases) |
 | **变更记录** | [CHANGELOG.md](CHANGELOG.md) |
-| **文档** | [开发者文档](docs/DEVELOPER.md) · [测试与质量手册](docs/QA-PLAYBOOK.md) · [提交规范](CONTRIBUTING.md) · [发布规范](docs/RELEASE-GUIDE.md) |
+| **文档** | [写作策略](docs/WRITING-STRATEGY.md) · [开发者文档](docs/DEVELOPER.md) · [测试与质量手册](docs/QA-PLAYBOOK.md) · [提交规范](CONTRIBUTING.md) · [发布规范](docs/RELEASE-GUIDE.md) |
 
 ---
 
@@ -83,7 +83,7 @@
 **校验安装包**（可选）：同目录的 `.sha256` 文件为安装包的 SHA256 值。
 
 ```powershell
-certutil -hashfile AutoQuill-Setup-5.15.1.exe SHA256
+certutil -hashfile AutoQuill-Setup-6.0.0.exe SHA256
 ```
 
 ---
@@ -121,8 +121,8 @@ certutil -hashfile AutoQuill-Setup-5.15.1.exe SHA256
 
 | 模式 | 行为 |
 |---|---|
-| 经典模式 · 完整链路 | 选题 → 提取 → 生成 → 写入草稿（带格式守则） |
-| 纯净模式 · 完整链路 | 流量选题 → 提取 → 极简生成 → 审核 → 写入草稿 |
+| 经典模式 · 完整链路 | 选题 → 提取 → 参考与作者文风创作 → 写入草稿 |
+| 纯净模式 · 完整链路 | 流量选题 → 提取 → 极简创作 → 原创对比 → 写入草稿 |
 | 批量运行 | 一次运行多轮完整链路 |
 | 环节测试 | 只跑单个环节（如仅生成，不发布） |
 
