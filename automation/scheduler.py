@@ -249,6 +249,7 @@ class AutomationScheduler:
         # 续做：按台账里「今天已完成的量」扣减配额后再生成排班（用户明确要求）
         day_data = planner.materialize_day(now, plan, day_data,
                                            store.done_counts(day))
+        self._apply_paired_constraints(now, day, day_data)
         day_data = planner.apply_catch_up(now, plan, day_data)
         self._ledger_skips(now, day, day_data)
         self._save_day_if_changed(day, day_data)
@@ -401,7 +402,8 @@ class AutomationScheduler:
             current_job = dict(job)
             schedule.append(current_job)
         elif finished:
-            for key in ("status", "started_at", "finished_at", "note", "planned_at"):
+            for key in ("status", "started_at", "finished_at", "note",
+                        "planned_at", "produced_qid", "paired_write_key"):
                 if key in job:
                     current_job[key] = job[key]
         return current, current_job
@@ -529,6 +531,106 @@ class AutomationScheduler:
             self._run_progress = dict(st.get("progress") or {}) or {
                 "text": st.get("message") or "", "pct": None}
 
+    # ---------------- 先写后发配对保护 ----------------
+
+    def _skip_paired_job(self, now, day, job, note):
+        """配对的撰写没有产出新稿：跳过发布且不动既有存稿（不触发熔断）。"""
+        job["status"] = STATUS_SKIPPED
+        job["units"] = 0
+        job["finished_at"] = now.strftime("%Y-%m-%dT%H:%M:%S")
+        job["note"] = note
+        key = job.get("key")
+        already = (self._ledgered_day == day and key in self._ledgered_keys)
+        if not already:
+            store.append_ledger({
+                "day": day, "key": key, "type": job.get("type"),
+                "status": STATUS_SKIPPED, "units": 0,
+                "planned_at": job.get("planned_at"),
+                "finished_at": job["finished_at"],
+                "message": note, "artifacts": [],
+                "dry_run": bool(job.get("dry_run")),
+            })
+            self._ledgered_keys.add(key or "")
+        return {"ok": False, "status": STATUS_SKIPPED, "units": 0,
+                "message": note}
+
+    def _apply_paired_constraints(self, now, day, day_data):
+        """tick 前处理配对发布：撰写失败则跳过；撰写完成则绑定 produced_qid。"""
+        schedule = day_data.get("schedule") or []
+        by_key = {j.get("key"): j for j in schedule if j.get("key")}
+        changed = False
+        for job in schedule:
+            if job.get("type") != "publish_drafts":
+                continue
+            if job.get("status") != STATUS_PLANNED:
+                continue
+            if job.get("manual") or job.get("dry_run"):
+                continue
+            paired_key = job.get("paired_write_key")
+            if not paired_key:
+                continue
+            write_job = by_key.get(paired_key)
+            if not write_job or write_job.get("type") != "full_chain":
+                continue
+            write_status = write_job.get("status")
+            if write_status == STATUS_DONE:
+                qid = write_job.get("produced_qid")
+                if qid:
+                    params = dict(job.get("params") or {})
+                    if str(params.get("qid") or "") != str(qid):
+                        params["qid"] = str(qid)
+                        job["params"] = params
+                        changed = True
+                continue
+            if write_status in (STATUS_PLANNED, STATUS_RUNNING):
+                continue
+            self._skip_paired_job(now, day, job, planner.PAIR_FAILED_SKIP_NOTE)
+            changed = True
+        return changed
+
+    def _bind_pair_qid(self, schedule, write_key, qid):
+        """把已产出新稿的 qid 同步到仍在等待的配对发布作业。"""
+        for job in schedule or []:
+            if (job.get("type") == "publish_drafts"
+                    and job.get("status") == STATUS_PLANNED
+                    and job.get("paired_write_key") == write_key):
+                params = dict(job.get("params") or {})
+                params["qid"] = str(qid)
+                job["params"] = params
+
+    def _guard_paired_publish(self, now, day, job, day_data):
+        """派发前的配对检查：终止失败 → 跳过；完成 → 绑 qid；未完成 → 等待。"""
+        if job.get("type") != "publish_drafts":
+            return None
+        if job.get("manual") or job.get("dry_run"):
+            return None
+        paired_key = job.get("paired_write_key")
+        if not paired_key:
+            return None
+        schedule = day_data.get("schedule") or []
+        write_job = next(
+            (w for w in schedule
+             if w.get("key") == paired_key and w.get("type") == "full_chain"),
+            None)
+        if write_job is None:
+            return None
+        write_status = write_job.get("status")
+        if write_status == STATUS_DONE:
+            qid = write_job.get("produced_qid")
+            if qid:
+                params = dict(job.get("params") or {})
+                if str(params.get("qid") or "") != str(qid):
+                    params["qid"] = str(qid)
+                    job["params"] = params
+            return None
+        if write_status in (STATUS_PLANNED, STATUS_RUNNING):
+            return {"ok": False, "status": STATUS_PLANNED, "units": 0,
+                    "message": "配对的撰写尚未完成，暂不发布"}
+        self._skip_paired_job(now, day, job, planner.PAIR_FAILED_SKIP_NOTE)
+        self._save_day_if_changed(day, day_data)
+        return {"ok": False, "status": STATUS_SKIPPED, "units": 0,
+                "message": planner.PAIR_FAILED_SKIP_NOTE}
+
     # ---------------- 执行单个作业 ----------------
 
     def _publication_guard(self, now, job, day, day_data, plan):
@@ -620,6 +722,10 @@ class AutomationScheduler:
                 return {"ok": False, "status": STATUS_PLANNED, "units": 0,
                         "message": "任务已重新排班，尚未到执行时间"}
             current_plan = store.load_plan()
+            blocked_pair = self._guard_paired_publish(
+                started, day, job, day_data)
+            if blocked_pair is not None:
+                return blocked_pair
             blocked = self._publication_guard(started, job, day, day_data, current_plan)
             if blocked is not None:
                 return blocked
@@ -690,6 +796,14 @@ class AutomationScheduler:
                                    + (result.get("message") or ""))[:200]
                 else:
                     job["note"] = (result.get("message") or job.get("note") or "")[:200]
+                if (job.get("type") == "full_chain"
+                        and job.get("status") == STATUS_DONE
+                        and result.get("qid")):
+                    produced = str(result.get("qid") or "").strip()
+                    if produced:
+                        job["produced_qid"] = produced
+                        self._bind_pair_qid(day_data.get("schedule") or [],
+                                            job.get("key"), produced)
                 store.append_ledger({
                     "day": day, "key": job["key"], "type": job["type"],
                     "status": job["status"], "planned_at": job.get("planned_at"),

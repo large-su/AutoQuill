@@ -40,6 +40,11 @@ CATCH_UP_GRACE_MINUTES = 10
 # 视为「已消耗配额」的状态（失败不算消耗，会重试/顺延）
 _CONSUMED = (STATUS_DONE, STATUS_RUNNING)
 
+# 先写后发：发布槽位与写完作业至少相隔的分钟数（+0~10 分钟随机抖动）
+PAIR_PUBLISH_DELAY_MINUTES = 25
+PAIR_WAIT_NOTE = "先写后发：等待配对撰写完成"
+PAIR_FAILED_SKIP_NOTE = "配对的撰写未产出新草稿，本次跳过（不动既有存稿）"
+
 
 def plan_fingerprint(plan) -> str:
     """影响排班的字段指纹（变了就重排未执行部分）。"""
@@ -54,6 +59,7 @@ def plan_fingerprint(plan) -> str:
         "gap_jitter": plan.get("gap_jitter_ratio"),
         "jitter": plan.get("jitter_minutes"),
         "catch_up": plan.get("catch_up"),
+        "pair_write_publish": bool(plan.get("pair_write_publish", True)),
         "tasks": {t: {k: v for k, v in (cfg or {}).items() if k != "params"}
                   for t, cfg in (plan.get("tasks") or {}).items()},
         "params": {t: (cfg or {}).get("params")
@@ -165,6 +171,301 @@ def _done_jobs(schedule, task_type):
     return [j for j in schedule
             if j.get("type") == task_type and j.get("status") in _CONSUMED]
 
+
+def _parse_job_time(job):
+    """作业的代表时间（完成/开始优先，其次计划时间）；不可解析返回 None。"""
+    stamp = (job.get("finished_at") or job.get("started_at")
+             or job.get("planned_at") or "")
+    try:
+        return datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pair_write_enabled(plan):
+    """配对排班是否生效：开关打开且撰写/发布均启用、已实现且有配额。"""
+    if not bool(plan.get("pair_write_publish", True)):
+        return False
+    tasks = plan.get("tasks") or {}
+    write_cfg = tasks.get("full_chain") or {}
+    pub_cfg = tasks.get("publish_drafts") or {}
+    return bool(
+        write_cfg.get("enabled")
+        and TASK_TYPES["full_chain"].get("implemented")
+        and int(write_cfg.get("daily_cap") or 0) > 0
+        and pub_cfg.get("enabled")
+        and TASK_TYPES["publish_drafts"].get("implemented")
+        and int(pub_cfg.get("daily_cap") or 0) > 0)
+
+
+def _build_repeating_jobs(day, plan, task_type, schedule, counters,
+                          not_before, *, end_override=None):
+    """多班任务的标准排班（与旧 _build_schedule 逻辑一致，可覆盖窗口终点）。"""
+    meta = TASK_TYPES[task_type]
+    cfg = (plan.get("tasks") or {}).get(task_type) or {}
+    cap = int(cfg.get("daily_cap") or 0)
+    out = []
+    ctx = {}
+    if not (cfg.get("enabled") and meta["implemented"] and cap > 0):
+        return out, ctx
+    done = _done_jobs(schedule, task_type)
+    done_n = max(len(done), int(counters.get(task_type) or 0))
+    remaining = cap - done_n
+    if remaining <= 0:
+        return out, ctx
+    cfg_gap = cfg.get("min_gap_minutes") or plan.get("min_gap_minutes") or 60
+    min_gap = float(cfg_gap)
+    spread = float(plan.get("gap_jitter_ratio") or 0.0)
+    jitter = float(plan.get("jitter_minutes") or 0)
+    seed = "%s|%s|%s" % (day, plan_fingerprint(plan), task_type)
+    rng = random.Random(seed)
+    win_start, win_end = _window_bounds(day, plan, cfg)
+    if end_override is not None and end_override < win_end:
+        win_end = end_override
+    last_done = None
+    for job in done:
+        t = _parse_job_time(job)
+        if t is not None and (last_done is None or t > last_done):
+            last_done = t
+    eff_start = win_start
+    if last_done is not None:
+        eff_start = max(win_start, last_done + timedelta(minutes=min_gap))
+    if not_before is not None and not_before > eff_start:
+        eff_start = not_before
+    window_minutes = (win_end - eff_start).total_seconds() / 60.0
+    limit = feasible_count(window_minutes, min_gap)
+    ctx = {"eff_start": eff_start, "win_start": win_start, "win_end": win_end,
+           "min_gap": min_gap, "limit": limit, "done_n": done_n,
+           "remaining": remaining, "last_done": last_done, "rng": rng}
+    if remaining > limit:
+        out.append({
+            "key": job_key(task_type, day, "overflow", 0),
+            "type": task_type, "planned_at": "",
+            "status": STATUS_SKIPPED, "units": 0,
+            "params": cfg.get("params") or {},
+            "note": ("配额 %d %s 排不下：时段剩 %.0f 分钟、最小间隔 %.0f 分钟 → "
+                     "最多 %d %s（已按上限排班；想多排就拉长时段或调小间隔）"
+                     % (cap, meta["unit"], window_minutes, min_gap, limit,
+                        meta["unit"])),
+        })
+    if limit <= 0:
+        return out, ctx
+    times = spread_times(eff_start, win_end, min(remaining, limit), min_gap, rng,
+                         jitter_minutes=jitter, spread=spread)
+    used_keys = {j.get("key") for j in schedule}
+    slot = done_n
+    for when in times:
+        while job_key(task_type, day, "slot", slot) in used_keys:
+            slot += 1
+        out.append({
+            "key": job_key(task_type, day, "slot", slot),
+            "type": task_type,
+            "planned_at": when.replace(microsecond=0).isoformat(),
+            "status": STATUS_PLANNED,
+            "units": 1,
+            "params": cfg.get("params") or {},
+            "note": "",
+        })
+        slot += 1
+    return out, ctx
+
+
+def _build_paired_jobs(day, plan, schedule, counters, not_before):
+    """先写后发：先排撰写，再把发布槽位与撰写作业配对排班。"""
+    tasks = plan.get("tasks") or {}
+    write_cfg = tasks.get("full_chain") or {}
+    pub_cfg = tasks.get("publish_drafts") or {}
+    _, pub_win_end = _window_bounds(day, plan, pub_cfg)
+    write_win_start, write_win_end = _window_bounds(day, plan, write_cfg)
+    write_end = None
+    if pub_win_end <= write_win_end:
+        tightened = pub_win_end - timedelta(minutes=PAIR_PUBLISH_DELAY_MINUTES)
+        if tightened > write_win_start:
+            write_end = tightened
+    fc_jobs, _fc_ctx = _build_repeating_jobs(
+        day, plan, "full_chain", schedule, counters, not_before,
+        end_override=write_end)
+
+    pub_meta = TASK_TYPES["publish_drafts"]
+    cap = int(pub_cfg.get("daily_cap") or 0)
+    pd_out = []
+    if not (pub_cfg.get("enabled") and pub_meta["implemented"] and cap > 0):
+        return pd_out, fc_jobs
+    done = _done_jobs(schedule, "publish_drafts")
+    done_n = max(len(done), int(counters.get("publish_drafts") or 0))
+    remaining = cap - done_n
+    if remaining <= 0:
+        return pd_out, fc_jobs
+    cfg_gap = pub_cfg.get("min_gap_minutes") or plan.get("min_gap_minutes") or 60
+    min_gap = float(cfg_gap)
+    spread = float(plan.get("gap_jitter_ratio") or 0.0)
+    jitter = float(plan.get("jitter_minutes") or 0)
+    seed = "%s|%s|%s" % (day, plan_fingerprint(plan), "publish_drafts")
+    rng = random.Random(seed)
+    win_start, win_end = _window_bounds(day, plan, pub_cfg)
+    last_done = None
+    for job in done:
+        t = _parse_job_time(job)
+        if t is not None and (last_done is None or t > last_done):
+            last_done = t
+    eff_start = win_start
+    if last_done is not None:
+        eff_start = max(win_start, last_done + timedelta(minutes=min_gap))
+    if not_before is not None and not_before > eff_start:
+        eff_start = not_before
+    window_minutes = (win_end - eff_start).total_seconds() / 60.0
+    limit = feasible_count(window_minutes, min_gap)
+    overflow = None
+    if remaining > limit:
+        overflow = {
+            "key": job_key("publish_drafts", day, "overflow", 0),
+            "type": "publish_drafts", "planned_at": "",
+            "status": STATUS_SKIPPED, "units": 0,
+            "params": pub_cfg.get("params") or {},
+            "note": ("配额 %d %s 排不下：时段剩 %.0f 分钟、最小间隔 %.0f 分钟 → "
+                     "最多 %d %s（已按上限排班；想多排就拉长时段或调小间隔）"
+                     % (cap, pub_meta["unit"], window_minutes, min_gap, limit,
+                        pub_meta["unit"])),
+        }
+    if limit <= 0:
+        if overflow:
+            pd_out.append(overflow)
+        return pd_out, fc_jobs
+    slot_limit = min(remaining, limit)
+
+    consumed_keys = {j.get("paired_write_key") for j in schedule
+                     if j.get("type") == "publish_drafts"
+                     and j.get("paired_write_key")
+                     and j.get("status") in _CONSUMED}
+    unlinked_done_pubs = len([j for j in done if not j.get("paired_write_key")])
+    active_fc = [j for j in schedule
+                 if j.get("type") == "full_chain"
+                 and j.get("status") in (STATUS_DONE, STATUS_RUNNING)
+                 and j.get("key") not in consumed_keys]
+    active_fc.sort(key=lambda j: str(j.get("finished_at") or j.get("started_at")
+                                     or j.get("planned_at") or ""))
+    if unlinked_done_pubs > 0:
+        # 已有未配对的旧发布消耗了早先的撰写产出，避免把已发过的早先撰写再次配对。
+        done_only = [j for j in active_fc if j.get("status") == STATUS_DONE]
+        running_only = [j for j in active_fc if j.get("status") == STATUS_RUNNING]
+        active_fc = done_only[unlinked_done_pubs:] + running_only
+    planned_fc = [j for j in fc_jobs
+                  if j.get("type") == "full_chain"
+                  and j.get("status") == STATUS_PLANNED]
+    planned_fc.sort(key=lambda j: str(j.get("planned_at") or ""))
+    candidates = active_fc + planned_fc
+
+    specs = []
+    prev_pub = last_done
+    for idx in range(slot_limit):
+        if idx >= len(candidates):
+            break
+        write_job = candidates[idx]
+        write_key = write_job.get("key")
+        if write_job.get("status") == STATUS_DONE:
+            write_time = _parse_job_time(write_job) or eff_start
+        else:
+            try:
+                write_time = datetime.fromisoformat(write_job.get("planned_at") or "")
+            except (TypeError, ValueError):
+                write_time = eff_start
+        lower = write_time + timedelta(
+            minutes=PAIR_PUBLISH_DELAY_MINUTES + rng.randint(0, 10))
+        pub_time = max(eff_start, lower)
+        if prev_pub is not None:
+            pub_time = max(pub_time, prev_pub + timedelta(minutes=min_gap))
+        params = dict(pub_cfg.get("params") or {})
+        if write_job.get("status") == STATUS_DONE and write_job.get("produced_qid"):
+            params["qid"] = str(write_job.get("produced_qid"))
+        if pub_time > win_end:
+            specs.append({
+                "when": None, "status": STATUS_SKIPPED, "units": 0,
+                "params": params, "paired_write_key": write_key,
+                "note": PAIR_WAIT_NOTE + "；配对的发布时间超出今日发布窗口，本次跳过",
+                "order": idx,
+            })
+            continue
+        specs.append({
+            "when": pub_time, "status": STATUS_PLANNED, "units": 1,
+            "params": params, "paired_write_key": write_key,
+            "note": PAIR_WAIT_NOTE, "order": idx,
+        })
+        prev_pub = pub_time
+
+    paired_count = min(slot_limit, len(candidates))
+    unpaired_count = slot_limit - paired_count
+    if unpaired_count > 0:
+        unpaired_times = spread_times(eff_start, win_end, unpaired_count,
+                                      min_gap, rng, jitter_minutes=jitter,
+                                      spread=spread)
+        for i, when in enumerate(unpaired_times):
+            specs.append({
+                "when": when, "status": STATUS_PLANNED, "units": 1,
+                "params": dict(pub_cfg.get("params") or {}),
+                "paired_write_key": None, "note": "",
+                "order": paired_count + i,
+            })
+
+    # 发布槽位之间保持同类最小间隔（只往后推，不提前到撰写完成之前）
+    planned_specs = [s for s in specs if s["status"] == STATUS_PLANNED]
+    planned_specs.sort(key=lambda s: s["when"])
+    prev = last_done
+    for spec in planned_specs:
+        when = spec["when"]
+        floor = eff_start
+        if prev is not None:
+            floor = max(floor, prev + timedelta(minutes=min_gap))
+        if when < floor:
+            when = floor
+        if when > win_end:
+            spec["status"] = STATUS_SKIPPED
+            spec["units"] = 0
+            spec["when"] = None
+            spec["note"] = ((spec.get("note") or "")
+                            + "；排班超出今日发布窗口，本次跳过")
+            continue
+        spec["when"] = when
+        prev = when
+
+    used_keys = {j.get("key") for j in schedule}
+    slot = done_n
+    for spec in sorted([s for s in specs if s["status"] == STATUS_PLANNED],
+                       key=lambda s: s["when"]):
+        while job_key("publish_drafts", day, "slot", slot) in used_keys:
+            slot += 1
+        key = job_key("publish_drafts", day, "slot", slot)
+        used_keys.add(key)
+        slot += 1
+        job = {
+            "key": key, "type": "publish_drafts",
+            "planned_at": spec["when"].replace(microsecond=0).isoformat(),
+            "status": STATUS_PLANNED, "units": 1,
+            "params": spec["params"], "note": spec["note"],
+        }
+        if spec.get("paired_write_key"):
+            job["paired_write_key"] = spec["paired_write_key"]
+        pd_out.append(job)
+    skipped_specs = [s for s in specs if s["status"] == STATUS_SKIPPED]
+    skipped_specs.sort(key=lambda s: s["order"])
+    for spec in skipped_specs:
+        while job_key("publish_drafts", day, "slot", slot) in used_keys:
+            slot += 1
+        key = job_key("publish_drafts", day, "slot", slot)
+        used_keys.add(key)
+        slot += 1
+        job = {
+            "key": key, "type": "publish_drafts", "planned_at": "",
+            "status": STATUS_SKIPPED, "units": 0,
+            "params": spec["params"], "note": spec["note"],
+        }
+        if spec.get("paired_write_key"):
+            job["paired_write_key"] = spec["paired_write_key"]
+        pd_out.append(job)
+    if overflow:
+        pd_out.insert(0, overflow)
+    return pd_out, fc_jobs
+
+
 def _build_schedule(day, plan, schedule=None, counters=None, not_before=None):
     """生成当天作业列表（含去碰撞）。
 
@@ -180,8 +481,19 @@ def _build_schedule(day, plan, schedule=None, counters=None, not_before=None):
     schedule = schedule or []
     counters = counters or {}
     jobs = []
+    pair_jobs = {}
+    if _pair_write_enabled(plan):
+        pd_jobs, fc_jobs = _build_paired_jobs(
+            day, plan, schedule, counters, not_before)
+        pair_jobs["publish_drafts"] = pd_jobs
+        pair_jobs["full_chain"] = fc_jobs
     types = sorted(TASK_TYPES, key=lambda t: TASK_PRIORITY.get(t, 99))
     for task_type in types:
+        if task_type in pair_jobs:
+            # 配对排班在循环外已算好；仍按 TASK_PRIORITY 的位置放进作业列表，
+            # 保持时间轴顺序与旧版一致（同刻时发布优先的排序语义不变）。
+            jobs.extend(pair_jobs.pop(task_type))
+            continue
         meta = TASK_TYPES[task_type]
         cfg = (plan.get("tasks") or {}).get(task_type) or {}
         cap = int(cfg.get("daily_cap") or 0)
@@ -579,6 +891,40 @@ def plan_retry(now, plan, day_data, failed_job, delay_minutes=20):
         "note": "失败补位（当日配额未完成）",
     }
     sched.append(job)
+    if task_type == "full_chain":
+        # 先写后发：撰写失败补位后，原本等待它产出的发布槽位改指向补位作业，
+        # 否则配对发布会被已失败的旧作业永久卡住或误发既有存稿。
+        pub_cfg = (plan.get("tasks") or {}).get("publish_drafts") or {}
+        try:
+            _pub_start, pub_win_end = _window_bounds(
+                day_data["date"], plan, pub_cfg)
+        except Exception:             # noqa: BLE001
+            pub_win_end = None
+        retry_floor = when + timedelta(minutes=PAIR_PUBLISH_DELAY_MINUTES)
+        failed_key = failed_job.get("key")
+        for other in sched:
+            if (other.get("type") != "publish_drafts"
+                    or other.get("status") != STATUS_PLANNED
+                    or not failed_key
+                    or other.get("paired_write_key") != failed_key):
+                continue
+            other["paired_write_key"] = job["key"]
+            try:
+                original_time = datetime.fromisoformat(other.get("planned_at") or "")
+            except (TypeError, ValueError):
+                original_time = None
+            new_time = (retry_floor if original_time is None
+                        else max(original_time, retry_floor))
+            if pub_win_end is not None and new_time > pub_win_end:
+                other["status"] = STATUS_SKIPPED
+                other["units"] = 0
+                other["planned_at"] = ""
+                other["note"] = ((other.get("note") or "")
+                                 + "（配对撰写补位后超出发布时段，本次跳过）")
+            else:
+                other["planned_at"] = new_time.replace(microsecond=0).isoformat()
+                other["note"] = ((other.get("note") or "")
+                                 + "（已跟随配对撰写补位顺延）")
     day_data["schedule"] = _deconflict(sched)
     return True
 
@@ -626,6 +972,48 @@ def _stage_blocked(job, schedule, plan=None, now=None):
     return False
 
 
+def _pair_blocked(job, schedule, plan=None, now=None):
+    """先写后发依赖闸门：配对发布必须等对应撰写作业结束/成功。
+
+    仅对带 paired_write_key 且非手动、非演练的 publish_drafts 生效：
+      - 撰写 planned/running → 等待（planned 且撰写窗口已过时放行，交给跳过清理）；
+      - 撰写 done → 放行（新稿已进草稿箱）；
+      - 撰写 failed/skipped/needs_human → 放行（调度器会跳过该配对发布，
+        避免卡死，也不会误发草稿箱里的旧存稿）。
+    """
+    if job.get("type") != "publish_drafts":
+        return False
+    if job.get("manual") or job.get("dry_run"):
+        return False
+    paired_key = job.get("paired_write_key")
+    if not paired_key:
+        return False
+    write_job = None
+    for other in schedule or []:
+        if other.get("key") == paired_key and other.get("type") == "full_chain":
+            write_job = other
+            break
+    if write_job is None:
+        return False
+    status = write_job.get("status")
+    if status == STATUS_DONE:
+        return False
+    if status in (STATUS_FAILED, STATUS_SKIPPED, STATUS_NEEDS_HUMAN):
+        return False
+    if status not in (STATUS_PLANNED, STATUS_RUNNING):
+        return False
+    if status == STATUS_PLANNED and plan is not None and now is not None:
+        cfg = (plan.get("tasks") or {}).get("full_chain") or {}
+        try:
+            _start, write_win_end = _window_bounds(
+                day_data_date(schedule), plan, cfg)
+        except Exception:             # noqa: BLE001
+            write_win_end = None
+        if write_win_end is not None and now > write_win_end:
+            return False
+    return True
+
+
 def day_data_date(schedule, fallback=""):
     """从排班里取日期（阶段闸门算窗口用）；取不到回落今天。"""
     for j in schedule or []:
@@ -649,6 +1037,8 @@ def due_jobs(now, day_data, plan=None):
         if datetime.fromisoformat(job["planned_at"]) > now:
             continue
         if _stage_blocked(job, schedule, plan=plan, now=now):
+            continue
+        if _pair_blocked(job, schedule, plan=plan, now=now):
             continue
         out.append(job)
     out.sort(key=lambda j: (TASK_PRIORITY.get(j["type"], 99), j["planned_at"]))

@@ -129,7 +129,16 @@ def _full_chain(job, should_stop=None, progress=None):
                 message = "%s；%s" % (message, line)
         except Exception:          # noqa: BLE001
             pass
-    return {
+    context = st.get("context") if isinstance(st.get("context"), dict) else {}
+    qid = ""
+    url = context.get("url") or ""
+    if url:
+        try:
+            from core.topic_ledger import canonical_qid
+            qid = canonical_qid(url) or ""
+        except Exception:          # noqa: BLE001
+            qid = ""
+    result = {
         "ok": ok,
         "units": 1 if ok else 0,
         "status": (STATUS_DONE if ok else
@@ -137,6 +146,9 @@ def _full_chain(job, should_stop=None, progress=None):
         "message": message,
         "artifacts": [story.get("md_path")] if story.get("md_path") else [],
     }
+    if qid:
+        result["qid"] = qid
+    return result
 
 
 def _publish_drafts(job, should_stop=None, progress=None):

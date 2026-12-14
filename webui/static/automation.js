@@ -26,7 +26,7 @@ let autoSaveRetry = 0;          // 保存失败重试次数（有界，避免死
 
 const AUTO_PLAN_INPUT_IDS = ["autoWinStart", "autoWinEnd", "autoMinGap",
                              "autoGapRatio", "autoJitter", "autoCatchUp",
-                             "autoPauseBusy"];
+                             "autoPauseBusy", "autoPairWritePublish"];
 
 function autoFormBusy() {
   const el = document.activeElement;
@@ -628,8 +628,12 @@ function renderAutoTaskConfig() {
     }
     if (t === "publish_drafts") {
       const params = cfg.params || {};
-      html += "<div class=\"auto-task-ctl\">"
-        + (params.order === "newest_first" ? "顺序：从新到旧" : "顺序：从旧到新")
+      const newestFirst = params.order === "newest_first";
+      html += "<div class=\"auto-task-ctl\">发布顺序 <select data-role=\"order\">"
+        + "<option value=\"newest_first\"" + (newestFirst ? " selected" : "")
+        + ">顺序：从新到旧</option>"
+        + "<option value=\"oldest_first\"" + (!newestFirst ? " selected" : "")
+        + ">顺序：从旧到新</option></select>"
         + "（按草稿更新时间）</div>";
     }
     if (t === "reply_comment") {
@@ -651,6 +655,7 @@ function renderAutoTaskConfig() {
   if ($("autoJitter")) $("autoJitter").value = (plan.jitter_minutes != null ? plan.jitter_minutes : 8);
   if ($("autoCatchUp")) $("autoCatchUp").value = plan.catch_up || "same_day";
   if ($("autoPauseBusy")) $("autoPauseBusy").checked = plan.pause_when_user_busy !== false;
+  if ($("autoPairWritePublish")) $("autoPairWritePublish").checked = plan.pair_write_publish !== false;
   box.querySelectorAll("input,select").forEach(function (el) {
     // input = 边打边存（500ms 防抖）；change = 失焦/回车兜底
     el.addEventListener("input", queueAutoSave);
@@ -674,6 +679,7 @@ function collectAutoPlan() {
   plan.jitter_minutes = parseInt(($("autoJitter") || {}).value, 10) || 0;
   plan.catch_up = ($("autoCatchUp") || {}).value || "same_day";
   plan.pause_when_user_busy = !!($("autoPauseBusy") || {}).checked;
+  plan.pair_write_publish = !!($("autoPairWritePublish") || {}).checked;
   plan.tasks = plan.tasks || {};
   document.querySelectorAll("#autoTaskConfig .auto-task").forEach(function (el) {
     const t = el.dataset.type;
@@ -684,6 +690,7 @@ function collectAutoPlan() {
     const at = el.querySelector("[data-role=at]");
     const mode = el.querySelector("[data-role=mode]");
     const dryrun = el.querySelector("[data-role=dryrun]");
+    const order = el.querySelector("[data-role=order]");
     if (en) cfg.enabled = en.checked;
     // 空/非法一律**保留原值**：边打边存时用户可能正处在「清空重打」的中间态，
     // 用 `|| 0` 会把配额瞬间写成 0（任务直接不排班），也是「改几遍都变回去」的帮凶
@@ -704,6 +711,10 @@ function collectAutoPlan() {
     }
     if (mode) { cfg.params = cfg.params || {}; cfg.params.mode = mode.value; }
     if (dryrun) { cfg.params = cfg.params || {}; cfg.params.dry_run = dryrun.value === "1"; }
+    if (order) {
+      cfg.params = cfg.params || {};
+      cfg.params.order = order.value === "oldest_first" ? "oldest_first" : "newest_first";
+    }
     plan.tasks[t] = cfg;
   });
   return plan;

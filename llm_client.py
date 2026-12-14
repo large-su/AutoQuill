@@ -363,6 +363,11 @@ def test_api_connection():
     }
     if isinstance(LLM_API_EXTRA_BODY, dict):
         payload.update(LLM_API_EXTRA_BODY)
+    if ("deepseek-v4" in str(LLM_API_MODEL or "").lower()
+            and "thinking" not in payload
+            and "reasoning_effort" not in payload):
+        # 连通性测试 max_tokens=1000：关掉思考链，避免回复被思考内容吃光
+        payload["thinking"] = {"type": "disabled"}
 
     try:
         start = time.time()

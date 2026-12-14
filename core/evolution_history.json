@@ -2087,22 +2087,22 @@
       ],
       "writing_code_id": "80330f5ca972357cd5172d269b202c76b23eed693f162d7ba1e4743e00673a17",
       "provenance": "git-tag",
-      "interval_end": "2026-12-14T18:30:51+00:00"
+      "interval_end": "2026-12-15T02:34:34+08:00"
     },
     {
       "version": "6.2.0",
       "tag": "v6.2.0",
-      "commit": null,
-      "source_commit": null,
+      "commit": "a9d1e49bbb1df8cf359ab69cc8c993e3ce81a87b",
+      "source_commit": "a9d1e49bbb1df8cf359ab69cc8c993e3ce81a87b",
       "parent": "000a1fad8a1f1352a2f87497d04390ffa82c10da",
       "date": "2026-12-15",
-      "released_at": "2026-12-14T18:30:51+00:00",
-      "release_time_source": "build-time-estimate",
+      "released_at": "2026-12-15T02:34:34+08:00",
+      "release_time_source": "git-commit",
       "summary": "v6.2.0: 升级故事领域热点雷达、Light Human-Flow Story Studio 与实时冷启动漏斗",
       "summaries": [
         "v6.2.0: 升级故事领域热点雷达、Light Human-Flow Story Studio 与实时冷启动漏斗"
       ],
-      "changed_file_count": 33,
+      "changed_file_count": 34,
       "changed_files": [
         ".gitignore",
         "CHANGELOG.md",
@@ -2114,6 +2114,7 @@
         "config/__init__.py",
         "config/story.py",
         "core/evolution.py",
+        "core/evolution_history.json",
         "core/feedback_loop.py",
         "core/story_length.py",
         "core/story_studio.py",
@@ -2149,6 +2150,43 @@
         "workflows/workflow_generation.py"
       ],
       "writing_code_id": "5eaf7ed17d5381406730859d4787b08adb7c2ce2db9ec96a96003b4fd1a7c78a",
+      "provenance": "git-tag",
+      "interval_end": "2026-12-14T23:51:53+00:00"
+    },
+    {
+      "version": "6.2.1",
+      "tag": "v6.2.1",
+      "commit": null,
+      "source_commit": null,
+      "parent": "a9d1e49bbb1df8cf359ab69cc8c993e3ce81a87b",
+      "date": "2026-12-15",
+      "released_at": "2026-12-14T23:51:53+00:00",
+      "release_time_source": "build-time-estimate",
+      "summary": "v6.2.1: 自动化新增先写后发配对排班，并加固 DeepSeek V4 API 思考预算",
+      "summaries": [
+        "v6.2.1: 自动化新增先写后发配对排班，并加固 DeepSeek V4 API 思考预算"
+      ],
+      "changed_file_count": 13,
+      "changed_files": [
+        "CHANGELOG.md",
+        "README.md",
+        "automation/executor.py",
+        "automation/model.py",
+        "automation/planner.py",
+        "automation/scheduler.py",
+        "core/version.py",
+        "installer/AutoQuill.iss",
+        "llm_client.py",
+        "story_scoring.py",
+        "tests/test_v621_write_before_publish.py",
+        "webui/static/automation.js",
+        "webui/static/index.html"
+      ],
+      "change_kind": "mixed",
+      "writing_files_changed": [
+        "story_scoring.py"
+      ],
+      "writing_code_id": "950bdbe95b1b9ca12b6e0c8f4e7844b4ad5bb6d3784683eaab290f6db97e04e6",
       "provenance": "working-tree",
       "pending": true,
       "interval_end": null

@@ -25,6 +25,39 @@ from llm_client import call_llm_non_streaming, resolve_kb_llm_config
 log = logging.getLogger(__name__)
 
 
+def _prepare_api_extra_body(model, extra_body, *, mode):
+    """为 DeepSeek V4 的 API 调用补上防思考链饿死的默认预算参数（纯辅助）。
+
+    - 仅当模型名含 deepseek-v4、且调用方未显式设置 thinking / reasoning_effort 时生效；
+    - screen（问题池筛选）：thinking disabled，避免思考链吃光 max_tokens=2000 返回空串；
+    - score（故事评分）：reasoning_effort="low"（max_tokens 下限由调用方同步抬升）；
+    - 其它模型 / 用户显式覆盖：原样透传，零行为改变。
+    """
+    if "deepseek-v4" not in str(model or "").lower():
+        return extra_body
+    if extra_body is None:
+        body = {}
+    elif isinstance(extra_body, dict):
+        body = dict(extra_body)
+    else:
+        return extra_body
+    if "thinking" in body or "reasoning_effort" in body:
+        return body
+    if mode == "screen":
+        body["thinking"] = {"type": "disabled"}
+    elif mode == "score":
+        body["reasoning_effort"] = "low"
+    return body
+
+
+def _deepseek_v4_default_budget(model, extra_body):
+    """是否应用 DeepSeek V4 的默认思考预算策略（无显式覆盖）。"""
+    if "deepseek-v4" not in str(model or "").lower():
+        return False
+    body = extra_body if isinstance(extra_body, dict) else {}
+    return "thinking" not in body and "reasoning_effort" not in body
+
+
 def build_score_preview(story):
     """按评分预算提取原文片段，保持位置顺序且不重复正文。
 
@@ -205,12 +238,13 @@ def screen_question_pool(candidates, keep_best_only=False, *, topic_preference=N
             log.warning("问题池筛选跳过（无 API Key）")
             return candidates
 
+        screen_extra = _prepare_api_extra_body(model, extra_body, mode="screen")
         try:
             reply, _elapsed, error = call_llm_non_streaming(
                 prompt, max_tokens=max(2000, len(candidates) * 120 + 200),
                 temperature=0.1, timeout=120,
                 api_key=api_key, base_url=base_url, model=model,
-                extra_body=extra_body)
+                extra_body=screen_extra)
             if error:
                 log.warning("问题池筛选请求失败：%s（沿用原候选）", error[:120])
                 return candidates
@@ -480,20 +514,31 @@ def score_stories(stories_data):
 
         try:
             log.info("发送评分请求...")
+            score_extra = _prepare_api_extra_body(_MODEL, extra_body, mode="score")
+            score_floor = (6000 if _deepseek_v4_default_budget(_MODEL, extra_body)
+                           else 4000)
+            score_max_tokens = max(score_floor, len(stories_data) * 350 + 500)
             reply, elapsed, error = call_llm_non_streaming(
-                prompt, max_tokens=max(4000, len(stories_data) * 350 + 500),
+                prompt, max_tokens=score_max_tokens,
                 temperature=0.3, timeout=120,
                 api_key=api_key, base_url=base_url, model=_MODEL,
-                extra_body=extra_body)
+                extra_body=score_extra)
             # 知识库评分 key 失效（无效/过期）时，自动回退故事生成 key 重试一次
             if _auth_error(error) and _kb_key and _kb_key != _root_key:
                 log.warning("评分请求被拒（key 无效/过期）：%s", (error or "")[:120])
                 log.warning("知识库服务商 key 无效，改用故事生成服务商 key 重试一次")
+                root_extra = dict(_root_extra_body or {})
+                root_extra_prepared = _prepare_api_extra_body(
+                    _root_model, root_extra, mode="score")
+                root_floor = (6000 if _deepseek_v4_default_budget(
+                    _root_model, root_extra) else 4000)
+                root_max_tokens = max(root_floor,
+                                      len(stories_data) * 350 + 500)
                 reply, elapsed, error = call_llm_non_streaming(
-                    prompt, max_tokens=max(4000, len(stories_data) * 350 + 500),
+                    prompt, max_tokens=root_max_tokens,
                     temperature=0.3, timeout=120,
                     api_key=_root_key, base_url=_root_url, model=_root_model,
-                    extra_body=dict(_root_extra_body or {}))
+                    extra_body=root_extra_prepared)
             if error:
                 log.error("评分 API 失败：%s", error)
                 log.error("提示：评分走服务商 API，请在 设置→生成通道 检查 API Key，"

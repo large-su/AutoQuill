@@ -149,6 +149,7 @@ DEFAULT_PLAN = {
     "catch_up": "same_day",           # none | same_day | next_window
     "pause_when_user_busy": True,     # 手动任务在跑时，自动化让路
     "notify_on_needs_human": True,    # 登录失效/验证码 → 暂停并通知
+    "pair_write_publish": True,       # 先写后发：发布槽位优先与当天撰写配对
     "tasks": {},                      # 见 normalize_plan：按 TASK_TYPES 补齐
 }
 
@@ -165,6 +166,12 @@ def _norm_task(task_type, raw):
     params = copy.deepcopy(meta["params"])
     if isinstance(raw.get("params"), dict):
         params.update(raw["params"])
+    if task_type == "publish_drafts":
+        order = params.get("order")
+        order = order.strip() if isinstance(order, str) else ""
+        if order not in ("newest_first", "oldest_first"):
+            order = "newest_first"
+        params["order"] = order
     enabled = bool(raw.get("enabled", task_type in DEFAULT_ENABLED))
     # 间隔：一天一班的单次任务（job_mode=single：打卡、回复评论）不设间隔——
     # 用户口径 2026-10-01：「打卡只有一次，不需要次数也不需要间隔；
@@ -222,6 +229,7 @@ def normalize_plan(raw):
         else "same_day"
     plan["pause_when_user_busy"] = bool(raw.get("pause_when_user_busy", True))
     plan["notify_on_needs_human"] = bool(raw.get("notify_on_needs_human", True))
+    plan["pair_write_publish"] = bool(raw.get("pair_write_publish", True))
     tasks_raw = raw.get("tasks") if isinstance(raw.get("tasks"), dict) else {}
     plan["tasks"] = {t: _norm_task(t, tasks_raw.get(t)) for t in TASK_TYPES}
     return plan

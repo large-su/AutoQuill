@@ -5,6 +5,19 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.2.1 — 2026-12-15
+
+### Added
+
+- **自动化「先写后发」配对排班**（`automation/model.py`、`automation/planner.py`、`automation/executor.py`、`automation/scheduler.py`）：新增 `pair_write_publish` 计划开关（默认开启）。当「全链路撰写」与「发布草稿」同时启用时，系统先安排撰写时间点，再把对应发布槽位锚定在撰写后（预留 25–35 分钟撰写缓冲并保持发布最小间隔）；撰写完成后自动把产出的新 `qid` 传递给配对发布，优先精准发布刚写完的新鲜故事而不依赖草稿箱存稿。
+- **配对运行期保护与重试联动**：若配对撰写尚未结束（`planned`/`running`），依赖闸门 `_pair_blocked` 与派发前守卫自动等待；撰写失败触发补位重试时，配对发布自动改指向补位作业并顺延；若配对撰写最终未产出新稿，配对发布记为跳过并落入台账，既不触发熔断也不误发草稿箱既有存稿。写少发多时，超出撰写配额的发布槽位仍按原逻辑处理存稿。
+- **自动化面板交互升级**（`webui/static/index.html`、`webui/static/automation.js`）：新增「先写后发」复选框；「发布草稿」卡片由只读文本升级为可切换下拉框（「顺序：从新到旧」/「顺序：从旧到新」），方便老用户一键更新既有计划中的发布顺序。
+- 新增 31 项专项回归测试（`tests/test_v621_write_before_publish.py`），覆盖配对排班、写少发多、中途重排保留运行中撰写、历史未配对发布抵扣、失败重试联动、跳过不触发熔断及 DeepSeek V4 API 预算透传。
+
+### Fixed
+
+- **DeepSeek V4 API 短 JSON 思考预算防饿死**（`story_scoring.py`、`llm_client.py`）：在模型名含 `deepseek-v4` 且未显式配置 `thinking`/`reasoning_effort` 时，问题池筛选 `screen_question_pool` 与连通性测试 `test_api_connection` 默认关闭思考链（`thinking={"type":"disabled"}`），批量文学评分 `score_stories` 默认使用 `reasoning_effort="low"` 并将 `max_tokens` 下限抬升至 `6000`（含 KB Key 回退主 Key 路径），避免思考过程耗尽输出预算导致空回复；用户显式配置或非 DeepSeek V4 模型原样透传。
+
 ## v6.2.0 — 2026-12-15
 
 ### Security
