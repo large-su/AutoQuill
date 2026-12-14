@@ -70,7 +70,6 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
     """
 
     name = "base"
-    last_failure_reason = ""
 
     # ============================================================
     # 子类必须实现
@@ -201,6 +200,16 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
         self.select_topic()
         return self.extract_content()
 
+    @staticmethod
+    def _record_diversity(title, story, meta):
+        try:
+            from core.story_studio import DiversityLedger
+            from config.story import STORY_DIVERSITY_LEDGER_ENABLE
+            if STORY_DIVERSITY_LEDGER_ENABLE:
+                DiversityLedger().record_published(title, story, meta)
+        except Exception:
+            log.warning("故事多样性记录失败，不影响已保存的稿件", exc_info=True)
+
     def run_single(self, on_extracted=None, on_story=None):
         """传统模式：选题→提取→采样生成→校验→发布
 
@@ -213,6 +222,7 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
         # 此字段由生成重试写入，必须在每次完整链路开始时清空，避免上一轮
         # 废稿的原因被误展示为本轮失败原因。
         self.last_failure_reason = ""
+        self.last_studio_meta = None
         title, answer, footer, url = self._classic_material()
         if on_extracted:
             try:
@@ -224,12 +234,10 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
             "title": title or "", "text": answer or "",
             "url": (footer or {}).get("answer_url") or url or ""})
 
-        # ★ 生成带反馈重试：无输出/过短/格式不合规都自动重试，最多
-        # STORY_GENERATE_MAX_ATTEMPTS 次；重试时把上一版的失败原因
-        #（字数/章节/长段/引号等）注入 prompt 指导模型修正。返回
-        # (story, ok)：ok=True 表示合格；ok=False 时 story 为最高分版本
-        #（可能非空，供人工核对）。
-        story, _pass = self.generate_story_with_retry(title, answer)
+        if self._should_use_story_studio():
+            story, _pass = self.generate_story_studio(title, answer)
+        else:
+            story, _pass = self.generate_story_with_retry(title, answer)
 
         if not story:
             if not self.last_failure_reason:
@@ -251,7 +259,10 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
                         "标记废稿，本轮未发布")
             return False
 
-        self.publish(story, title, url, md_path)
+        if self.publish(story, title, url, md_path) is False:
+            self.last_failure_reason = "平台未确认稿件保存"
+            return False
+        self._record_diversity(title, story, self.last_studio_meta)
         try:
             from core import feedback_loop, topic_ledger
             # 稿件特征 + 选题信号一并落账（反馈闭环的复盘数据源）
@@ -522,7 +533,10 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
                 self._batch_generate_web(materials)
 
         total_gen_time = time.time() - start_all
-        generated = [m for m in materials if m.get('story')]
+        # Keep failed quality drafts on disk, outside both publication queues.
+        # Fast-path rejects still have a separate format-retry budget below.
+        generated = [m for m in materials if m.get('story')
+                     and not (quality_first and m.get('ok') is False)]
 
         log.info(f"\n生成完成！")
         log.info(f"  耗时 {total_gen_time:.1f}s | "
@@ -587,7 +601,7 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
 
         time_phase25 = time.time() - time_phase25_start
         total_gen_before_filter = len(generated)
-        generated = compliant
+        generated = [m for m in compliant if m.get('ok') is not False]
 
         log.info(f"\n  阶段2.5 完成："
                  f"{len(generated)}/{total_gen_before_filter} 篇合规"
@@ -615,7 +629,7 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
             # 评分择优
             log.info(f"阶段3：质量评分 + 择优发布前 {actual_publish} 篇")
             log.info(f"{'─'*50}\n")
-            scored = score_stories(generated) or []
+            scored = [m for m in (score_stories(generated) or []) if m.get('ok') is not False]
             scored = self._apply_prior_to_scores(scored)
             if scored and not any("score" in it for it in scored):
                 if LLM_MODE == "web":
@@ -669,9 +683,11 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
             log.info(f"\n发布尝试 {attempted}/{max_attempts}"
                      f"（成功 {published}/{target_publish}）...")
             try:
-                self.publish(item['story'], item['title'], item['url'],
-                             md_path=item.get('md_path'))
+                if self.publish(item['story'], item['title'], item['url'],
+                                md_path=item.get('md_path')) is False:
+                    raise RuntimeError("平台未确认稿件保存")
                 published += 1
+                self._record_diversity(item['title'], item['story'], item.get('studio_meta'))
                 try:
                     from core import feedback_loop, topic_ledger
                     meta = {"story_file": item.get('md_path')}

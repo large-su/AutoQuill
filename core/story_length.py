@@ -12,11 +12,11 @@ def explicit_range(question):
 
 
 _UPPER_BOUND_PATTERNS = (
-    r'(?:不超过|最多|至多|控制在)\s*(\d{2,5})\s*字',
+    r'(?:不超过|最多|至多|控制在|<=|≤)\s*(\d{2,5})\s*字',
     r'(\d{2,5})\s*字(?:以内|以下)',
 )
 _LOWER_BOUND_PATTERNS = (
-    r'(?:不少于|至少要|至少|不低于)\s*(\d{2,5})\s*字',
+    r'(?:不少于|至少要|至少|不低于|>=|≥)\s*(\d{2,5})\s*字',
     r'(\d{2,5})\s*字(?:以上|起步)',
 )
 
@@ -26,7 +26,7 @@ def explicit_bounds(question):
 
     Two-sided ranges keep the exact behavior of :func:`explicit_range`.
     One-sided Arabic-number constraints return ``(None, high)`` for an upper
-    bound or ``(low, None)`` for a lower bound.
+    bound or ``(low, None)`` for a lower bound. A single target allows ±20%.
     """
     rng = explicit_range(question)
     if rng:
@@ -49,7 +49,29 @@ def explicit_bounds(question):
         return (None, high)
     if low is not None and low > 0:
         return (low, None)
+    # Ignore local excerpt sizes and the second endpoint of an invalid range.
+    counts = []
+    for match in re.finditer(r'(?<!\d)(\d{2,5})\s*字(?!符串)', text):
+        if not re.search(r'(?:前|开头|结尾|每[段章节]|摘录|节选|\d\s*[到至—–~～-])\s*$',
+                         text[:match.start()]):
+            counts.append(int(match.group(1)))
+    if len(counts) == 1 and counts[0]:
+        count = counts[0]
+        return ((count * 4 + 4) // 5, count * 6 // 5)
     return None
+
+
+def resolve_studio_length_policy(title):
+    """Keep question contracts separate from the default editorial targets."""
+    bounds = explicit_bounds(title)
+    if bounds:
+        low, high = bounds
+        return dict(explicit=True, short_form=high is not None and high <= 1200,
+                    target=bounds, floor=low, hard_floor=low, ceiling=high,
+                    min_chapters=0, target_chapters=None)
+    return dict(explicit=False, short_form=False, target=(4000, 5200),
+                floor=3400, hard_floor=2600, ceiling=6400,
+                min_chapters=4, target_chapters=5)
 
 
 def is_explicit_short_form(question):

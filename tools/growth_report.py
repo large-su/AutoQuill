@@ -421,6 +421,122 @@ def _corpus_comparison(observations, from_date, to_date):
     }
 
 
+def _funnel_sidecar_path(root):
+    base = Path(root)
+    candidates = [base / "data" / "state" / "funnel_metrics.json",
+                  base / "state" / "funnel_metrics.json"]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return candidates[0]
+
+
+def _load_funnel_metrics(root):
+    """读取漏斗旁路；任何 IO/格式错误都安静跳过。"""
+    path = _funnel_sidecar_path(root)
+    if not path.is_file():
+        return {}
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            obj = json.load(fh)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {}
+    if not isinstance(obj, dict):
+        return {}
+    for wrapper in ("metrics", "items", "data"):
+        nested = obj.get(wrapper)
+        if isinstance(nested, dict):
+            obj = nested
+            break
+    return {
+        str(aid): info for aid, info in obj.items()
+        if isinstance(aid, str) and isinstance(info, dict)
+    }
+
+
+def _cold_start_funnel(root, observations):
+    """隐私安全的冷启动漏斗汇总（只出聚合数，绝不输出 aid/title/url/body）。"""
+    funnel = _load_funnel_metrics(root)
+    covered = 0
+    total_impressions = 0
+    total_pv = 0
+    paired_impressions = 0
+    paired_pv_for_ctr = 0
+    paired_pv_for_up = 0
+    paired_upvotes = 0
+    total_new_follows = 0
+    ctr_ge_25_count = 0
+    for info in funnel.values():
+        impressions = _number(info.get("impressions"))
+        pv = _number(info.get("pv"))
+        upvotes = _number(info.get("upvotes", info.get("upvote")))
+        new_follows = _number(info.get("new_follows"))
+        ctr = _number(info.get("ctr"))
+        if ctr is None and impressions not in (None, 0) and pv is not None:
+            ctr = pv / impressions
+        relevant = any(value is not None for value in
+                       (impressions, pv, upvotes, new_follows, ctr))
+        if relevant:
+            covered += 1
+        if impressions is not None:
+            total_impressions += impressions
+        if pv is not None:
+            total_pv += pv
+        if impressions is not None and impressions > 0 and pv is not None:
+            paired_impressions += impressions
+            paired_pv_for_ctr += pv
+        if pv is not None and pv > 0 and upvotes is not None:
+            paired_pv_for_up += pv
+            paired_upvotes += upvotes
+        if new_follows is not None:
+            total_new_follows += new_follows
+        if ctr is not None and ctr >= 0.25:
+            ctr_ge_25_count += 1
+
+    weighted_ctr = (round(paired_pv_for_ctr / paired_impressions, 4)
+                    if paired_impressions > 0 else None)
+    ctr_ge_25_rate = (round(ctr_ge_25_count / covered, 4)
+                      if covered > 0 else 0.0)
+    upvotes_per_1k_pv = (round(paired_upvotes * 1000.0 / paired_pv_for_up, 2)
+                         if paired_pv_for_up > 0 else None)
+
+    d3_values = {}
+    for row in observations or []:
+        pub = row.get("publish_date")
+        if not isinstance(pub, date):
+            pub = _pub_date(row)
+        obs_date = row.get("obs_date")
+        if not pub or not obs_date:
+            continue
+        age = (obs_date - pub).days
+        if age != 3:
+            continue
+        likes = (row.get("metrics") or {}).get("likes")
+        if likes is None:
+            continue
+        key = row.get("key")
+        if key not in d3_values or row.get("source") == "fresh":
+            d3_values[key] = likes
+    d3_eligible_count = len(d3_values)
+    d3_ge_30_likes_count = sum(1 for likes in d3_values.values() if likes >= 30)
+    d3_ge_30_likes_rate = (round(d3_ge_30_likes_count / d3_eligible_count, 4)
+                           if d3_eligible_count > 0 else 0.0)
+
+    return {
+        "covered_articles": covered,
+        "total_impressions": total_impressions,
+        "total_pv": total_pv,
+        "weighted_ctr": weighted_ctr,
+        "ctr_ge_25_count": ctr_ge_25_count,
+        "ctr_ge_25_rate": ctr_ge_25_rate,
+        "upvotes_per_1k_pv": upvotes_per_1k_pv,
+        "total_new_follows": total_new_follows,
+        "d3_eligible_count": d3_eligible_count,
+        "d3_ge_30_likes_count": d3_ge_30_likes_count,
+        "d3_ge_30_likes_rate": d3_ge_30_likes_rate,
+    }
+
+
 def build_report(data_root=DATA_ROOT, since=None, horizon=7,
                  compare_from=None, compare_to=None):
     if horizon not in (7, 14, 30, 90):
@@ -502,6 +618,7 @@ def build_report(data_root=DATA_ROOT, since=None, horizon=7,
             "unknown_publish_date": unknown, "immature": immature, "missing": missing,
             "all_public_context": "描述性全量公开快照上下文，不能将历史账号全部作品归因于 AutoQuill 或本版本。",
             "follower_growth": account_metrics.report(data_root, since=since),
+            "cold_start_funnel": _cold_start_funnel(data_root, unique.values()),
             "per_run_hour": "unavailable"}
     if compare_from_date:
         report["corpus_comparison"] = _corpus_comparison(

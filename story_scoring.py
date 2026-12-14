@@ -143,13 +143,60 @@ def screen_question_pool(candidates, keep_best_only=False, *, topic_preference=N
     if not candidates:
         return []
 
+    def _traffic_hint(candidate):
+        """把雷达流量信号折成一行预览提示；不改动候选原字典。"""
+        def _fmt_int(val):
+            if isinstance(val, bool) or val is None:
+                return None
+            try:
+                num = float(val)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not math.isfinite(num):
+                return None
+            return str(int(round(num)))
+
+        def _fmt_score(val):
+            if isinstance(val, bool) or val is None:
+                return None
+            try:
+                num = float(val)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not math.isfinite(num):
+                return None
+            return f"{num:.1f}"
+
+        bits = []
+        has_radar = False
+        for key in ("daily_pv", "opportunity_score"):
+            if candidate.get(key) is not None:
+                has_radar = True
+                break
+        if not has_radar:
+            return ""
+        daily_pv = _fmt_int(candidate.get("daily_pv"))
+        if daily_pv is not None:
+            bits.append(f"日增阅读 {daily_pv}")
+        answers = _fmt_int(candidate.get("answers"))
+        if answers is not None:
+            bits.append(f"回答数 {answers}")
+        score = _fmt_score(candidate.get("opportunity_score"))
+        if score is not None:
+            bits.append(f"机会分 {score}")
+        if not bits:
+            return ""
+        return " [热度信号：" + " | ".join(bits) + "]"
+
     preview = []
     for position, c in enumerate(candidates, 1):
         if c.get("index") is None:
             c["index"] = position
         title = (c.get("title") or "")[:120]
         answer = (c.get("answer") or "")[:400]
-        preview.append(f"[{c.get('index')}] 问题：{title}\n回答摘要：{answer}")
+        hint = _traffic_hint(c)
+        preview.append(
+            f"[{c.get('index')}] 问题：{title}\n回答摘要：{answer}{hint}")
     prompt = QUESTION_SCREEN_PROMPT + "\n\n--- 候选列表 ---\n" + "\n---\n".join(preview)
 
     if LLM_MODE == "api":

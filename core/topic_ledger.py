@@ -28,14 +28,22 @@ def _ledger_path():
                                    "published_topics.jsonl"))
 
 
-def load_seen_urls(max_age_days=_MAX_AGE_DAYS):
-    """返回近期已发布问题的 url 集合；文件不存在/损坏时返回空集。"""
-    fp = _ledger_path()
+def canonical_qid(qid_or_url):
+    """从 qid / 问题链接 / 混合文本提取规范数字 qid；无法识别返回空串。"""
+    text = str(qid_or_url or "")
+    m = re.search(r"/question/(\d+)", text)
+    if not m:
+        m = re.search(r"(\d+)", text)
+    return m.group(1) if m else ""
+
+
+def _iter_recent_records(max_age_days=_MAX_AGE_DAYS, path=None):
+    """产出近期台账记录（损坏行跳过）；读取失败按空处理。"""
+    fp = pathlib.Path(path) if path is not None else _ledger_path()
     if not fp.exists():
-        return set()
+        return
     cutoff = (datetime.date.today()
               - datetime.timedelta(days=max_age_days)).isoformat()
-    seen = set()
     try:
         with open(fp, "r", encoding="utf-8") as f:
             for line in f:
@@ -49,12 +57,31 @@ def load_seen_urls(max_age_days=_MAX_AGE_DAYS):
                 if not isinstance(rec, dict):
                     continue
                 if str(rec.get("date") or "") >= cutoff:
-                    url = rec.get("url")
-                    if url:
-                        seen.add(url)
+                    yield rec
     except OSError:
         log.debug("台账读取失败，按空集处理", exc_info=True)
+
+
+def load_seen_urls(max_age_days=_MAX_AGE_DAYS):
+    """返回近期已发布问题的 url 集合；文件不存在/损坏时返回空集。"""
+    seen = set()
+    for rec in _iter_recent_records(max_age_days):
+        url = rec.get("url")
+        if url:
+            seen.add(url)
     return seen
+
+
+def is_published(qid_or_url, max_age_days=_MAX_AGE_DAYS, path=None):
+    """该问题（按规范 qid）近期是否已在台账中发布过。"""
+    target = canonical_qid(qid_or_url)
+    if not target:
+        return False
+    for rec in _iter_recent_records(max_age_days, path=path):
+        for key in ("url", "qid", "question_id"):
+            if canonical_qid(rec.get(key)) == target:
+                return True
+    return False
 
 
 def record(url, title="", meta=None):
@@ -76,7 +103,9 @@ def record(url, title="", meta=None):
     if meta:
         for key in ("aid", "genre", "story_file", "session_id", "source",
                     "chars", "chapters", "mode",
-                    "q_score", "q_followers", "q_answers", "q_likes", "q_hot"):
+                    "q_score", "q_followers", "q_answers", "q_likes", "q_hot",
+                    "q_new_pv", "q_daily_pv", "q_opportunity_score",
+                    "q_source_pool", "q_new_answers"):
             val = meta.get(key)
             if val is not None and val != "":
                 rec[key] = str(val)

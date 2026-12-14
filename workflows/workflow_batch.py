@@ -76,15 +76,16 @@ class BatchGenerationMixin:
     # ============================================================
 
     def _run_one_story_quality(self, mat):
-        """单篇生成：与单轮完整链路完全一致的口径。
-
-        内部走 generate_story_with_retry（最多 STORY_GENERATE_MAX_ATTEMPTS 次，
-        每轮注入上一版失败原因；无输出/过短/格式不合规都重试；
-        返回 (最高分版本, ok)）。Web 模式同样带前端改版自动降级 API。
-        """
+        """与单轮共用生成入口。保留未通过的候选稿及其原因。"""
         from core.story_text import validate_story_format
-        story, ok = self.generate_story_with_retry(
-            mat['title'], mat['answer'])
+        use_studio = getattr(self, '_should_use_story_studio', None)
+        if use_studio and use_studio():
+            story, ok = self.generate_story_studio(mat['title'], mat['answer'])
+            mat['studio_meta'] = self.last_studio_meta
+        else:
+            story, ok = self.generate_story_with_retry(mat['title'], mat['answer'])
+        mat['failure_reason'] = '' if ok else (
+            getattr(self, 'last_failure_reason', '') or '故事生成或检查未通过')
         if not story:
             mat['story'] = None
             mat['ok'] = False
@@ -118,7 +119,7 @@ class BatchGenerationMixin:
             mat['md_path'] = self.save_story_file(story, mat['index'])
         fmt_score, is_valid, _ = validate_story_format(story)
         mat['format_score'] = fmt_score
-        return True
+        return ok
 
     def _batch_generate_api_quality(self, materials, print_progress_fn,
                                     reset_progress_fn):
@@ -129,6 +130,7 @@ class BatchGenerationMixin:
         """
         from concurrent.futures import (ThreadPoolExecutor, wait,
                                  FIRST_COMPLETED)
+        from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
         from config.story import (
             STORY_GENERATE_CONCURRENCY, STORY_GENERATE_CONCURRENCY_AUTO,
             STORY_GENERATE_CONCURRENCY_MAX, STORY_GENERATE_CONCURRENCY_MIN,
@@ -182,7 +184,9 @@ class BatchGenerationMixin:
                             'title': _progress_title(mat),
                         }
                         task_started[idx] = time.time()
+                    from contextvars import copy_context
                     future_to_mat[pool.submit(
+                        copy_context().run,
                         self._run_one_story_quality, mat)] = mat
 
             _submit_until_capacity()
@@ -197,6 +201,10 @@ class BatchGenerationMixin:
                     idx = mat.get('index')
                     try:
                         ok = future.result()
+                    except (WorkflowCancelled, WebInteractionError):
+                        for pending in future_to_mat:
+                            pending.cancel()
+                        raise
                     except Exception as e:
                         ok = False
                         mat['story'] = None
@@ -248,13 +256,17 @@ class BatchGenerationMixin:
         print()
 
     def _batch_generate_web_quality(self, materials):
-        """Web 串行生成（质量优先版）：与单轮链路一字不差。
-
-        每篇走 generate_story_with_retry（含 Web 故障自动降级 API）。
-        刻意不用旧的多标签并行：反馈重试需要多次往返同一会话窗口，
-        串行优先保证质量（用户口径：质量第一，效率第二）。
-        """
-        for mat in materials:
+        """同篇修订复用写作会话，下一篇开始前清理上一会话。"""
+        from web_drivers import reset_driver
+        from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
+        for index, mat in enumerate(materials):
+            if index:
+                try:
+                    reset_driver(delete_session=True)
+                except (WorkflowCancelled, WebInteractionError):
+                    raise
+                except Exception:
+                    log.warning("清理上一篇写作会话失败", exc_info=True)
             log.info(f"  质量优先·Web 串行生成 #{mat['index']}："
                      f"{mat['title'][:40]}...")
             self._run_one_story_quality(mat)

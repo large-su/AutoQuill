@@ -627,7 +627,10 @@ function renderAutoTaskConfig() {
         + ">纯净模式（去限制）</option></select></div>";
     }
     if (t === "publish_drafts") {
-      html += "<div class=\"auto-task-ctl\">顺序：从旧到新（按草稿更新时间）</div>";
+      const params = cfg.params || {};
+      html += "<div class=\"auto-task-ctl\">"
+        + (params.order === "newest_first" ? "顺序：从新到旧" : "顺序：从旧到新")
+        + "（按草稿更新时间）</div>";
     }
     if (t === "reply_comment") {
       // 演练/自动开关：默认演练（只生成不发送），语气确认后再切自动

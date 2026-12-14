@@ -213,6 +213,244 @@ def _engagement(rows):
         for r in rows)
 
 
+_FUNNEL_SIDECAR_FIELDS = (
+    "impressions", "ctr", "new_follows", "positive_interact_rate",
+    "upvote_rate",
+)
+
+
+def _funnel_path():
+    return _DATA_DIR / "state" / "funnel_metrics.json"
+
+
+def _number_or_none(value):
+    """数值解析（保留 0）；缺失/非法返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            num = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not num == num or num in (float("inf"), float("-inf")):
+            return None
+        return int(num) if isinstance(value, int) or num.is_integer() else num
+    text = str(value).strip().replace(",", "").replace(" ", "")
+    if not text:
+        return None
+    try:
+        num = float(text)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not (num == num) or num in (float("inf"), float("-inf")):
+        return None
+    return int(num) if num.is_integer() else num
+
+
+def _rate_or_none(value):
+    """比率解析：数值原样保留，百分数字符串转小数比例。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            num = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not (num == num) or num in (float("inf"), float("-inf")):
+            return None
+        return num
+    text = str(value).strip()
+    if not text:
+        return None
+    is_percent = text.endswith("%")
+    if is_percent:
+        text = text[:-1].strip()
+    number = _number_or_none(text)
+    if number is None:
+        return None
+    num = float(number)
+    return num / 100.0 if is_percent else num
+
+
+def _first_present(mapping, *keys):
+    for key in keys:
+        if key in mapping:
+            return mapping.get(key)
+    return None
+
+
+def _fetch_realtime_funnel(browser, max_pages=15, stop_flag=None):
+    """拉取创作中心实时内容漏斗（只读）；异常/畸形响应一律安全返回 {}。"""
+    try:
+        context = getattr(browser, "context", None)
+        request = getattr(context, "request", None)
+        getter = getattr(request, "get", None)
+        if not callable(getter):
+            return {}
+    except Exception:
+        return {}
+    try:
+        from core import release_windows
+        observed_at = datetime.now(release_windows.ZH_TZ).isoformat(
+            timespec="seconds")
+    except Exception:
+        observed_at = datetime.now().astimezone().isoformat(timespec="seconds")
+
+    url_tpl = ("https://www.zhihu.com/api/v4/creators/analysis/"
+               "realtime/content/list?type=answer&offset={offset}&limit=20")
+    out = {}
+    seen_offsets = set()
+    try:
+        max_pages = max(1, int(max_pages))
+    except (TypeError, ValueError):
+        max_pages = 15
+    offset = 0
+    funnel_headers = {
+        "Referer": "https://www.zhihu.com/creator/analytics/content-analysis/answer?page=1&tab=single",
+        "Accept": "application/json, text/plain, */*",
+    }
+    for _page in range(max_pages):
+        if stop_flag and stop_flag():
+            break
+        if offset in seen_offsets:
+            break
+        seen_offsets.add(offset)
+        req_url = url_tpl.format(offset=offset)
+        try:
+            try:
+                resp = getter(req_url, headers=funnel_headers, timeout=8000)
+            except TypeError:
+                resp = getter(req_url, timeout=8000)
+        except Exception as exc:      # noqa: BLE001 只读旁路，绝不拖垮抓取
+            log.debug("实时漏斗请求失败（offset=%s）：%s", offset, exc)
+            break
+        try:
+            ok = getattr(resp, "ok", None)
+            status = getattr(resp, "status", None)
+            if ok is False:
+                break
+            if status is not None:
+                try:
+                    if int(status) != 200:
+                        break
+                except (TypeError, ValueError):
+                    break
+            elif ok is None:
+                break
+            payload = resp.json()
+        except Exception as exc:      # noqa: BLE001
+            log.debug("实时漏斗响应解析失败（offset=%s）：%s", offset, exc)
+            break
+        if not isinstance(payload, dict):
+            break
+        items = payload.get("data")
+        if not isinstance(items, list) or not items:
+            break
+        new_in_page = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            raw_aid = _first_present(item, "aid", "answer_id", "content_id")
+            if raw_aid is None:
+                ans_obj = item.get("answer")
+                if isinstance(ans_obj, dict):
+                    raw_aid = _first_present(ans_obj, "id", "url_token", "aid")
+            if raw_aid is None:
+                continue
+            aid = str(raw_aid).strip()
+            if not aid:
+                continue
+            impressions = _number_or_none(
+                _first_present(item, "show", "impressions"))
+            pv = _number_or_none(
+                _first_present(item, "pv", "read_num"))
+            upvotes = _number_or_none(
+                _first_present(item, "upvote", "upvotes"))
+            new_follows = _number_or_none(
+                _first_present(item, "new_follow_uv", "new_follows"))
+            positive_rate = _rate_or_none(
+                _first_present(item, "positive_interact_rate"))
+            try:
+                ctr = (round(float(pv) / float(impressions), 4)
+                       if pv is not None and impressions is not None
+                       and float(impressions) > 0 else None)
+            except (TypeError, ValueError, ZeroDivisionError):
+                ctr = None
+            try:
+                upvote_rate = (round(float(upvotes) / float(pv), 4)
+                               if upvotes is not None and pv is not None
+                               and float(pv) > 0 else None)
+            except (TypeError, ValueError, ZeroDivisionError):
+                upvote_rate = None
+            if aid not in out:
+                new_in_page += 1
+            out[aid] = {
+                "impressions": impressions,
+                "pv": pv,
+                "upvotes": upvotes,
+                "new_follows": new_follows,
+                "positive_interact_rate": positive_rate,
+                "ctr": ctr,
+                "upvote_rate": upvote_rate,
+                "observed_at": observed_at,
+            }
+        if new_in_page == 0:
+            break
+        offset += 20
+        if len(items) < 20:
+            break
+    return out
+
+
+def _load_funnel_sidecar(path=None):
+    """读取漏斗旁路文件，兼容平铺 {aid: {...}} 与 {metrics: {...}} 形状。"""
+    fp = Path(path) if path is not None else _funnel_path()
+    if not fp.exists():
+        return {}
+    try:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    for wrapper in ("metrics", "items", "data"):
+        nested = data.get(wrapper)
+        if isinstance(nested, dict):
+            data = nested
+            break
+    clean = {}
+    for aid, info in data.items():
+        if isinstance(aid, str) and isinstance(info, dict):
+            clean[aid] = info
+    return clean
+
+
+def _merge_funnel_sidecar(funnel_map, path=None):
+    """把本次漏斗指标原子合并进旁路文件（非致命）。"""
+    if not isinstance(funnel_map, dict) or not funnel_map:
+        return None
+    fp = Path(path) if path is not None else _funnel_path()
+    merged = _load_funnel_sidecar(path=fp)
+    merged.update(funnel_map)
+    tmp = None
+    try:
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = fp.with_name(
+            fp.name + ".%s.%s.tmp" % (os.getpid(), time.time_ns()))
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(merged, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, fp)
+        return fp
+    except OSError as exc:            # noqa: BLE001 旁路失败不影响主流程
+        log.warning("实时漏斗旁路写入失败（不影响快照）：%s", exc)
+        try:
+            if tmp is not None and tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        return None
+
+
 def load() -> dict:
     """读取看板快照。若最新快照互动数据异常（如页面改版导致全 0），
     自动回退到最近一份有真实互动的快照，避免看板被清空。
@@ -223,7 +461,20 @@ def load() -> dict:
         _DATA_DIR, "published_answers_*.json",
         coerce_row=_coerce_row, id_keys=("aid",),
         quality_of=_engagement)
-    d["rows"] = [_engagement_rates(r) for r in d.get("rows", [])]
+    rows = [_engagement_rates(r) for r in d.get("rows", [])]
+    funnel_map = _load_funnel_sidecar()
+    if funnel_map:
+        merged_rows = []
+        for row in rows:
+            info = funnel_map.get(str(row.get("aid") or ""))
+            if isinstance(info, dict):
+                row = dict(row)
+                for key in _FUNNEL_SIDECAR_FIELDS:
+                    if key in info:
+                        row[key] = info[key]
+            merged_rows.append(row)
+        rows = merged_rows
+    d["rows"] = rows
     return d
 
 
@@ -619,6 +870,26 @@ def scrape(progress=None, stop_flag=None, result_meta=None):
             _meta(error="抓取结果质量异常，已保留上次快照")
             return []
 
+        # 实时漏斗是附加观测：只写旁路文件，绝不修改 raw_dedup（原始快照
+        # 归归档/每日镜像/演进观测共用，任何提前改写都会污染原始证据）。
+        funnel_map = {}
+        try:
+            funnel_map = _fetch_realtime_funnel(b, stop_flag=stop_flag) or {}
+            if funnel_map:
+                _merge_funnel_sidecar(funnel_map)
+        except Exception as exc:      # noqa: BLE001 旁路失败不影响主流程
+            try:
+                from web_drivers.browser_pool import WorkflowCancelled
+                if isinstance(exc, WorkflowCancelled):
+                    raise
+            except ImportError:
+                pass
+            log.warning("实时漏斗采集失败（不影响快照）：%s", exc)
+            funnel_map = {}
+        if stop_flag and stop_flag():
+            _meta(error="stopped")
+            return []
+
         from core import feedback_archive, release_windows
         stamp = datetime.now(release_windows.ZH_TZ).isoformat(timespec="microseconds")
         path = _DATA_DIR / f"published_answers_{stamp[:10]}.json"
@@ -676,7 +947,12 @@ def scrape(progress=None, stop_flag=None, result_meta=None):
             from core import feedback_loop
             from config.story import FEEDBACK_LOOP_ENABLE
             if FEEDBACK_LOOP_ENABLE:
-                feedback_loop.attach_snapshot_rows(raw_dedup, observed=stamp)
+                enriched_rows = [
+                    ({**r, "funnel": funnel_map[str(r.get("aid") or "")]}
+                     if str(r.get("aid") or "") in funnel_map else r)
+                    for r in raw_dedup
+                ]
+                feedback_loop.attach_snapshot_rows(enriched_rows, observed=stamp)
         except Exception:
             log.debug("反馈闭环入账失败（不影响快照）", exc_info=True)
         _meta(observed_at=stamp, source_file=str(path), count=len(dedup), error=ingest_error,

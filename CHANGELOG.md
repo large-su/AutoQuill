@@ -5,6 +5,35 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.2.0 — 2026-12-15
+
+### Security
+
+- `core/story_studio.py` 新增原子化服务商凭据解析 `_resolve_atomic_provider_pair()`，阻止在未配置独立 `KB_LLM_API_KEY` 时将主通道 `LLM_API_KEY` 误发至不同厂商的 `KB_LLM_BASE_URL`。
+- `applications/zhihu_story/browser_write.py` 在不可逆的 `_click_publish_native()` 与礼物设置重试点击前增加即时取消检查 `_check_cancel()`，避免用户停止任务后仍发出公开回答。
+
+### Added
+
+- **知乎故事领域热点雷达与叙事参考门禁**（`core/topic_radar.py`）：对接知乎故事领域（`domain=1000031`）小时/日/周热榜、潜力榜与推荐池，按归一化日增阅读、互动与竞争度综合评分（推荐位独立封顶 62）；自动跳过低转化微故事题（`MICRO_STORY_AUTO_SKIP`），并在进入生成前拦截书单合集、金句堆叠与无叙事信号的非故事参考回答。
+- **Light Human-Flow Story Studio**（`core/story_studio.py`）：在常规创作链引入「三案轻构思 → 独立正文起草 → 原文引文证据四维复核 → 单调局部修订」四段式流水线（`STORY_STUDIO_ENABLE` 默认开启），结合第四批盐选完整阅读（`salt-2026-12-15`，100,664 字符）与四轮跨模型盲评结论，强化前 120 字直接在场开篇、3,800–5,200 字目标体量、自然短段拆分与“我”亲自兑现高潮；支持网页模式混合 API 辅助（`STORY_STUDIO_HYBRID_API_AUX`）、单篇发送上限/时限保护及确认前端改版时的 `WEB_FAILOVER_TO_API` 回退。
+- **持久化跨篇多样性台账**（`data/state/story_diversity.json`、`STORY_DIVERSITY_LEDGER_ENABLE`）：有界、原子写入近期作品题材与机制标签（不含正文或标题隐私），减少连续发文同质化。
+- **创作中心实时冷启动漏斗与增长报告聚合**（`webui/published.py`、`core/feedback_loop.py`、`tools/growth_report.py`）：只读旁路采集每篇作品的实时曝光（`show`）、阅读（`pv`）、点击率（`ctr`）、赞同与新增关注（`new_follow_uv`）并持久化至 `data/state/funnel_metrics.json`（不修改每日原始快照契约）；`growth_report.py` 新增隐私安全的 `cold_start_funnel` 汇总段，使用严格配对样本计算加权 CTR、千阅赞同与 72 小时 ≥ 30 赞达成率。
+- **单向新增自动化配置与覆盖测试**：新增 `tests/test_v62_topic_radar.py` 与 `tests/test_v62_story_studio.py`（共 86 项定向单测），并将 `core/topic_radar.py`、`core/story_studio.py` 纳入 `installer/AutoQuill.spec` 冻结隐藏导入与 `core/writing_sources.py` 可选清单（完整保持 v6.1.0 及更早历史版本演进指纹不变）。
+
+### Changed
+
+- **自动化草稿发布顺序默认新鲜度优先**：`config/story.py`（`PUBLISH_DRAFT_ORDER="newest_first"`）、`automation/model.py`、`automation/executor.py` 与前端 `webui/static/automation.js` 默认从最新草稿开始发布，抢占热点窗口；底层 `WriteActionsMixin.publish_draft()` 保持默认 `order="oldest_first"` 向后兼容。
+- **作者文风渲染收窄与净化**：`core/story_studio.py` 的 `render_studio_voice()` 按白名单注入风格特征并剔除平台求赞话术与跨题材摘录；`core/story_length.py` 新增 `resolve_studio_length_policy()`，始终保持题目显式字数与指定开头高于默认篇幅目标。
+- **模型 Token 与推理预算适配**：`Story Studio` 对 `deepseek-v4` 系列按阶段设置 `architect`（禁用思考、`3200` tokens）、`draft/polish`（`16000` tokens）、`review`（`reasoning_effort="low"`、`8000` tokens），其他模型遵守 `LLM_API_MAX_TOKENS` 上限，避免思考过程耗尽输出配额或触发小窗口模型报错。
+- **演进追踪与忽略清单**：`core/evolution.py` 追踪全部 v6.2.0 新增开关与数值参数；`.gitignore` 排除 `data/state/story_diversity.json*` 与 `data/state/funnel_metrics.json*`。
+
+### Fixed
+
+- 修复 `core/story_text.py` 未拦截混入正文中的 Studio 四维审稿 JSON（`studio_review_payload`）及 Studio 骨架标题行的问题。
+- 修复 `core/story_studio.py` 混合模式首次网页起草错误沿用前序会话、混合辅助接口失败后未降级至独立网页复核、以及超 3,000 字长稿尾部抄袭（短参考答案对照长正文尾部）漏检的问题。
+- 修复 `workflows/workflow_batch.py` 质量并发池未通过 `copy_context().run` 传播取消上下文的问题，以及 `workflows/zhihu.py` 筛选空轮计数与异常中断传播问题。
+- 修复 `core/topic_ledger.py` 的 `canonical_qid()` 在含 `/api/v4/question/<id>` URL 时误匹配版本号而非问题 ID 的问题，以及 `core/topic_radar.py` / `webui/published.py` 对知乎嵌套 `reaction`、`question.have_answer`、`answer.id` 字段的实测解析问题。
+
 ## v6.1.0 — 2026-12-14
 
 ### Added

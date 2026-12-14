@@ -279,11 +279,14 @@ _RECOMMEND_QUESTIONS_JS = r"""
     if (!card) card = link.parentElement;
     const text = clean(card ? card.innerText : title);
     // 互动数据（创作中心页：浏览/回答/关注；首页：赞同/评论）
-    const likes = numOf(text, /(?:赞同|赞)\s*([\d.,万]+)/);
-    const comments = numOf(text, /([\d.,万]+)\s*条评论/);
-    const answers = numOf(text, /([\d.,万]+)\s*回答/);
-    const followers = numOf(text, /([\d.,万]+)\s*万?\s*关注/);
-    const isHot = ['飙升', '火爆', '热门'].some(kw => text.includes(kw));
+    // 万前可能有空白（「1.2 万关注」）：空白与万一起收进捕获组，
+    // 否则只捕获到 1.2 再乘 1，会把 12000 误解析成 1。
+    const likes = numOf(text, /(?:赞同|赞)\s*([\d.,]+\s*万?)/);
+    const comments = numOf(text, /([\d.,]+\s*万?)\s*条评论/);
+    const answers = numOf(text, /([\d.,]+\s*万?)\s*回答/);
+    const followers = numOf(text, /([\d.,]+\s*万?)\s*关注/);
+    const hotBadge = card ? card.querySelector('img[src*="hot"], img[alt*="热"], [class*="HotBadge"], [class*="hotTag"]') : null;
+    const isHot = !!hotBadge || ['飙升', '火爆', '热门'].some(kw => text.includes(kw));
     out.push({
       title: title.slice(0, 120),
       href: 'https://www.zhihu.com/question/' + qid,

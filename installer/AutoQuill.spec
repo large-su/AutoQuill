@@ -72,6 +72,8 @@ a = Analysis(
         'applications.zhihu_story.reply_prompts',
         'applications.zhihu_story.reply_task',
         'core.checkin',
+        'core.topic_radar',
+        'core.story_studio',
     ],
     hookspath=[],
     hooksconfig={},

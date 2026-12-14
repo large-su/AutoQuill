@@ -176,6 +176,11 @@ def _publish_drafts(job, should_stop=None, progress=None):
             _sync_progress(b, note="发布前校核")
             params = job.get("params") or {}
             qid = str(params.get("qid") or "")
+            from config import story as story_config
+            order = (params.get("order")
+                     or getattr(story_config, "PUBLISH_DRAFT_ORDER",
+                                "newest_first")
+                     or "newest_first").strip()
 
             def _say(text):
                 """浏览器层只回报文本；这里转成调度器的状态字典（界面据此显示进度）。"""
@@ -186,7 +191,7 @@ def _publish_drafts(job, should_stop=None, progress=None):
                         pass
 
             r = b.publish_draft(qid=qid, progress=_say,
-                                dry_run=bool(job.get("dry_run")))
+                                dry_run=bool(job.get("dry_run")), order=order)
             if not r.get("ok") and r.get("reason") != "empty":
                 # 发布没成功：**当场再校核一次**。这篇草稿如果已经不在草稿箱里，
                 # 说明其实发出去了（今天的真实事故）——下一次排班就会用线上数字，

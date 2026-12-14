@@ -440,8 +440,15 @@ def _apply_webui_model_override():
         tunables = data.get("story_tunables")
         if isinstance(tunables, dict):
             from config import story as _story
+            choices = {
+                "PUBLISH_DRAFT_ORDER": ("newest_first", "oldest_first"),
+                "STORY_QUALITY_GATE_MODE": ("polish_and_shadow", "strict_enforce"),
+            }
             for k, v in tunables.items():
-                if hasattr(_story, k) and isinstance(v, int):
+                if k in choices:
+                    if isinstance(v, str) and v.strip() in choices[k]:
+                        setattr(_story, k, v.strip())
+                elif hasattr(_story, k) and isinstance(v, int):
                     setattr(_story, k, v)
     except Exception:
         pass  # 配置损坏/服务商被移除 → 保持默认

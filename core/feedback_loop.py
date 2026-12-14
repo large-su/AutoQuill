@@ -91,7 +91,8 @@ def _norm_date_field(s):
 
 def _build_performance_record(url, likes=None, reads=None, comments=None,
                               collects=None, favors=None, aid=None, title="",
-                              publish_date="", observed=None, genre=None):
+                              publish_date="", observed=None, genre=None,
+                              funnel=None):
     obs = observed or datetime.date.today().isoformat()
     rec = {"url": str(url), "aid": aid or None}
     if title:
@@ -108,6 +109,11 @@ def _build_performance_record(url, likes=None, reads=None, comments=None,
         "collects": _num(collects),
         "favors": _num(favors),
     })
+    if isinstance(funnel, dict):
+        for key in ("impressions", "ctr", "new_follows",
+                    "positive_interact_rate"):
+            if key in funnel:
+                rec[key] = funnel[key]
     return rec
 
 
@@ -139,7 +145,8 @@ def _load_performance_keys(fp):
 
 def attach_performance(url, likes=None, reads=None, comments=None,
                        collects=None, favors=None, aid=None, title="",
-                       publish_date="", observed=None, genre=None):
+                       publish_date="", observed=None, genre=None,
+                       funnel=None):
     """追加一次互动观测（幂等：同 url+同观测日+同指标不重复写）。
 
     返回 True 表示本次实际写入新观测；命中去重（跳过）或 url 缺失
@@ -150,7 +157,8 @@ def attach_performance(url, likes=None, reads=None, comments=None,
     rec = _build_performance_record(
         url, likes=likes, reads=reads, comments=comments,
         collects=collects, favors=favors, aid=aid, title=title,
-        publish_date=publish_date, observed=observed, genre=genre)
+        publish_date=publish_date, observed=observed, genre=genre,
+        funnel=funnel)
     fp = _perf_path()
     try:
         fp.parent.mkdir(parents=True, exist_ok=True)
@@ -218,7 +226,9 @@ def attach_snapshot_rows(rows, observed=None):
             rec["genre"] = r.get("genre") or _genre_of_record(r)
             if not rec.get("url"):
                 continue
-            full = _build_performance_record(observed=observed, **rec)
+            funnel = r.get("funnel") if isinstance(r.get("funnel"), dict) else None
+            full = _build_performance_record(observed=observed, funnel=funnel,
+                                             **rec)
             key = _performance_key(full)
             if key in seen_keys:
                 continue

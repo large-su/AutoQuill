@@ -196,6 +196,18 @@ def story_content_issues(text):
                 issues.append({'code': 'editor_payload',
                                'message': '正文混入终稿审核JSON，请只保留故事正文',
                                'offset': start})
+            elif (isinstance(payload, dict)
+                    and isinstance(payload.get('scores'), dict)
+                    and {'feed_ctr', 'emotional_craft', 'continuity_logic',
+                         'ending_interact'} <= set(payload['scores'].keys())):
+                issues.append({'code': 'studio_review_payload',
+                               'message': '正文混入 Studio 审稿 JSON，请只保留故事正文',
+                               'offset': start})
+    _STUDIO_SPINE_RE = re.compile(
+        r"^(?:===\s*(?:选定故事骨架|方案[123])\s*===|"
+        r"【(?:读者核心情绪|核心设定与人物关系|人物与声口|前135字开场画面|"
+        r"中段升温与关键转折|高潮与生活烟火余味)】)"
+    )
     offset = 0
     for raw in lines:
         line = raw.rstrip("\r\n")
@@ -209,7 +221,8 @@ def story_content_issues(text):
         if stripped:
             heading = _META_HEADING_RE.match(unquoted_stripped)
             control_tag = _MODEL_CONTROL_TAG_RE.search(unquoted_stripped)
-            if (heading or control_tag):
+            spine_tag = _STUDIO_SPINE_RE.match(unquoted_stripped)
+            if (heading or control_tag or spine_tag):
                 issues.append({"code": "meta_heading",
                                "message": "检测到模型元标题/角色分隔符：请仅保留故事正文",
                                "offset": offset + unquoted_leading})

@@ -558,8 +558,12 @@ class WriteActionsMixin:
             time.sleep(1.2)
         return self._safe_evaluate(self._DRAFT_CARDS_JS) or []
 
-    def publish_draft(self, qid="", verify_timeout=90, progress=None, dry_run=False):
-        """发布草稿箱里的一篇草稿（qid 为空 = 发布**最旧**的一篇）。
+    def publish_draft(self, qid="", verify_timeout=90, progress=None, dry_run=False,
+                      *, order="oldest_first"):
+        """发布草稿箱里的一篇草稿（qid 为空时按 order 选最新/最旧一篇）。
+
+        order: "oldest_first"（默认，向下兼容）/ "newest_first"（新鲜度优先）。
+        空/None 回退 oldest_first；非法字符串抛 ValueError。
 
         返回 {"ok", "qid", "title", "url", "detail"}；草稿箱为空时
         额外带 "reason": "empty"，便于调用方与真正的发布失败区分。
@@ -570,6 +574,15 @@ class WriteActionsMixin:
         ★ 不可逆（草稿变公开回答）：调用方必须先取得用户授权（自动化模块只在
           计划里声明的数量/顺序下调用，且失败不盲目重试）。
         """
+        if order is None:
+            order = "oldest_first"
+        elif isinstance(order, str):
+            order = order.strip() or "oldest_first"
+        else:
+            raise ValueError("invalid publish order: %r" % (order,))
+        if order not in ("oldest_first", "newest_first"):
+            raise ValueError("invalid publish order: %r" % (order,))
+
         def _say(text):
             """进度回调只传文本：调度器/界面各自决定怎么呈现（本层不碰 UI 结构）。"""
             log.info("browser_adapter: %s", text)
@@ -596,14 +609,17 @@ class WriteActionsMixin:
         if qid:
             target = next((c for c in cards if str(c.get("qid")) == str(qid)), None)
         elif cards:
-            target = cards[-1]        # 倒序列表的最后一张 = 最旧
+            # 列表按「编辑于」倒序：第一张最新、最后一张最旧
+            target = cards[0] if order == "newest_first" else cards[-1]
         if not target:
             # reason=empty：调度器据此记「跳过」而不是「失败」——
             # 草稿箱空是正常状态（今天还没写、或已发完），不该触发熔断。
             return {"ok": False, "reason": "empty", "qid": "", "title": "",
                     "url": "",
                     "detail": "草稿箱里没有可发布的草稿" + ("（找不到 qid=%s）" % qid if qid else "")}
-        _say("准备发布最旧的一篇：《%s》" % (target.get("title") or target.get("qid")))
+        order_label = "最新" if order == "newest_first" else "最旧"
+        _say("准备发布%s的一篇：《%s》" % (
+            order_label, target.get("title") or target.get("qid")))
         self.page.goto(target["href"], wait_until="domcontentloaded",
                        timeout=_NAV_TIMEOUT)
         time.sleep(6)
@@ -662,11 +678,12 @@ class WriteActionsMixin:
             _say("演练通过：已定位《%s》与「发布回答」按钮（未点击）"
                  % (target.get("title") or target.get("qid")))
             return _finish(False, self.page.url or "",
-                           "演练通过：草稿箱 %d 篇，将发最旧的一篇《%s》，未点击发布"
-                           % (len(cards), target.get("title") or target.get("qid")),
+                           "演练通过：草稿箱 %d 篇，将发%s的一篇《%s》，未点击发布"
+                           % (len(cards), order_label,
+                              target.get("title") or target.get("qid")),
                            reason="dry_run", rehearsed=True)
         # 检查服务端当前全文；排队或手工修改后的草稿不能依赖生成时检查结果。
-        from web_drivers.browser_pool import WorkflowCancelled
+        from web_drivers.browser_pool import WorkflowCancelled, _check_cancel
         try:
             draft_html = self.get_draft_content(target.get("qid"))
             plain = story_html_to_text(draft_html)
@@ -676,6 +693,7 @@ class WriteActionsMixin:
                                reason="content_unavailable", certain=True)
             ensure_story_content(plain)
             draft_content_digest = content_fingerprint(draft_html)
+            _check_cancel()
         except StoryContentError as exc:
             _say(str(exc))
             return _finish(False, self.page.url or "", str(exc),
@@ -693,6 +711,7 @@ class WriteActionsMixin:
         #   2026-09-28 线上事故就是它发出的发布，随后真实点击因按钮已变灰而超时，
         #   整次发布被误报成「no-button 失败」。现在只有一条点击路径。
         try:
+            _check_cancel()
             clicked = self._click_publish_native()
             if not clicked.get("ok"):
                 # 点击「失败」先别急着定性：请求可能已经发出去了。
@@ -763,6 +782,7 @@ class WriteActionsMixin:
                     if self._open_publish_settings() or self._gift_settings_reachable():
                         self._turn_gift_off()
                     time.sleep(1.5)
+                    _check_cancel()
                     self._reset_publish_watch(watch)   # 只看重试之后的新回执
                     reclick = self._click_publish_native()
                     if not reclick.get("ok"):

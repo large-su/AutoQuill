@@ -28,6 +28,43 @@ def _story_chain_map():
 
 class GenerationMixin:
     @property
+    def _generation_state(self):
+        # One workflow instance can serve several concurrent API slots.
+        return self.__dict__.setdefault('_slot_state', threading.local())
+
+    @property
+    def last_studio_meta(self):
+        return getattr(self._generation_state, 'studio_meta', None)
+
+    @last_studio_meta.setter
+    def last_studio_meta(self, meta):
+        self._generation_state.studio_meta = meta
+
+    @property
+    def last_failure_reason(self):
+        return getattr(self._generation_state, 'failure_reason', '')
+
+    @last_failure_reason.setter
+    def last_failure_reason(self, reason):
+        self._generation_state.failure_reason = reason
+
+    def _should_use_story_studio(self):
+        from config.story import STORY_STUDIO_ENABLE
+        # Respect custom workflow implementations of either classic entry point.
+        return (STORY_STUDIO_ENABLE and not getattr(self, '_disable_story_studio', False)
+                and getattr(self.generate_story_with_retry, '__func__', None)
+                is GenerationMixin.generate_story_with_retry
+                and getattr(self.generate_story, '__func__', None) is GenerationMixin.generate_story)
+
+    def generate_story_studio(self, title, answer):
+        from core.story_studio import run_story_studio
+        result = run_story_studio(title, answer, author=getattr(self, 'author', None))
+        self._set_last_story_model_chain(result['model_chain'])
+        self.last_failure_reason = result['failure_reason']
+        self.last_studio_meta = result['studio_meta']
+        return result['story'], result['ok']
+
+    @property
     def _last_story_model_chain(self):
         """当前线程的 model_chain；兼容旧单线程代码直接读写该属性。"""
         try:
