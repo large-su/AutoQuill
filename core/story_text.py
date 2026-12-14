@@ -117,6 +117,27 @@ def _quoted_mask(text):
     return mask
 
 
+# 合法品牌/产品名白名单（大小写敏感比对）：避免正常现代都市文被误判。
+_MIXED_LATIN_ALLOWED = frozenset({
+    "iPhone", "iPad", "MacBook", "WeChat", "ChatGPT", "DeepSeek", "AutoQuill",
+    "TikTok", "YouTube", "WiFi", "Alipay", "PayPal", "Excel", "Word",
+    "PowerPoint", "Python", "Java", "Linux", "Windows", "Dior", "Gucci",
+    "Chanel", "Prada", "Hermes", "Tesla", "Nike", "Adidas", "Apple", "Google",
+    "Amazon", "Uber", "Didi", "Android", "iOS", "macOS", "GitHub", "GitLab",
+    "OpenAI", "iPhone", "iPad", "Bilibili", "Taobao", "JD", "QQ", "BMW",
+    "Mercedes", "Audi", "Volvo", "Honda", "Toyota", "Nissan", "Ford", "Sony",
+    "Samsung", "Huawei", "Xiaomi", "Lenovo", "Dell", "HP", "Intel", "AMD",
+    "Nvidia", "Meta", "Microsoft", "Netflix", "Spotify", "Instagram",
+    "Facebook", "Twitter", "LinkedIn", "Starbucks", "McDonald", "Coca",
+})
+# 规则1：非引号内汉字紧夹首字母大写+小写的英文词
+_MIXED_LATIN_GLITCH_RE = re.compile(
+    r'(?<=[\u4e00-\u9fff])([A-Z][a-z]{2,})(?=[\u4e00-\u9fff])')
+# 规则2：非引号内汉字紧夹英文词，且其后 8 字内出现明显「…不对，是」自纠错
+_MIXED_LATIN_CORRECTION_RE = re.compile(
+    r'[\u4e00-\u9fff][A-Za-z]{2,}[\u4e00-\u9fff].{0,8}(?:…|\.{2,3}|——)\s*不对[，,]?\s*是')
+
+
 def story_content_issues(text):
     """扫描明确的模型元内容，返回 ``[{code, message, offset}, ...]``。
 
@@ -138,6 +159,23 @@ def story_content_issues(text):
                            'message': '返回的是模型结构化数据，请只输出故事正文', 'offset': 0})
     lines = text.splitlines(keepends=True)
     quoted_mask = _quoted_mask(text)
+    # 引号内的中英混排属于人物台词/设定，不按泄漏拦截；仅扫描非引号正文。
+    unquoted = "".join(
+        " " if inside else ch for ch, inside in zip(text, quoted_mask)
+    )
+    glitch_offsets = [
+        match.start() for match in _MIXED_LATIN_GLITCH_RE.finditer(unquoted)
+        if match.group(1) not in _MIXED_LATIN_ALLOWED
+    ]
+    glitch_offsets.extend(
+        match.start() for match in _MIXED_LATIN_CORRECTION_RE.finditer(unquoted)
+    )
+    if glitch_offsets:
+        issues.append({
+            "code": "mixed_latin_glitch",
+            "message": "正文疑似混入异常英文词元或中断纠错片段",
+            "offset": min(glitch_offsets),
+        })
     # Editorial replies have a distinct schema. They must not survive when
     # embedded between narrative paragraphs; ordinary in-world JSON and quoted
     # dialogue remain valid. Only recognize the actual editor response schema.
@@ -277,11 +315,21 @@ def _assistant_tail_start(lines):
     return len(lines)
 
 
+# 平台完结标签（仅文首剥离，非破坏性）
+_COMPLETION_LABEL_PREFIX_RE = re.compile(
+    r'^(?:【已完结】|【完结】|（已完结）|（完结）|\(已完结\)|\(完结\)|'
+    r'全文免费完结[。！!]?|全文完结[。！!]?)\s*'
+)
+_MARKDOWN_TITLE_RE = re.compile(r'^#{1,6}\s+')
+_BOOK_TITLE_RE = re.compile(r'^《[^》\n]{1,30}》$')
+
+
 def clean_story_output(text):
     """
     清洗 LLM 生成的故事文本：
     1. 去除开头的废话（"收到""好的""以下是为您创作的故事"等）
     1.5 去除开头的「写作计划」式元说明（"我将贴合…风格，遵守…要求"）
+    1.6 去除文首独立的平台完结标签、非章节 Markdown 标题、书名号标题
     2. 去除结尾的废话、交付提问与快捷选项
     3. 去除 DeepSeek R1 的 <think> 标签
     """
@@ -333,6 +381,51 @@ def clean_story_output(text):
             end_idx = i
         else:
             break
+
+    # --- 文首平台完结标签 / 孤立标题清洗（保守：仅文首，且仅确认有正文） ---
+    while start_idx < end_idx:
+        # 跳过文首空行，定位第一条正文
+        first = start_idx
+        while first < end_idx and not lines[first].strip():
+            first += 1
+        if first >= end_idx:
+            start_idx = first
+            break
+        start_idx = first
+        stripped = lines[first].strip()
+
+        # 1) 平台完结标签：整行或行首前缀，去掉前缀后保留后续正文
+        label_match = _COMPLETION_LABEL_PREFIX_RE.match(stripped)
+        if label_match:
+            rest = stripped
+            while True:
+                match = _COMPLETION_LABEL_PREFIX_RE.match(rest)
+                if not match:
+                    break
+                rest = rest[match.end():].lstrip()
+            if not rest:
+                start_idx = first + 1
+                continue
+            lines[first] = rest
+            start_idx = first
+            continue
+
+        body_lines_after = sum(
+            1 for line in lines[first + 1:end_idx] if line.strip()
+        )
+
+        # 2) 非章节 Markdown 标题（须后方还有 >=2 个非空正文行）
+        if (_MARKDOWN_TITLE_RE.match(stripped)
+                and not is_chapter_heading_line(stripped)
+                and body_lines_after >= 2):
+            start_idx = first + 1
+            continue
+
+        # 3) 书名号标题行（整行匹配，且后方还有 >=2 个非空正文行）
+        if _BOOK_TITLE_RE.fullmatch(stripped) and body_lines_after >= 2:
+            start_idx = first + 1
+            continue
+        break
 
     cleaned = '\n'.join(lines[start_idx:end_idx]).strip()
     if len(cleaned) < len(text) * 0.5 and len(text) > 200:

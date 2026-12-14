@@ -830,69 +830,114 @@ def render_general_section(profile):
         return ""
 
 
+# 平台求赞/完结尾注类元短语：只在渲染时过滤，不改写磁盘上的签名 JSON。
+_SIGNATURE_META_RE = re.compile(
+    r'完结啦|完结咯|助力.{0,8}完结|左下角.{0,6}赞|双击屏幕|小三角|求个?赞|求关注'
+)
+
+
 def render_style_section(profile):
     """把作者技能签名渲染为注入生成 prompt 的风格节文本。
 
     由 llm_api.build_story_prompt 在 author_profile 模式下追加。
-    v2 新增维度缺失时优雅降级为"（未提炼）"，旧签名照常渲染。
+    缺失或值为"（未提炼）"的可选段落渲染时省略空小节，旧签名照常兼容。
     """
     sig = profile.get("signature") or {}
 
-    def bullets(items):
-        if not items:
-            return "（未提炼）"
-        return "\n".join(f"- {item}" for item in items)
+    def clean_scalar(value):
+        text = "" if value is None else str(value).strip()
+        return "" if not text or text == "（未提炼）" else text
 
-    def taboos(items):
-        """禁忌清单渲染：dict 形式带来源分级，字符串列表兼容旧版。"""
-        if not items:
-            return "（未提炼）"
+    def bullets(items):
+        if isinstance(items, str):
+            items = [items]
+        if not isinstance(items, (list, tuple)):
+            return clean_scalar(items)
         lines = []
         for item in items:
             if isinstance(item, dict):
-                rule = item.get("rule", "")
-                source = item.get("source", "")
+                item = item.get("rule", "")
+            text = "" if item is None else str(item).strip()
+            if text and text != "（未提炼）":
+                lines.append(f"- {text}")
+        return "\n".join(lines)
+
+    def taboos(items):
+        """禁忌清单渲染：dict 形式带来源分级，字符串列表兼容旧版。"""
+        if isinstance(items, str):
+            items = [items]
+        if not isinstance(items, (list, tuple)):
+            return ""
+        lines = []
+        for item in items:
+            if isinstance(item, dict):
+                rule = "" if item.get("rule") is None else str(item.get("rule")).strip()
+                if not rule or rule == "（未提炼）":
+                    continue
+                source = "" if item.get("source") is None else str(item.get("source")).strip()
                 tag = f" [{source}]" if source else ""
                 lines.append(f"- {rule}{tag}")
             else:
-                lines.append(f"- {item}")
+                text = "" if item is None else str(item).strip()
+                if text and text != "（未提炼）":
+                    lines.append(f"- {text}")
         return "\n".join(lines)
 
+    raw_phrases = sig.get("signature_phrases") or []
+    if isinstance(raw_phrases, str):
+        raw_phrases = [raw_phrases]
+    signature_phrases = []
+    if isinstance(raw_phrases, (list, tuple)):
+        for item in raw_phrases:
+            text = "" if item is None else str(item).strip()
+            if (text and text != "（未提炼）"
+                    and not _SIGNATURE_META_RE.search(text)):
+                signature_phrases.append(text)
+
     excerpts = sig.get("excerpts") or {}
+    if not isinstance(excerpts, dict):
+        excerpts = {}
     excerpt_text = "\n".join(
         f"**{label}**：{text}"
         for label, text in [("开头", excerpts.get("opening")),
                             ("高潮", excerpts.get("climax")),
                             ("结尾", excerpts.get("ending"))]
-        if text
-    ) or "（未提炼）"
+        if text and str(text).strip() and str(text).strip() != "（未提炼）"
+    )
 
     from applications.zhihu_story.prompts import AUTHOR_STYLE_INJECT_SECTION
-    return AUTHOR_STYLE_INJECT_SECTION.format(
+    rendered = AUTHOR_STYLE_INJECT_SECTION.format(
         author=profile.get("author", "未知作者"),
-        style=sig.get("style", "（未提炼）"),
-        sentence_rhythm=sig.get("sentence_rhythm", "（未提炼）"),
-        sensory_preference=sig.get("sensory_preference", "（未提炼）"),
-        metaphor_fingerprint=sig.get("metaphor_fingerprint", "（未提炼）"),
-        dialogue_tag_style=sig.get("dialogue_tag_style", "（未提炼）"),
+        style=clean_scalar(sig.get("style")),
+        sentence_rhythm=clean_scalar(sig.get("sentence_rhythm")),
+        sensory_preference=clean_scalar(sig.get("sensory_preference")),
+        metaphor_fingerprint=clean_scalar(sig.get("metaphor_fingerprint")),
+        dialogue_tag_style=clean_scalar(sig.get("dialogue_tag_style")),
         opening_patterns=bullets(sig.get("opening_patterns")),
         narrative_techniques=bullets(sig.get("narrative_techniques")),
         character_patterns=bullets(sig.get("character_patterns")),
-        dialogue_style=sig.get("dialogue_style", "（未提炼）"),
-        tone=sig.get("tone", "（未提炼）"),
-        signature_phrases=bullets(sig.get("signature_phrases")),
+        dialogue_style=clean_scalar(sig.get("dialogue_style")),
+        tone=clean_scalar(sig.get("tone")),
+        signature_phrases=bullets(signature_phrases),
         taboo_list=taboos(sig.get("taboo_list")),
         tension_conflicts=bullets(sig.get("tension_conflicts")),
-        cross_story_consistency=sig.get("cross_story_consistency", "（未提炼）"),
+        cross_story_consistency=clean_scalar(sig.get("cross_story_consistency")),
         avoid=bullets(sig.get("avoid")),
-        # ---- v4 "法"层字段（缺省优雅降级为"（未提炼）"） ----
-        voice_signature=sig.get("voice_signature", "（未提炼）"),
-        info_control=sig.get("info_control", "（未提炼）"),
+        voice_signature=clean_scalar(sig.get("voice_signature")),
+        info_control=clean_scalar(sig.get("info_control")),
         satisfaction_mechanics=bullets(sig.get("satisfaction_mechanics")),
         chapter_hooks=bullets(sig.get("chapter_hooks")),
-        reader_promises=sig.get("reader_promises", "（未提炼）"),
+        reader_promises=clean_scalar(sig.get("reader_promises")),
         excerpts=excerpt_text,
     )
+    # 省略没有内容或仍为占位符的空小节，避免把空标题塞进 prompt。
+    parts = rendered.split("\n### ")
+    kept = [parts[0]]
+    for part in parts[1:]:
+        _heading, sep, body = part.partition("\n")
+        if sep and body.strip() and body.strip() != "（未提炼）":
+            kept.append(part)
+    return "\n### ".join(kept)
 
 
 # ============================================================

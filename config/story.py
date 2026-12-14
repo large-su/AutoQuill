@@ -26,6 +26,10 @@ __all__ = [
     "STORY_EDITOR_ENABLE",
     "STORY_ENDING_CLOSURE_ENABLE",
     "REFERENCE_NARRATIVE_SAMPLE_ENABLE",
+    "RECENT_NAMES_AVOID_ENABLE",
+    # 开篇策略与问题池筛选（补齐 export）
+    "READER_CONTRACT_ENABLE", "OPENING_MIRROR_REFERENCE",
+    "OPENING_COPY_MIN_RUN", "OPENING_VARIETY", "QUESTION_AI_SCREEN",
     # 知识库
     "KB_MAX_PER_GENRE", "KB_MERGE_TRIGGER", "KB_ENABLE", "RECIPE_VERBOSE_MODE",
     # reader_score
@@ -173,6 +177,11 @@ OPENING_VARIETY = True
 # 反馈重试），此开关主要控制批量模式阶段2.5 的格式补重试。
 # False = 直接跳过，不浪费 token；True = 对不合规文章再重试一次。
 ENABLE_FORMAT_RETRY = True
+
+# 跨篇人名防撞：从本账号近期 output/story_*.md 提取高置信人名，生成时追加
+# 一句「近期已用过的名字尽量换新」提示。纯本地、零模型调用；关闭或没有近期
+# 稿件时不注入，现有 prompt 与单测输出保持稳定。
+RECENT_NAMES_AVOID_ENABLE = True
 
 # 故事创作素材模式：
 #   "sample"               参考文章采样（默认）：本地片段采样注入，零 LLM 提炼

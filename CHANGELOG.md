@@ -5,6 +5,34 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.1.0 — 2026-12-14
+
+### Added
+
+- 纯本地跨篇人名防撞模块 `core/recent_names.py`（`RECENT_NAMES_AVOID_ENABLE` 默认开启，零网络、零额外模型调用），在生成提示中提醒避开本账号近期高频人名，并作为可选文件纳入方案指纹以保持历史版本指纹不变。
+- 题目引号指定开头确定性校验（`core.originality.mandated_opening_text` / `mandated_opening_issue`）及经典/纯净预算内定向修订。
+- 单边数字字数约束解析与校验（`core.story_length.explicit_bounds`，支持“不超过N字 / N字以内 / 不少于N字 / N字以上”等），微故事判定与预算提示同步适配。
+- 非引号内异常中英词元泄漏及自纠错片段检测（`mixed_latin_glitch`），内置现代常见缩略词与品牌白名单，避免误伤正常都市/职场正文。
+
+### Changed
+
+- 结合第三批盐选完整阅读（《跻身上流》《千山霜雪赴》《傻子小姐要换嫁！》及反例对照《冷知识：遇到「鬼」，除了正面硬刚还有什么办法》，共 67,274 字符，批次 `salt-2026-12-14`），升级 `CRAFT_LEARNING_RULE`，强化鲜明人物声口、配角独立处境、拒绝旁观说教与尾声细节呼应；不增加默认模型调用。
+- 启用参考开篇 `cliche_tail` 变体提示，避免多篇开头落入同类句式；`INLINE_OUTPUT_RULE` 明确正文直接起手，不附书名标题或完结声明。
+- `clean_story_output` 在保留章节标题与正常正文的前提下，保守剥离文首 `【已完结】`、`全文免费完结` 及后方含多段正文的非章节独立 `#`/`##`/`《书名》` 标题行，保护知乎信息流首屏预览。
+- 作者文风渲染（`render_style_section`）在渲染期过滤历史签名中的平台求赞口头禅并省略未提炼空白段落，不改写磁盘签名文件；作者/通用提炼提示词移除遗留的爽文与每节留钩示例。
+- `config/story.py` 补全全部当前开关的 `__all__` 导出并将 `RECENT_NAMES_AVOID_ENABLE` 纳入演进方案记录；`attach_snapshot_rows` 优化为单次读取与单次追加，消除日刷新 `O(N²)` 读盘开销。
+
+### Fixed
+
+- 修复知乎主答抓取脚本 `_PRIMARY_ANSWER_JS` 无法正确解析 `1.2 万` 与千分位 `1,234` 点赞数、导致高赞参考答案被误拒的问题；推荐选题标题截取长度由 60 放宽至 120，筛选摘要同步放宽至 120。
+- 修复批量模式在 `run_batch` 调用全局 AI 筛选前未给候选分配 `index` 导致 `KeyError` 静默回退并浪费一次模型调用的问题；`screen_question_pool` 同步自动补齐缺失索引。
+- 修复单作者批量素材采集 `_collect_materials_single_style` 未将同批已用 URL 传入 `extract_content` 导致重复抽题的问题。
+- 修复并行抓取 `_extract_batch_parallel` 在 `goto` 异常路径泄漏已打开浏览器标签页的问题。
+- 修复纯净模式 `run_clean` 重复调用 `select_topic_clean` 导致多选题与元数据缺失的问题，并补齐 `last_topic_meta` 记录。
+- 修复纯净模式全文精审返回 `unavailable` 时被误记为“编辑复核未通过”的问题，统一记为“编辑复核未完成”。
+- 修复 API 质量并发批量生成共享 `_last_story_model_chain` 引发的模型归属串线，改为线程隔离并显式传入存盘链路；同步补齐实时进度更新与自适应并发退避/恢复。
+- 修复批量评分 `score_stories` 未校验各维度数值范围且未按六维重算 `total` 的问题。
+
 ## v6.0.0 — 2026-12-01
 
 ### Changed

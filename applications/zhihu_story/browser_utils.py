@@ -180,15 +180,27 @@ async () => {
   // 知乎正文常带零宽空格（段落级布局符），注入 prompt 前必须剥离
   if (answerEl) answer = answerEl.innerText.trim().replace(/\n{3,}/g, '\n\n').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
   const clean = s => (s || '').replace(/[^\w一-龥 .\-]/g, ' ').replace(/\s+/g, ' ').trim();
+  // 统一互动数字解析（与推荐页 numOf 同口径）：支持「1.2 万」「1.2万」
+  // 「1,234」「1234」。clean() 会把逗号替换成空格，故这里先归一空白再解析。
+  const parseNum = s => {
+    const text = (s || '').replace(/,/g, '').replace(/\s+/g, '');
+    const mm = text.match(/(\d+(?:\.\d+)?)(万)?/);
+    if (!mm) return null;
+    const n = parseFloat(mm[1]);
+    if (isNaN(n)) return null;
+    return Math.round(n * (mm[2] ? 1e4 : 1));
+  };
   const allBtns = Array.from(scope.querySelectorAll('.ContentItem-actions button, .ContentItem-actions span'));
   const labels = allBtns.map(el => clean(el.textContent)).filter(Boolean);
   const likesEl = scope.querySelector('.VoteButton');
-  const likesText = likesEl ? clean(likesEl.textContent) : '';
-  const likesMatch = likesText.match(/(\d[\d,]*)/);
-  const likes = likesMatch ? parseInt(likesMatch[1].replace(/,/g, ''), 10) : null;
+  const likes = likesEl ? parseNum(likesEl.textContent) : null;
   const commentsMatch = labels.find(l => l.includes('条评论'));
-  const comments = commentsMatch ? parseInt(commentsMatch.match(/\d+/)?.[0] || '0', 10) : null;
-  const numeric = labels.filter(l => /^\d[\d,]*$/.test(l)).map(l => parseInt(l.replace(/,/g, ''), 10));
+  const commentsNum = commentsMatch ? parseNum(commentsMatch) : null;
+  const comments = commentsMatch ? (commentsNum === null ? 0 : commentsNum) : null;
+  const numeric = labels
+    .filter(l => /^\d[\d,.\s]*万?$/.test(l))
+    .map(l => parseNum(l))
+    .filter(n => n !== null);
   const others = numeric.filter(n => n !== likes);
   const collects = others.length > 0 ? others[0] : null;
   const hearts = others.length > 1 ? others[1] : null;
@@ -273,7 +285,7 @@ _RECOMMEND_QUESTIONS_JS = r"""
     const followers = numOf(text, /([\d.,万]+)\s*万?\s*关注/);
     const isHot = ['飙升', '火爆', '热门'].some(kw => text.includes(kw));
     out.push({
-      title: title.slice(0, 60),
+      title: title.slice(0, 120),
       href: 'https://www.zhihu.com/question/' + qid,
       likes, comments, answers, followers, is_hot: isHot,
     });

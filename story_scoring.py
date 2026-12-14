@@ -144,8 +144,10 @@ def screen_question_pool(candidates, keep_best_only=False, *, topic_preference=N
         return []
 
     preview = []
-    for c in candidates:
-        title = (c.get("title") or "")[:80]
+    for position, c in enumerate(candidates, 1):
+        if c.get("index") is None:
+            c["index"] = position
+        title = (c.get("title") or "")[:120]
         answer = (c.get("answer") or "")[:400]
         preview.append(f"[{c.get('index')}] 问题：{title}\n回答摘要：{answer}")
     prompt = QUESTION_SCREEN_PROMPT + "\n\n--- 候选列表 ---\n" + "\n---\n".join(preview)
@@ -247,6 +249,105 @@ def screen_question_pool(candidates, keep_best_only=False, *, topic_preference=N
     if keep_best_only and result:
         return [result[0]]
     return result
+
+
+_SCORE_DIMENSIONS = (
+    ("hook", ()),
+    ("plot", ("pacing",)),
+    ("emotion", ("character",)),
+    ("authenticity", ("language",)),
+    ("ending", ()),
+    ("format", ("texture",)),
+)
+
+
+def _to_finite_number(value):
+    """把模型返回的数值（数字/数字字符串）转成有限数值；忽略 bool。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number):
+        return None
+    if number.is_integer():
+        return int(number)
+    return number
+
+
+def _to_dimension_score(value):
+    """单维评分：转数值后 clamp 到 [1, 10]，整数优先。"""
+    number = _to_finite_number(value)
+    if number is None:
+        return None
+    number = max(1, min(10, number))
+    if isinstance(number, float) and number.is_integer():
+        return int(number)
+    return number
+
+
+def _to_index(value, upper_bound):
+    """校验评分项 index：可转整数且在 1..len(stories) 内。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        index = value
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        index = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not re.fullmatch(r"[+-]?\d+", text):
+            return None
+        index = int(text)
+    else:
+        return None
+    if 1 <= index <= upper_bound:
+        return index
+    return None
+
+
+def _normalize_score_items(scores, expected_count):
+    """规范化 parse_score_json 返回项：索引合法去重、维度 clamp、重算 total。"""
+    normalized = []
+    seen = set()
+    for raw in scores or []:
+        if not isinstance(raw, dict):
+            continue
+        index = _to_index(raw.get("index"), expected_count)
+        if index is None or index in seen:
+            continue
+        seen.add(index)
+        item = dict(raw)
+        item["index"] = index
+        dims = {}
+        for dim, aliases in _SCORE_DIMENSIONS:
+            value = _to_dimension_score(raw.get(dim))
+            if value is None:
+                for alias in aliases:
+                    value = _to_dimension_score(raw.get(alias))
+                    if value is not None:
+                        break
+            if value is not None:
+                dims[dim] = value
+                item[dim] = value
+            else:
+                item[dim] = 0
+        if len(dims) == len(_SCORE_DIMENSIONS):
+            total = sum(dims.values())
+        else:
+            total = _to_finite_number(raw.get("total"))
+            if total is None:
+                total = 0
+        item["total"] = total
+        normalized.append(item)
+    return normalized
 
 
 def score_stories(stories_data):
@@ -365,8 +466,9 @@ def score_stories(stories_data):
         log.error(f"  原始回复（后 300 字）：{reply[-300:]}")
         return stories_data
 
-    # 将评分合并到 stories_data
-    score_map = {s['index']: s for s in scores}
+    # 将评分合并到 stories_data（先做健壮化规范化，防坏索引/字符串总分）
+    normalized_scores = _normalize_score_items(scores, len(stories_data))
+    score_map = {s['index']: s for s in normalized_scores}
 
     for i, item in enumerate(stories_data):
         idx = i + 1

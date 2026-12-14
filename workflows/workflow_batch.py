@@ -5,11 +5,27 @@
 # ============================================================
 
 import os
+import inspect
 import logging
 import time
 from datetime import datetime
 
 log = logging.getLogger(__name__)
+
+
+def _save_accepts_model_chain(save_fn):
+    """检查 save_story_file 是否接受 model_chain（兼容旧签名 mock）。"""
+    try:
+        sig = inspect.signature(save_fn)
+    except (TypeError, ValueError):
+        return True
+    param = sig.parameters.get("model_chain")
+    if param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY):
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD
+               for p in sig.parameters.values())
 
 
 class BatchGenerationMixin:
@@ -75,7 +91,31 @@ class BatchGenerationMixin:
             return False
         mat['story'] = story
         mat['ok'] = ok
-        mat['md_path'] = self.save_story_file(story, mat['index'])
+        # 并发下显式读取本线程刚生成的归属，避免 save_story_file 稍后
+        # 读取被其他线程覆盖的共享 self._last_story_model_chain
+        getter = getattr(self, '_get_last_story_model_chain', None)
+        if callable(getter):
+            try:
+                model_chain = getter()
+            except Exception:
+                model_chain = None
+            if model_chain is None:
+                model_chain = getattr(self, '_last_story_model_chain', None)
+        elif getter is not None:
+            model_chain = getter
+        else:
+            model_chain = getattr(self, '_last_story_model_chain', None)
+        if model_chain is None:
+            model_chain = {'channel': 'unknown'}
+        if _save_accepts_model_chain(self.save_story_file):
+            try:
+                mat['md_path'] = self.save_story_file(
+                    story, mat['index'], model_chain=model_chain)
+            except TypeError:
+                # mock 的签名常为 (*args, **kwargs)，但 side_effect 可能是旧签名
+                mat['md_path'] = self.save_story_file(story, mat['index'])
+        else:
+            mat['md_path'] = self.save_story_file(story, mat['index'])
         fmt_score, is_valid, _ = validate_story_format(story)
         mat['format_score'] = fmt_score
         return True
@@ -90,22 +130,42 @@ class BatchGenerationMixin:
         from concurrent.futures import (ThreadPoolExecutor, wait,
                                  FIRST_COMPLETED)
         from config.story import (
-            STORY_GENERATE_CONCURRENCY, STORY_GENERATE_CONCURRENCY_MAX,
-            STORY_GENERATE_CONCURRENCY_MIN,
+            STORY_GENERATE_CONCURRENCY, STORY_GENERATE_CONCURRENCY_AUTO,
+            STORY_GENERATE_CONCURRENCY_MAX, STORY_GENERATE_CONCURRENCY_MIN,
         )
 
-        max_workers = min(len(materials), max(1, STORY_GENERATE_CONCURRENCY_MAX))
-        min_workers = min(max_workers, max(1, STORY_GENERATE_CONCURRENCY_MIN))
-        current_limit = min(max_workers,
-                            max(min_workers, min(len(materials),
-                                                STORY_GENERATE_CONCURRENCY)))
-        log.info(f"  质量优先·API 并行生成：并发 {current_limit}（每篇带反馈重试）")
+        if not materials:
+            reset_progress_fn()
+            return
+
+        base_workers = min(len(materials), max(1, STORY_GENERATE_CONCURRENCY))
+        if STORY_GENERATE_CONCURRENCY_AUTO:
+            max_workers = min(len(materials),
+                              max(1, STORY_GENERATE_CONCURRENCY_MAX))
+            min_workers = min(max_workers,
+                              max(1, STORY_GENERATE_CONCURRENCY_MIN))
+            current_limit = min(max_workers, max(min_workers, base_workers))
+            log.info(f"  质量优先·API 并行生成：自适应并发 {current_limit}"
+                     f"（范围 {min_workers}-{max_workers}，每篇带反馈重试）")
+        else:
+            max_workers = base_workers
+            min_workers = base_workers
+            current_limit = base_workers
+            log.info(f"  质量优先·API 并行生成：并发 {current_limit}"
+                     f"（每篇带反馈重试）")
 
         progress = {}
         reset_progress_fn()
+        task_started = {}
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             future_to_mat = {}
             next_index = 0
+            success_streak = 0
+            fail_streak = 0
+
+            def _progress_title(mat):
+                title = str(mat.get('title') or '')
+                return title[:20] + '...' if len(title) > 20 else title
 
             def _submit_until_capacity():
                 nonlocal next_index
@@ -113,6 +173,15 @@ class BatchGenerationMixin:
                        and len(future_to_mat) < current_limit):
                     mat = materials[next_index]
                     next_index += 1
+                    idx = mat.get('index')
+                    if idx is not None:
+                        progress[idx] = {
+                            'status': '生成中',
+                            'chars': 0,
+                            'elapsed': 0,
+                            'title': _progress_title(mat),
+                        }
+                        task_started[idx] = time.time()
                     future_to_mat[pool.submit(
                         self._run_one_story_quality, mat)] = mat
 
@@ -125,20 +194,56 @@ class BatchGenerationMixin:
                     continue
                 for future in done:
                     mat = future_to_mat.pop(future)
+                    idx = mat.get('index')
                     try:
                         ok = future.result()
                     except Exception as e:
                         ok = False
                         mat['story'] = None
                         mat['ok'] = False
-                        log.error(f"  #{mat['index']} 生成异常：{e}")
+                        log.error(f"  #{idx} 生成异常：{e}")
+                    if idx is not None:
+                        entry = progress.get(idx) or {
+                            'status': '',
+                            'chars': 0,
+                            'elapsed': 0,
+                            'title': _progress_title(mat),
+                        }
+                        entry.update({
+                            'status': '✓ 完成' if ok else '❌ 失败',
+                            'chars': len(mat.get('story') or '') if mat.get('story') else 0,
+                            'elapsed': max(
+                                0.0,
+                                time.time() - task_started.get(idx, time.time())),
+                        })
+                        progress[idx] = entry
                     if ok:
-                        log.info(f"  ✓ #{mat['index']} 完成："
+                        log.info(f"  ✓ #{idx} 完成："
                                  f"{mat['title'][:24]}...")
                     else:
-                        log.warning(f"  ✗ #{mat['index']} 多次重试仍不合格"
+                        log.warning(f"  ✗ #{idx} 多次重试仍不合格"
                                     f"（{mat['title'][:24]}...）")
+
+                    if ok:
+                        success_streak += 1
+                        fail_streak = 0
+                    else:
+                        fail_streak += 1
+                        success_streak = 0
+                    if STORY_GENERATE_CONCURRENCY_AUTO:
+                        if fail_streak >= 2 and current_limit > min_workers:
+                            current_limit -= 1
+                            fail_streak = 0
+                            log.warning(
+                                f"  质量优先·API 并发自动降至 {current_limit}")
+                        elif (success_streak >= max(4, current_limit * 2)
+                              and current_limit < max_workers):
+                            current_limit += 1
+                            success_streak = 0
+                            log.info(
+                                f"  质量优先·API 并发自动升至 {current_limit}")
                 _submit_until_capacity()
+        print_progress_fn(progress, len(materials))
         reset_progress_fn()
         print()
 

@@ -89,16 +89,9 @@ def _norm_date_field(s):
     return ""
 
 
-def attach_performance(url, likes=None, reads=None, comments=None,
-                       collects=None, favors=None, aid=None, title="",
-                       publish_date="", observed=None, genre=None):
-    """追加一次互动观测（幂等：同 url+同观测日+同指标不重复写）。
-
-    返回 True 表示本次实际写入新观测；命中去重（跳过）或 url 缺失
-    返回 False。写失败仅告警不抛出。
-    """
-    if not url:
-        return False
+def _build_performance_record(url, likes=None, reads=None, comments=None,
+                              collects=None, favors=None, aid=None, title="",
+                              publish_date="", observed=None, genre=None):
     obs = observed or datetime.date.today().isoformat()
     rec = {"url": str(url), "aid": aid or None}
     if title:
@@ -115,28 +108,56 @@ def attach_performance(url, likes=None, reads=None, comments=None,
         "collects": _num(collects),
         "favors": _num(favors),
     })
+    return rec
+
+
+def _performance_key(rec):
+    """幂等去重键：同 url+同观测日+同指标视为同一条观测。"""
+    return (
+        rec.get("url"), rec.get("observed"),
+        _num(rec.get("reads")), _num(rec.get("likes")),
+        _num(rec.get("comments")), _num(rec.get("collects")),
+        _num(rec.get("favors")),
+    )
+
+
+def _load_performance_keys(fp):
+    """一次读取台账构建已存在去重键集合（单行损坏跳过）。"""
+    keys = set()
+    for line in fp.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            old = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(old, dict):
+            keys.add(_performance_key(old))
+    return keys
+
+
+def attach_performance(url, likes=None, reads=None, comments=None,
+                       collects=None, favors=None, aid=None, title="",
+                       publish_date="", observed=None, genre=None):
+    """追加一次互动观测（幂等：同 url+同观测日+同指标不重复写）。
+
+    返回 True 表示本次实际写入新观测；命中去重（跳过）或 url 缺失
+    返回 False。写失败仅告警不抛出。
+    """
+    if not url:
+        return False
+    rec = _build_performance_record(
+        url, likes=likes, reads=reads, comments=comments,
+        collects=collects, favors=favors, aid=aid, title=title,
+        publish_date=publish_date, observed=observed, genre=genre)
     fp = _perf_path()
     try:
         fp.parent.mkdir(parents=True, exist_ok=True)
         if fp.exists():
-            key = (rec["url"], rec["observed"],
-                   rec["reads"], rec["likes"], rec["comments"],
-                   rec["collects"], rec["favors"])
-            for line in fp.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    old = json.loads(line)
-                except ValueError:
-                    continue
-                if (old.get("url") == key[0] and old.get("observed") == key[1]
-                        and _num(old.get("reads")) == key[2]
-                        and _num(old.get("likes")) == key[3]
-                        and _num(old.get("comments")) == key[4]
-                        and _num(old.get("collects")) == key[5]
-                        and _num(old.get("favors")) == key[6]):
-                    return False  # 已存在，幂等跳过（不算新观测）
+            key = _performance_key(rec)
+            if key in _load_performance_keys(fp):
+                return False  # 已存在，幂等跳过（不算新观测）
         with open(fp, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         return True
@@ -152,11 +173,20 @@ def _genre_of_record(r):
 
 
 def attach_snapshot_rows(rows, observed=None):
-    """把一份看板快照（两种列格式均兼容）逐条入表现台账。
+    """把一份看板快照（两种列格式均兼容）批量入表现台账。
 
-    返回写入条数；解析/写失败静默跳过单条。
+    一次性读取现有台账构建去重键集合，所有新记录收集后一次性顺序
+    追加（避免每日刷新 500+ 作品时逐条重读文件的 O(N²)）。返回写入
+    条数；单条解析失败跳过，读/写 IO 失败仅告警不抛出。
     """
-    n = 0
+    fp = _perf_path()
+    try:
+        seen_keys = _load_performance_keys(fp) if fp.exists() else set()
+    except OSError:
+        log.warning("表现台账读取失败（不影响主流程）", exc_info=True)
+        return 0
+
+    new_records = []
     for r in rows or []:
         try:
             if isinstance(r.get("metrics"), dict):
@@ -186,12 +216,29 @@ def attach_snapshot_rows(rows, observed=None):
                     "favors": r.get("favors"),
                 }
             rec["genre"] = r.get("genre") or _genre_of_record(r)
-            if attach_performance(observed=observed, **rec):
-                n += 1
+            if not rec.get("url"):
+                continue
+            full = _build_performance_record(observed=observed, **rec)
+            key = _performance_key(full)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            new_records.append(full)
         except Exception:
             log.debug("快照单条入账失败，跳过", exc_info=True)
             continue
-    return n
+    if not new_records:
+        return 0
+    try:
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        with open(fp, "a", encoding="utf-8") as f:
+            f.write("".join(
+                json.dumps(rec, ensure_ascii=False) + "\n"
+                for rec in new_records))
+        return len(new_records)
+    except OSError:
+        log.warning("表现台账写入失败（不影响主流程）", exc_info=True)
+        return 0
 
 
 def seed_from_snapshots(data_dir=None, verbose=False):

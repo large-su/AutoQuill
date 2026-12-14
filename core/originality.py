@@ -138,13 +138,46 @@ def _lcs_with_snippet(a, b):
     return best, a[max(0, end - best):end]
 
 
-def _mandated_opening_prefix(question_title):
-    """Return only a literally quoted opening that the question requires."""
+def mandated_opening_text(question_title):
+    """Return the raw quoted opening string that the question requires."""
     match = re.search(
         r'(?:以|用)\s*[「“"]([^」”"]{1,160})[」”"]\s*(?:作为|为|作)?\s*开头',
         str(question_title or ''),
     )
-    return _clean_chars(match.group(1), _OPENING_STORY_CHARS) if match else ''
+    return match.group(1) if match else ''
+
+
+def _mandated_opening_prefix(question_title):
+    """Return only a literally quoted opening that the question requires."""
+    raw = mandated_opening_text(question_title)
+    return _clean_chars(raw, _OPENING_STORY_CHARS) if raw else ''
+
+
+def _story_opening_chars(story):
+    """去标题行、书名号标题、标点和空白后的正文开头字符流。"""
+    text = re.sub(r"^#{1,6}\s*.*$", "", story or "", flags=re.M)
+    lines = text.splitlines()
+    while lines and (not lines[0].strip()
+                     or re.fullmatch(r"\s*《[^》\n]{1,30}》\s*", lines[0])):
+        lines.pop(0)
+    cleaned = re.sub(r"[^\u4e00-\u9fff0-9A-Za-z]", "", "\n".join(lines))
+    return cleaned[:_OPENING_STORY_CHARS]
+
+
+def mandated_opening_issue(question_title, story):
+    """Check a question-mandated literal opening against a complete story."""
+    raw = mandated_opening_text(question_title)
+    prefix = _mandated_opening_prefix(question_title)
+    if not raw or len(prefix) < 3:
+        return None
+    if _story_opening_chars(story).startswith(prefix):
+        return None
+    return {
+        "required": raw,
+        "reason": f"题目要求正文以指定句子「{raw}」开头，当前正文未以此起手",
+        "feedback": (f"把正文首句改为题目指定的「{raw}」起手，"
+                     "并让后文自然衔接原有情节；不要加标题或说明，输出完整正文。"),
+    }
 
 
 def opening_copy_signals(new_text, ref_text, min_run=None, *, question_title=None):

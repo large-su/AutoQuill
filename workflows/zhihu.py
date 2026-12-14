@@ -572,6 +572,7 @@ class ZhihuWorkflow(WorkflowBase):
         log.info(f"  并行打开 {total} 个候选问题页（浏览器内并发加载）…")
         try:
             for i, q in enumerate(questions, 1):
+                p = None
                 try:
                     p = browser.context.new_page()
                     p.goto(q["href"], wait_until="domcontentloaded",
@@ -580,6 +581,13 @@ class ZhihuWorkflow(WorkflowBase):
                     log.info(f"    ✓ 已加载 {i}/{total}："
                              f"{q['title'][:28]}...")
                 except Exception as exc:
+                    # goto 失败时新开的 page 未进入 pages 列表，必须在
+                    # 这里关闭，否则失败页面会在共享 context 中泄漏
+                    if p is not None:
+                        try:
+                            p.close()
+                        except Exception:
+                            pass
                     log.warning(f"    ✗ 打开失败 {i}/{total}："
                                 f"{q['title'][:28]}...（{exc}）")
 
@@ -733,7 +741,7 @@ class ZhihuWorkflow(WorkflowBase):
         return (best["title"], best["answer"], footer, final_url,
                 gate_reject_count)
 
-    def extract_content(self, fast_mode=False):
+    def extract_content(self, extra_avoid=None, fast_mode=False):
         """DOM 提取知乎问题标题和首答。
 
         主通道：check_answerable（DOM 检测「撤销删除」）+
@@ -742,6 +750,10 @@ class ZhihuWorkflow(WorkflowBase):
         首答过短或问题不可回答时重新选题再试（MAX_TOPIC_RETRY 次）；
         全部失败报错并给出失败原因统计（UIA/OCR 屏幕降级已移除——
         纯 DOM 通道，可无头运行）。
+
+        extra_avoid：额外排除的已抓取问题 href 集合（批量精选跨轮去重）；
+        默认 None，完全兼容旧无参调用。
+        fast_mode 保留为第二参数兼容旧位置调用 extract_content(True)。
         """
         from config.story import (
             MIN_ANSWER_LENGTH,
@@ -751,6 +763,10 @@ class ZhihuWorkflow(WorkflowBase):
         from applications.zhihu_story.browser_adapter import (
             normalize_question_url)
 
+        # 旧位置调用 extract_content(True) 仍按 fast_mode 处理
+        if isinstance(extra_avoid, bool) and fast_mode is False:
+            extra_avoid, fast_mode = None, extra_avoid
+
         log.info("=" * 50)
         log.info("步骤 2：自动提取标题和回答（DOM 通道）")
         log.info("=" * 50)
@@ -759,6 +775,8 @@ class ZhihuWorkflow(WorkflowBase):
         gate_reject_count = 0   # 点赞门槛拒绝计数（重试耗尽时提示）
         attempted = set()       # 已尝试问题 href（重选时避开，
                                 # 防候选池不变时反复选同一题）
+        if extra_avoid:
+            attempted.update(extra_avoid)
 
         # 全自动选题：一批并行提取候选，取点赞最高的合格者——串行试错
         # 改为整批并行，失败原因不阻塞其他候选（manual/custom/fast_mode
@@ -903,6 +921,7 @@ class ZhihuWorkflow(WorkflowBase):
 
         browser = self._browser()
         self._require_login(browser)
+        self.last_topic_meta = {}
 
         if QUESTION_SOURCE == "custom":
             return self._select_custom(browser)
@@ -979,6 +998,16 @@ class ZhihuWorkflow(WorkflowBase):
 
         log.info("")
         log.info(f"✓ 纯净模式最终选择：{best['title'][:50]}...")
+        meta = {
+            "q_title": best.get("title") or "",
+            "q_score": round(float(best.get("score") or 0), 1),
+            "q_followers": best.get("followers"),
+            "q_answers": best.get("answers"),
+            "q_likes": best.get("likes"),
+            "q_hot": bool(best.get("is_hot")),
+            "q_is_hot": bool(best.get("is_hot")),
+        }
+        self.last_topic_meta = meta
         browser.open_question(best["href"])
         return best["href"]
 
@@ -998,7 +1027,7 @@ class ZhihuWorkflow(WorkflowBase):
         idx = min(max(attempt, 0), len(CLEAN_LIKES_RELAX_FACTORS) - 1)
         return max(floor, int(base * CLEAN_LIKES_RELAX_FACTORS[idx]))
 
-    def extract_content_clean(self):
+    def extract_content_clean(self, initial_url=None):
         """纯净模式提取：长度底线 + 点赞门槛（逐轮放宽），不限体裁领域。
 
         保留 check_answerable（可回答性检测）——这是「这道题还能不能
@@ -1008,6 +1037,10 @@ class ZhihuWorkflow(WorkflowBase):
           - 点赞门槛按轮次自适应放宽（CLEAN_LIKES_RELAX_FACTORS → CLEAN_
             MIN_LIKES_FLOOR），重试耗尽仍无合格时回退取整轮所见最高赞
             （且长度已达标的）首答，尽量不空转报错。
+
+        initial_url：run_clean 已通过 select_topic_clean 选好的首轮 URL；
+        非空且未尝试过时直接打开提取，失败后再走原有纯净选题重试循环。
+        默认 None，完全兼容旧无参调用。
         """
         from config.story import (CLEAN_MIN_LIKES_FLOOR,
                                   MATERIAL_MIN_LIKES, MAX_TOPIC_RETRY,
@@ -1035,7 +1068,11 @@ class ZhihuWorkflow(WorkflowBase):
                 log.warning("  纯净模式：长度/点赞门槛未过或不可回答，"
                             f"重新纯净选题（第 {attempt}/{MAX_TOPIC_RETRY}"
                             f" 次，当前点赞门槛 {likes_limit}）")
-            url = self.select_topic_clean(avoid=attempted)
+            if (attempt == 0 and initial_url
+                    and initial_url not in attempted):
+                url = initial_url
+            else:
+                url = self.select_topic_clean(avoid=attempted)
             attempted.add(url)
             browser.open_question(url)
 

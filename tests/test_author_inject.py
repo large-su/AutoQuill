@@ -49,8 +49,10 @@ class TestRenderStyleSection(unittest.TestCase):
     def test_missing_excerpts(self):
         profile = {"author": "甲", "signature": {"style": "x"}}
         section = render_style_section(profile)
-        self.assertIn("（未提炼）", section)
+        self.assertIn("### 文风", section)
+        self.assertNotIn("（未提炼）", section)
         self.assertNotIn("**开头**", section)
+        self.assertNotIn("### 代表性片段", section)
 
 
 class TestBuildStoryPromptInjection(unittest.TestCase):

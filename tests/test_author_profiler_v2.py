@@ -236,16 +236,16 @@ class TestRenderTabooList(unittest.TestCase):
             "style": "x", "taboo_list": ["旧格式字符串条目"]}}
         section = render_style_section(profile)
         self.assertIn("- 旧格式字符串条目", section)
-        self.assertIn("（未提炼）", section)
+        self.assertIn("### 禁忌清单", section)
+        self.assertNotIn("（未提炼）", section)
 
     def test_missing_v2_fields(self):
         profile = {"author": "旧作者", "signature": {"style": "x"}}
         section = render_style_section(profile)
         for field in ("句长节奏", "感官偏好", "比喻指纹",
                       "对话标签习惯", "禁忌清单", "风格张力", "跨篇稳定性"):
-            self.assertIn(field, section)
-            # 未提炼的降级提示出现多次
-        self.assertGreaterEqual(section.count("（未提炼）"), 5)
+            self.assertNotIn(field, section)
+        self.assertNotIn("（未提炼）", section)
 
 
 if __name__ == "__main__":

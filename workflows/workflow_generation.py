@@ -6,13 +6,60 @@
 
 import os
 import logging
+import threading
 import time
+import weakref
 from datetime import datetime
 
 log = logging.getLogger(__name__)
 
+# 每线程独立的 model_chain 存储：批量 API 并发下多篇共享同一实例，
+# 不能再只靠实例属性（会串线）。WeakKeyDictionary 以实例为键，按线程隔离。
+_STORY_CHAIN_LOCAL = threading.local()
+
+
+def _story_chain_map():
+    mapping = getattr(_STORY_CHAIN_LOCAL, 'chains', None)
+    if mapping is None:
+        mapping = weakref.WeakKeyDictionary()
+        _STORY_CHAIN_LOCAL.chains = mapping
+    return mapping
+
 
 class GenerationMixin:
+    @property
+    def _last_story_model_chain(self):
+        """当前线程的 model_chain；兼容旧单线程代码直接读写该属性。"""
+        try:
+            mapping = _story_chain_map()
+            if self in mapping:
+                return mapping[self]
+        except TypeError:
+            pass
+        return self.__dict__.get('_last_story_model_chain')
+
+    @_last_story_model_chain.setter
+    def _last_story_model_chain(self, chain):
+        self._set_last_story_model_chain(chain)
+
+    def _set_last_story_model_chain(self, chain):
+        """写入当前线程的 model_chain，并同步写实例属性兼容旧调用方。"""
+        self.__dict__['_last_story_model_chain'] = chain
+        try:
+            _story_chain_map()[self] = chain
+        except TypeError:
+            pass
+
+    def _get_last_story_model_chain(self):
+        """读取当前线程的 model_chain，缺失时回退旧实例属性。"""
+        try:
+            mapping = _story_chain_map()
+            if self in mapping:
+                return mapping[self]
+        except TypeError:
+            pass
+        return self.__dict__.get('_last_story_model_chain')
+
     def generate_story(self, question_title, top_answer, recipe=None,
                        feedback=None, previous_story=None):
         """根据 LLM_MODE 分发到 API 或 Web 模式生成故事。
@@ -73,7 +120,7 @@ class GenerationMixin:
                     previous_story=previous_story
                 )
             return None
-        self._last_story_model_chain = model_chain
+        self._set_last_story_model_chain(model_chain)
         return story
 
     def _generate_web(self, question_title, top_answer, recipe=None,
@@ -164,7 +211,7 @@ class GenerationMixin:
         driver = get_driver()
         story = driver.generate(full_prompt)
         from core.story_model_index import web_chain
-        self._last_story_model_chain = web_chain(driver)
+        self._set_last_story_model_chain(web_chain(driver))
         return story
 
     @staticmethod
@@ -201,7 +248,7 @@ class GenerationMixin:
         from core.story_text import (
             clean_story_output, fix_story_format, validate_story_format,
         )
-        from core.originality import opening_copy_signals
+        from core.originality import mandated_opening_issue, opening_copy_signals
 
         max_attempts = max_attempts or STORY_GENERATE_MAX_ATTEMPTS
         best = None            # 兜底：多次失败时返回更高分版本
@@ -236,7 +283,7 @@ class GenerationMixin:
             if not requested_short_form and len(story) < min_length:
                 if best is None or len(story) > len(best):
                     best = story
-                    best_chain = getattr(self, '_last_story_model_chain', None)
+                    best_chain = self._get_last_story_model_chain()
                 last_reason = f"字数过短（仅 {len(story)} 字，要求至少 " \
                               f"{min_length} 字）"
                 self.last_failure_reason = last_reason
@@ -251,7 +298,7 @@ class GenerationMixin:
             if risk["risky"]:
                 if best is None or len(story) > len(best):
                     best = story
-                    best_chain = getattr(self, '_last_story_model_chain', None)
+                    best_chain = self._get_last_story_model_chain()
                 last_reason = (
                     f"开篇与参考回答有 {risk['run']} 字连续重合"
                     f"（「{risk['snippet']}」）——只允许学参考的起手手法，"
@@ -271,11 +318,22 @@ class GenerationMixin:
                             attempt + 1, max_attempts)
                 continue
 
+            opening_issue = mandated_opening_issue(title, story)
+            if opening_issue:
+                if best is None or len(story) > len(best):
+                    best = story
+                    best_chain = self._get_last_story_model_chain()
+                last_reason = opening_issue['reason'] + '；' + opening_issue['feedback']
+                self.last_failure_reason = "故事开头不符合题目要求：" + opening_issue['reason']
+                revision_source = story
+                log.warning("故事开头不符合题目要求，第 %d/%d 次修订…", attempt + 1, max_attempts)
+                continue
+
             length_issue = explicit_range_issue(title, story)
             if length_issue:
                 if best is None or len(story) > len(best):
                     best = story
-                    best_chain = getattr(self, '_last_story_model_chain', None)
+                    best_chain = self._get_last_story_model_chain()
                 last_reason = length_issue['reason'] + '；' + length_issue['feedback']
                 self.last_failure_reason = "故事篇幅不符合题目要求：" + length_issue['reason']
                 # This is a safe, deterministic revision of a complete draft.
@@ -293,7 +351,7 @@ class GenerationMixin:
                 if review['passed']:
                     self.last_failure_reason = ""
                     return story, True
-                best, best_chain = story, getattr(self, '_last_story_model_chain', None)
+                best, best_chain = story, self._get_last_story_model_chain()
                 best_score = fmt_score
                 if review['status'] == 'unavailable':
                     self.last_failure_reason = (
@@ -309,14 +367,14 @@ class GenerationMixin:
                 continue
             if fmt_score > best_score:
                 best_score, best = fmt_score, story
-                best_chain = getattr(self, '_last_story_model_chain', None)
+                best_chain = self._get_last_story_model_chain()
             last_reason = (self._format_format_failure(details)
                            or f"格式不合规（{fmt_score}/10）")
             self.last_failure_reason = "故事格式不合规：" + last_reason
             log.warning("故事格式不合规（%d/10），第 %d/%d 次重试…",
                         fmt_score, attempt + 1, max_attempts)
 
-        self._last_story_model_chain = best_chain
+        self._set_last_story_model_chain(best_chain)
         return best, False
 
     # ============================================================
@@ -348,7 +406,7 @@ class GenerationMixin:
                 kwargs['previous_story'] = previous_story
             story = generate_story_clean(question_title, reference_answer,
                                          **kwargs)
-            self._last_story_model_chain = model_chain
+            self._set_last_story_model_chain(model_chain)
             return story
 
         # Web 模式：网页版大模型（无 API Key 依赖）
@@ -363,7 +421,7 @@ class GenerationMixin:
             driver = get_driver()
             story = driver.generate(full_prompt)
             from core.story_model_index import web_chain
-            self._last_story_model_chain = web_chain(driver)
+            self._set_last_story_model_chain(web_chain(driver))
             if story and story.strip():
                 from core.story_text import clean_story_output
                 story = clean_story_output(story)
@@ -387,6 +445,7 @@ class GenerationMixin:
         from config.story import (CLEAN_AUDIT_ENABLE, CLEAN_MAX_GEN_ATTEMPTS,
                                   STORY_EDITOR_ENABLE)
         from core.story_length import explicit_range_issue
+        from core.originality import mandated_opening_issue
         max_attempts = max_attempts or CLEAN_MAX_GEN_ATTEMPTS
         last_audit = None
         best = None
@@ -403,6 +462,10 @@ class GenerationMixin:
                 elif last_audit.get('verdict') == '非故事内容':
                     feedback = ('上一稿混入非故事内容：' + '；'.join(last_audit.get('reasons') or [])
                                 + '。请重新输出完整故事正文，不附思考过程、写作说明或续写选项。')
+                elif last_audit.get('verdict') in ('篇幅不符', '开头不符'):
+                    feedback = '；'.join(
+                        str(reason) for reason in (last_audit.get('reasons') or [])
+                        if reason)
                 else:
                     from core.originality import audit_feedback_text
                     feedback = audit_feedback_text(last_audit)
@@ -429,7 +492,7 @@ class GenerationMixin:
                                   "llm_detail": None, "originality": None}
                 continue
             best = story
-            best_chain = getattr(self, '_last_story_model_chain', None)
+            best_chain = self._get_last_story_model_chain()
 
             from core.story_text import story_content_issues
             content_issues = story_content_issues(story)
@@ -450,8 +513,19 @@ class GenerationMixin:
                 from core.originality import audit_originality
                 last_audit = audit_originality(title, story, answer)
             # Never use a possibly copied draft as the source of a targeted
-            # length revision.  Originality must pass first.
+            # revision.  Originality must pass first.
             if last_audit.get('passed'):
+                opening_issue = mandated_opening_issue(title, story)
+                if opening_issue:
+                    last_audit = {
+                        'passed': False, 'verdict': '开头不符',
+                        'reasons': [opening_issue['reason'], opening_issue['feedback']],
+                        'signals': {}, 'llm_detail': None, 'originality': None,
+                    }
+                    revision_source = story
+                    log.warning("纯净模式开头不符合题目要求，第 %d/%d 次修订…",
+                                attempt + 1, max_attempts)
+                    continue
                 length_issue = explicit_range_issue(title, story)
                 if length_issue:
                     last_audit = {
@@ -468,9 +542,12 @@ class GenerationMixin:
                 review = review_story(title, story)
                 last_audit['editor_review'] = review
                 if not review['passed']:
-                    last_audit.update(passed=False, verdict='编辑复核未通过',
-                                      reasons=[i['problem'] for i in review['issues']] or [review['reason']])
-                    if review['status'] == 'unavailable':
+                    unavailable = review['status'] == 'unavailable'
+                    last_audit.update(
+                        passed=False,
+                        verdict=('编辑复核未完成' if unavailable else '编辑复核未通过'),
+                        reasons=[i['problem'] for i in review['issues']] or [review['reason']])
+                    if unavailable:
                         log.warning("全文编辑复核未完成，停止本篇发布：%s", review['reason'])
                         break
                     revision_source = story
@@ -491,7 +568,7 @@ class GenerationMixin:
         else:
             log.warning("纯净模式：%d 次尝试后仍未通过原创审核，最高分版已存盘供人工核对",
                         max_attempts)
-        self._last_story_model_chain = best_chain
+        self._set_last_story_model_chain(best_chain)
         return best, last_audit
     # ============================================================
     # 保存故事文件（通用）

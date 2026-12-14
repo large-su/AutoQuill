@@ -10,10 +10,39 @@
 
 import time
 import os
+import inspect
 import logging
 from datetime import datetime
 
 log = logging.getLogger(__name__)
+
+
+def _accepts_kwarg(func, name):
+    """检查可调用对象是否接受指定关键字参数；无法检查返回 None。"""
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        return None
+    params = sig.parameters
+    param = params.get(name)
+    if param is not None and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY):
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD
+               for p in params.values())
+
+
+def _call_optional_kwarg(func, name, value, *args):
+    """向后兼容调用：目标不接受关键字参数时回退无关键字调用。"""
+    accepts = _accepts_kwarg(func, name)
+    if accepts is False:
+        return func(*args)
+    try:
+        return func(*args, **{name: value})
+    except TypeError:
+        # mock 的签名常为 (*args, **kwargs)，但 side_effect 可能是旧无参函数
+        return func(*args)
 
 
 
@@ -255,7 +284,8 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
         # 与经典模式一样，自动化只能展示本轮的审核结论。
         self.last_failure_reason = ""
         url = self.select_topic_clean()
-        title, answer, _footer, url = self.extract_content_clean()
+        title, answer, _footer, url = _call_optional_kwarg(
+            self.extract_content_clean, "initial_url", url)
         if on_extracted:
             try:
                 on_extracted(title, answer, _footer, url)
@@ -329,7 +359,8 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
                and empty_rounds < BATCH_COLLECT_MAX_EMPTY_ROUNDS):
             rounds += 1
             try:
-                title, answer, footer, url = self.extract_content()
+                title, answer, footer, url = _call_optional_kwarg(
+                    self.extract_content, "extra_avoid", seen_urls)
             except Exception as exc:
                 empty_rounds += 1
                 log.warning(f"  第 {rounds} 轮精选未获素材：{exc}")
@@ -434,7 +465,11 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
             log.error("没有收集到任何素材！")
             return 0
 
-        # 大模型问题池筛选：先排除不适合写故事/小说的，再挑最适合的
+        # 大模型问题池筛选：先补齐连续 index（质量优先路径的素材来自
+        # _collect_materials_single_style，原本没有 index，会让全局筛选
+        # 直接 KeyError 白花一次模型调用），筛选后再按返回顺序重排。
+        for i, m in enumerate(materials):
+            m['index'] = i + 1
         materials = self._ai_screen_questions(materials, target)
 
         for i, m in enumerate(materials):

@@ -48,19 +48,53 @@ def _reader_experience_rule():
     return READER_EXPERIENCE_RULE if READER_EXPERIENCE_ENABLE else ""
 
 
-# 盐选阅读第一批：只保留可迁移的方法，不引入原文、人物或情节骨架。
+# 盐选阅读前两批：只保留可迁移的方法，不引入原文、人物或情节骨架。
 # 与叙事兑现实验分开开关，便于对照；同一次生成中使用，不增加请求。
 CRAFT_LEARNING_RULE = """
 
 ## 可取用的写作技法
 让人物有想争取或保住的东西，选择带来后果；对话中各有目的，关系通过相处和回应变化。
-细节可以改变含义，限制也可以参与破局。按本题取用，不要求每一项都出现，不把故事写成技法展示。
+主角有鲜明口吻和带立场的行动原则，关键配角也有自己的处境与考量，少做旁观转述或结尾说教。
+细节可改变含义，限制也能参与破局；前文的小动作、物件或规则可在后文变义或呼应尾声，留出回味。
+按本题取用，不逐项硬塞，不写成技法展示。
 """
 
 
 def _craft_learning_rule():
     from config.story import CRAFT_LEARNING_ENABLE
     return CRAFT_LEARNING_RULE if CRAFT_LEARNING_ENABLE else ""
+
+
+def _recent_names_avoid_hint():
+    """近期稿件已用过的核心人名，生成时提示本篇尽量换新。"""
+    try:
+        from config.story import RECENT_NAMES_AVOID_ENABLE
+    except Exception:
+        RECENT_NAMES_AVOID_ENABLE = True
+    if not RECENT_NAMES_AVOID_ENABLE:
+        return ""
+    try:
+        from core.recent_names import recent_character_names
+        names = recent_character_names()
+    except Exception:
+        return ""
+    if not names:
+        return ""
+    return ("\n近期本账号已用过的名字（如：" + "、".join(str(n) for n in names[:8])
+            + "）本篇尽量换新，避免主页连篇撞名。\n")
+
+
+def _mandated_opening_hint(question_title):
+    """题目明确指定开头句时，提醒正文首句直接以该句起手。"""
+    try:
+        from core.originality import _mandated_opening_prefix, mandated_opening_text
+    except Exception:
+        return ""
+    if not _mandated_opening_prefix(question_title):
+        return ""
+    if not mandated_opening_text(question_title):
+        return ""
+    return "\n题目明确要求以指定句子开头，正文首句请直接以该句起手。\n"
 
 
 # Reader-contract templates share one format section instead of repeating
@@ -104,6 +138,7 @@ INLINE_OUTPUT_RULE = """
 ## 输出方式
 直接在对话里一次性输出完整故事正文，不要使用卡片 / 文档 / 工作任务 / 附件交付。
 只交付成稿，不附写作计划、审核记录、解释、续写选项或点赞关注喊话。
+直接从故事正文第一句开始，不加书名标题、不写「已完结/全文免费完结」等标签。
 """
 
 
@@ -336,9 +371,12 @@ def render_reference_opening_instruction(info):
     """Borrow how the reference earns attention while keeping the new story free."""
     if not info:
         return ''
-    return ('\n\n## 本篇开篇参考：' + info['label']
+    text = ('\n\n## 本篇开篇参考：' + info['label']
             + '\n参考如何建立阅读兴趣：' + info['sample']
-            + '\n只学习切入和节奏，人物、事件与措辞重新构思；可按本题改用其他开场，不照搬首句。\n')
+            + '\n只学习切入和节奏，人物、事件与措辞重新构思；可按本题改用其他开场，不照搬首句。')
+    if info.get('cliche_tail'):
+        text += '\n参考以第一人称起手，可换句式或切入角度，避免与其他篇目开头同构。'
+    return text + '\n'
 
 
 def build_story_prompt(question_title, reference_answer=None, recipe=None,
@@ -623,6 +661,7 @@ def build_story_prompt(question_title, reference_answer=None, recipe=None,
     user_message += _reader_experience_rule()
     user_message += _craft_learning_rule()
     user_message += NAMING_CONSTRAINT
+    user_message += _recent_names_avoid_hint()
     user_message += _deai_style_rule()
     # 开篇事件化（2026-09-19 用户口径）：管的是引言的"内容"，补住"形式达标但
     # 内容空转"的缺口；紧随去AI味守则之后（环境/空镜守则同属一节）。
@@ -639,6 +678,7 @@ def build_story_prompt(question_title, reference_answer=None, recipe=None,
         user_message += COMPOSITION_FORMAT_RULE
     user_message += INLINE_OUTPUT_RULE
     user_message += budget_instruction(question_title)
+    user_message += _mandated_opening_hint(question_title)
 
     # === 重试修正反馈（如有：放在最末尾，最醒目，模型应先读到它） ===
     if feedback:
@@ -720,6 +760,7 @@ def build_clean_prompt(question_title, reference_answer=None, feedback=None,
     user_message += INLINE_OUTPUT_RULE
     from core.story_length import budget_instruction
     user_message += budget_instruction(question_title)
+    user_message += _mandated_opening_hint(question_title)
 
     if feedback:
         user_message += (
@@ -735,7 +776,7 @@ def build_revision_prompt(question_title, previous_story, feedback, *, clean=Fal
     The workflow only supplies drafts that passed contamination/originality
     checks. This builder performs no model calls and never truncates the draft.
     """
-    from core.story_length import body_chars, budget_instruction, explicit_range
+    from core.story_length import body_chars, budget_instruction, explicit_bounds
 
     reasons = feedback if isinstance(feedback, (list, tuple)) else [feedback or '核对题意与全文前后一致性']
     prompt = (
@@ -747,17 +788,29 @@ def build_revision_prompt(question_title, previous_story, feedback, *, clean=Fal
         '修正一处时同步修改相关前后文，避免旧句与新句互相冲突。\n\n'
         '【知乎问题】\n' + str(question_title) + '\n'
     )
-    bounds = explicit_range(question_title)
+    bounds = explicit_bounds(question_title)
     if bounds:
         low, high = bounds
-        target, count = (low + high) // 2, body_chars(previous_story)
-        prompt += f'\n本稿正文实测{count}字符，修订目标约{target}字符，必须落在{low}～{high}字符。'
-        if count > high:
-            prompt += (f'需要约压缩{count - target}字符，合并重复问答、无变化的冲突和解释，'
-                       '保留关键行动、关系回应与结局，不按原稿段落逐一扩写。')
-        elif count < low:
-            prompt += (f'至少补足{low - count}字符，通过新的行动和后果补足因果、双方回应或线索核验，'
-                       '不重复叙述已有情节，不在完结后另加一篇故事。')
+        count = body_chars(previous_story)
+        if low is not None and high is not None:
+            target = (low + high) // 2
+            prompt += f'\n本稿正文实测{count}字符，修订目标约{target}字符，必须落在{low}～{high}字符。'
+            if count > high:
+                prompt += (f'需要约压缩{count - target}字符，合并重复问答、无变化的冲突和解释，'
+                           '保留关键行动、关系回应与结局，不按原稿段落逐一扩写。')
+            elif count < low:
+                prompt += (f'至少补足{low - count}字符，通过新的行动和后果补足因果、双方回应或线索核验，'
+                           '不重复叙述已有情节，不在完结后另加一篇故事。')
+        elif high is not None:
+            prompt += f'\n本稿正文实测{count}字符，修订目标不超过{high}字符。'
+            if count > high:
+                prompt += (f'需要约压缩{count - high}字符，合并重复问答、无变化的冲突和解释，'
+                           '保留关键行动、关系回应与结局，不按原稿段落逐一扩写。')
+        elif low is not None:
+            prompt += f'\n本稿正文实测{count}字符，修订目标不少于{low}字符。'
+            if count < low:
+                prompt += (f'至少补足{low - count}字符，通过新的行动和后果补足因果、双方回应或线索核验，'
+                           '不重复叙述已有情节，不在完结后另加一篇故事。')
         prompt += budget_instruction(question_title)
     prompt += ('\n\n【完整原稿开始】\n' + previous_story + '\n【完整原稿结束】\n\n'
                '【本轮必须修复的问题】\n' + '\n'.join('- ' + str(r) for r in reasons)
