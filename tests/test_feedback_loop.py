@@ -227,26 +227,19 @@ class FeedbackLoopTest(unittest.TestCase):
     # ---------------- 题材先验 ----------------
 
     def test_summarize_priors_and_boost(self):
-        self._write_perf([
-            {"url": "a1", "title": "甜文1", "genre": "甜文",
-             "publish_date": "2026-08-29", "observed": "2026-08-30",
-             "reads": 100, "likes": 20, "comments": 0, "collects": 0,
-             "favors": 0},
-            {"url": "a2", "title": "甜文2", "genre": "甜文",
-             "publish_date": "2026-08-29", "observed": "2026-08-30",
-             "reads": 50, "likes": 10, "comments": 0, "collects": 0,
-             "favors": 0},
-            {"url": "a3", "title": "虐文1", "genre": "虐文/火葬场",
-             "publish_date": "2026-08-29", "observed": "2026-08-30",
-             "reads": 60, "likes": 0, "comments": 0, "collects": 0,
-             "favors": 0},
-            {"url": "a4", "title": "虐文2", "genre": "虐文/火葬场",
-             "publish_date": "2026-08-29", "observed": "2026-08-30",
-             "reads": 60, "likes": 0, "comments": 0, "collects": 0,
-             "favors": 0},
-        ])
+        rows = []
+        for i in range(8):
+            rows.append({"url": f"s{i}", "title": "甜文", "genre": "甜文",
+                         "publish_date": "2026-08-29", "observed": "2026-08-30",
+                         "reads": 100, "likes": 20, "comments": 0, "collects": 0,
+                         "favors": 0})
+            rows.append({"url": f"n{i}", "title": "虐文", "genre": "虐文/火葬场",
+                         "publish_date": "2026-08-29", "observed": "2026-08-30",
+                         "reads": 60, "likes": 0, "comments": 0, "collects": 0,
+                         "favors": 0})
+        self._write_perf(rows)
         s = fb.summarize(auto_seed=False)
-        self.assertEqual(s["n_articles"], 4)
+        self.assertEqual(s["n_articles"], 16)
         self.assertIn("甜文", s["genres"])
         self.assertIn("虐文/火葬场", s["genres"])
         self.assertGreater(

@@ -83,6 +83,7 @@ class BatchGenerationMixin:
             story, ok = self.generate_story_studio(mat['title'], mat['answer'])
             mat['studio_meta'] = self.last_studio_meta
         else:
+            self.last_studio_meta = None
             story, ok = self.generate_story_with_retry(mat['title'], mat['answer'])
         mat['failure_reason'] = '' if ok else (
             getattr(self, 'last_failure_reason', '') or '故事生成或检查未通过')

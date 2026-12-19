@@ -47,6 +47,12 @@ def render_studio_voice(author_profile):
     for key, label in (("style", "文风"), ("sentence_rhythm", "节奏"),
                        ("dialogue_style", "对白"), ("tone", "基调")):
         add(label, signature.get(key))
+    techniques = signature.get("narrative_techniques")
+    if isinstance(techniques, str):
+        techniques = [techniques]
+    if isinstance(techniques, (list, tuple)):
+        for item in techniques[:2]:
+            add("叙事技法", item)
     avoid = signature.get("avoid", [])
     if isinstance(avoid, str):
         avoid = [avoid]
@@ -59,9 +65,11 @@ def render_studio_voice(author_profile):
 # Both inferred and supplied tags must belong to this vocabulary. Never persist
 # arbitrary model output, even when it is short or looks like a tag.
 _TAGS = {
-    "genre": {"古言": "皇帝|王爷|贵妃|太子", "悬疑": "凶手|失踪|命案|警方",
-              "奇幻": "穿越|重生|系统|仙门", "言情": "男友|女友|恋爱|相亲",
-              "家庭": "母亲|父亲|女儿|婆婆", "日常": ""},
+    "genre": {"古言": "皇帝|王爷|贵妃|太子|侯府|王府|花轿|嫡女|庶女|公主|殿下|圣旨|朝堂|后宫|古言",
+              "悬疑": "凶手|失踪|命案|警方|尸体|凶案|诡异|悬疑",
+              "奇幻": "穿越|重生|系统|仙门|仙侠|修仙|宗门|师兄|师姐|师父|灵力|渡劫|妖魔|玄幻",
+              "言情": "男友|女友|恋爱|相亲|结婚|老公|老婆|未婚夫|未婚妻|暗恋|告白|言情",
+              "家庭": "母亲|父亲|女儿|儿子|婆婆|爸妈|家里人", "日常": ""},
     "opening_mode": {"对白": r'^[「“"]', "疑问": r"^[^。！？]{1,45}？",
                      "时间切入": r"^.{0,8}(那年|那天|当天|年前|点钟)", "现场动作": ""},
     "setting_tag": {"医院": "病房|医院|手术室", "校园": "学校|教室|宿舍",
@@ -262,7 +270,9 @@ def _contract(title):
         length = budget_instruction(title) + "\n" + sections
     else:
         low, high = policy["target"]
-        length = f"目标 {low}–{high} 字，开场后分 5 节，独占一行依次写 1、2、3、4、5，不加小标题。"
+        length = (f"目标 {low}–{high} 字，全篇不少于 {policy['floor']} 字、"
+                  f"不超过 {policy['ceiling']} 字；开场后分 5 节，独占一行依次写 "
+                  "1、2、3、4、5，不加小标题。")
     required = mandated_opening_text(title)
     if required:
         length += f"\n首句必须原样以「{required}」起笔，优先于其他开场建议。"
@@ -278,15 +288,18 @@ def _name_hint(recent_names):
 
 def build_architect_prompt(title, recent_names=(), diversity_prompt=""):
     fields = "\n".join(f"【{key}】" for key in _FIELDS)
-    return f"""你是知乎故事策划。围绕问题「{title}」做三案竞选。每案用一句话写清谁在何处做了什么，
-读者为什么会点开，又为什么会心疼或会心一笑。比较三案的现场感、人物火花与兑现难度，选最动人的一个。
+    return f"""你是知乎故事策划。先判断题目的核心情绪与类型——爽文的痛快反击、追妻火葬场的悔恨、
+悬疑的紧张、仙侠的奇诡、日常治愈的暖意都是不同承诺，不能都写成同一种日常温情。围绕问题「{title}」做三案竞选：
+每案用一句话写清谁在何处遇到什么冲突，读者为什么会点开，又为什么会解气、心疼或会心一笑。
+比较三案的现场感、人物火花与兑现难度，选最贴合题目且最动人的一个。
 {_contract(title)}
 {_name_hint(recent_names)}
 {diversity_prompt}
-选定后只搭四个轻支点，给人物留出呼吸。① 前120字让人撞见一件反常却可信的小事，直接进入现场。
-开场和第1节沿同一条时间线走，不用与正文冲突的预告。② 从吃饭、赶车、帮忙添乱等日常摩擦中
-长出亲密和误会。③ 一次贴近人情的核心转折，让主人公付出代价作选择。④ 高潮当场兑现开头的
-疑问，以有烟火气的小动作收住。拒绝流水账、算账报数、逐条盘点证据或法医审计式复述。
+选定后只搭四个轻支点，给人物留出呼吸。① 前120字直接落在题目最勾人的冲突、反常或情绪上，
+不先交代身世天气。开场和第1节沿同一条时间线走，不用与正文冲突的预告。② 用人物自己的欲望、
+行动和碰撞推动关系变化，细节从人物生活里长出来，不套固定桥段。③ 一次核心转折，让主人公
+付出代价并作出选择。④ 高潮当场兑现开头的承诺；结尾方式服从题材，可以痛快、余味、惊悚或
+温暖，不强行改成生活流。拒绝流水账、算账报数、逐条盘点证据或法医审计式复述。
 人物说话各有目的和习惯。独立原创，别把故事写成方案汇报。只给三句竞选和以下 Markdown 骨架，
 每栏一两句，不写全文，不用 JSON。
 {_SPINE_HEADER}
@@ -298,18 +311,21 @@ def build_draft_prompt(title, spine=None, author_profile=None, recent_names=()):
         spine = parse_spine_markdown(spine)
     plan = "\n".join(f"【{key}】{spine[key]}" for key in _FIELDS if spine and key in spine)
     return f"""请独立写一篇可以直接发布的知乎原创故事。问题是「{title}」。
-题目明示的篇幅与指定开头优先，骨架仅作创作材料。
+先兑现题目自己承诺的题材与情绪：爽文要痛快，悬疑要紧张，虐文要痛，治愈要暖；不把强情节题
+改写成慢节奏日常温情。题目明示的篇幅、分节与指定开头优先，骨架仅作创作材料。
 {_contract(title)}
 {_name_hint(recent_names)}
 {render_studio_voice(author_profile)}
 {_SPINE_HEADER}
 {plan or '自行构思一个贴近人情的核心反转，让两个人的愿望在具体生活场景里碰撞。'}
 
-全篇锁定第一人称“我”，只写我能知道的事。前120字直接在场，用反常动作或对话让人想往下看。
-开场顺接正文，不放错位预告，不复演开场。让读者在两个人互相试探、照顾或拆台时看见感情。
+全篇锁定第一人称“我”，只写我能知道的事。前120字让信息流读者立刻看见本题最勾人的冲突或反常，
+不从身世、天气或前情讲起；开头方式按题材选择动作、对话、判断或物件，不套固定句式。
+开场顺接正文，不放错位预告，不复演开场。让读者在人物互相试探、对抗或照应时看见关系变化。
 少解释，多写人怎么做、话怎么没说完。拒绝流水账、报数字、罗列物证和审计式复盘。
 同一道具或笑梗最多呼应 2 次。高潮必须由我亲自选择和承担，解开开头的谜，兑现第一幕的承诺，
-不准换条主线或靠天降贵人接管。高潮后300字内收尾，用一个日常细节回响，不替读者下结论。
+不准换条主线或靠天降贵人接管。高潮后300字内收尾，结尾服从题材和人物：可以是一个画面、
+一句对白或一个行动，不强行上价值，也不统一收成温情日常。
 手机阅读每段宜15–65字，不超过140字，段间空行。去掉AI套话、格言、说教、标题、标签、
 “完结啦”“求点赞”“你怎么看”。从故事第一句开始，只在聊天内输出完整正文。"""
 
@@ -340,8 +356,10 @@ def build_polish_prompt(title, story, issues, review=None):
     review = review or {}
     fixes = {k: review.get(k, []) for k in ("verified_bugs", "repetition_or_bloat", "top_fixes")}
     return f"""给问题「{title}」的原稿做一次局部修订。保留人物、声口、生活温度、有效对白与原有主线。
-只修列出的问题、弱开场、遗漏的开场承诺、重复笑梗、篇幅或分节偏差。逐项核对原文再动笔，
-不要重写成另一篇。由我亲自推动高潮并兑现开场，高潮后300字内用生活细节收住。段落不超过140字。
+先守住题目承诺的题材和情绪，只修列出的问题、弱开场、遗漏的开场承诺、重复笑梗、篇幅或分节偏差。
+逐项核对原文再动笔，不要重写成另一篇。原文已有的编号小节不得删除，缺少时补回 1–5 节编号；
+篇幅不足时把行动、回应与后果写实，不用环境空镜凑字，不输出字数报告。由我亲自推动高潮并兑现开场，
+高潮后300字内收住。段落不超过140字。
 {_contract(title)}
 本地检查及评分提示
 {json.dumps(issues, ensure_ascii=False)}
@@ -490,16 +508,25 @@ class _StudioCalls:
         with browser_pool.cancellation_scope(check_deadline):
             if stage == "review":
                 self.web_sends += 1
-                return web_drivers.generate_isolated(prompt)
+                log.info("Studio 阶段开始：%s（网页独立复核）", stage)
+                started = time.monotonic()
+                reply = web_drivers.generate_isolated(prompt)
+                log.info("Studio 阶段结束：%s（%d 字，%.0fs）", stage,
+                         len(str(reply or "")), time.monotonic() - started)
+                return reply
             if self.writer is None:
                 self.writer = web_drivers.get_driver()
             self.web_sends += 1
             # First Studio writer call MUST start a fresh chat (never inherit screening chat!).
             reuse = self._writer_session_opened and stage != "architect"
+            log.info("Studio 阶段开始：%s（网页作者）", stage)
+            started = time.monotonic()
             reply = self.writer.generate(prompt, reuse_session=reuse)
             self._writer_session_opened = True
             if stage in ("draft", "polish"):
                 self.chain = story_model_index.web_chain(self.writer)
+            log.info("Studio 阶段结束：%s（%d 字，%.0fs）", stage,
+                     len(str(reply or "")), time.monotonic() - started)
             return reply
 
     def _api(self, stage, prompt, *, force_primary=False):
@@ -543,9 +570,14 @@ class _StudioCalls:
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             return None
+        log.info("Studio 阶段开始：%s（API）", stage)
+        started = time.monotonic()
         reply, _, error = llm_client.call_llm_non_streaming(
             prompt, max_tokens=tokens, temperature=0.1 if stage == "review" else None,
             timeout=min(remaining, 180.0), api_key=key, base_url=url, model=model, extra_body=extra)
+        log.info("Studio 阶段结束：%s（%d 字，%.0fs%s）", stage,
+                 len(str(reply or "")), time.monotonic() - started,
+                 "，失败" if error else "")
         if error:
             log.warning("Studio %s 请求未完成", stage)
             if self.hybrid and stage in ("architect", "review") and not force_primary:
@@ -620,6 +652,12 @@ class _Candidate:
                 if issue["message"] not in self.hard:
                     self.hard.append(issue["message"])
         self.soft = checks["soft_issues"]
+        # The editorial floor and section contract are local, deterministic
+        # requirements rather than one reviewer's subjective preference.
+        # Keep them as soft issues for review feedback, but when the gate is
+        # enabled a final candidate that still violates them must not publish.
+        self.structural = [issue for issue in self.soft
+                           if issue.startswith(("常规故事篇幅偏离", "章节不足"))]
         self.review = calls.review(title, self.story) or {}
         self.scores = self.review.get("scores", {})
         self.total = self.review.get("total")
@@ -640,7 +678,8 @@ class _Candidate:
                                 or self.total < settings.STORY_QUALITY_HARD_FLOOR_TOTAL)
 
     def rank(self):
-        return (not self.hard, not self.below_floor, not self.bugs, not self.soft,
+        return (not self.hard, not getattr(self, "structural", ()), not self.below_floor,
+                not self.bugs, not self.soft,
                 min(self.scores.get("continuity_logic", 0), 8),
                 min(self.scores.get("feed_ctr", 0), 8), self.total or 0)
 
@@ -654,8 +693,10 @@ class _Candidate:
         missing = settings.STORY_QUALITY_GATE_ENABLE and not self.review
         strict = bool(self.hard or self.soft or self.bugs or self.low_scores
                       or self.below_floor or missing)
-        hold = self.hard or self.below_floor or (
-            settings.STORY_QUALITY_GATE_ENABLE and mode == "strict_enforce" and strict)
+        structure = getattr(self, "structural", ())
+        structural = bool(settings.STORY_QUALITY_GATE_ENABLE and structure)
+        hold = (self.hard or self.below_floor or structural
+                or (settings.STORY_QUALITY_GATE_ENABLE and mode == "strict_enforce" and strict))
         reason, disposition = "", "PASS"
         if hold:
             disposition = "HOLD_QUALITY"
@@ -665,13 +706,18 @@ class _Candidate:
                 disposition, reason = "REVIEW_UNAVAILABLE", "全文复核不可用"
             elif self.below_floor:
                 reason = "故事总分或信息流开篇评分低于质量底线"
+            elif structural:
+                reason = "；".join(structure)
             else:
                 reason = "；".join(self.soft + self.low_scores) or "全文复核仍有已核实的问题"
+        if structural:
+            log.warning("Studio 结构与篇幅门暂缓发布：%s", "；".join(structure))
         if strict and not hold:
             log.info("Studio 影子检查记录了严格模式下会暂缓的稿件")
         meta = dict(rubric_version="v6.2-iter4", gate_mode=mode, polished=polished,
                     review_available=bool(self.review), scores=self.scores, total=self.total,
                     verified_bugs=self.bugs, hard_issues=self.hard, soft_issues=self.soft,
+                    structural_issues=list(structure),
                     would_hold_strict=strict, web_sends=calls.web_sends,
                     elapsed=time.monotonic() - calls.started)
         return dict(story=self.story or None, ok=not hold, disposition=disposition,

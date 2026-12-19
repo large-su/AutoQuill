@@ -165,7 +165,8 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
     # 步骤3：生成故事（通用，API/Web 分发）
     # ============================================================
 
-    def save_story_file(self, story, index=None, workflow_mode='classic', model_chain=None):
+    def save_story_file(self, story, index=None, workflow_mode='classic', model_chain=None,
+                        studio_meta=None):
         """保存故事为 .md 文件，返回绝对路径"""
         from core import paths
         output_dir = paths.data("output")
@@ -185,8 +186,11 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
             chain = dict(model_chain if model_chain is not None else
                          getattr(self, '_last_story_model_chain', None) or {'channel': 'unknown'})
             chain['workflow'] = workflow_mode
+            if studio_meta is None:
+                studio_meta = getattr(self, 'last_studio_meta', None)
             if evolution.record_generation(md_path, story, workflow_mode=workflow_mode,
-                                           model_chain=chain) is None:
+                                           model_chain=chain,
+                                           studio_meta=studio_meta) is None:
                 log.warning("演进记录：稿件已保存，但生成归属未写入，请检查演进数据状态")
         except Exception:
             log.warning("演进记录：未能记录稿件保存时的方案（不影响稿件保存）", exc_info=True)
@@ -294,6 +298,7 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
         """
         # 与经典模式一样，自动化只能展示本轮的审核结论。
         self.last_failure_reason = ""
+        self.last_studio_meta = None
         url = self.select_topic_clean()
         title, answer, _footer, url = _call_optional_kwarg(
             self.extract_content_clean, "initial_url", url)

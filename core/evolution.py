@@ -218,7 +218,50 @@ def _settings(settings):
         src = {k: getattr(settings, k, None) for k in _KEYS}
     return {k: src[k] for k in _KEYS if k in src and isinstance(src[k], (str, int, float, bool, type(None)))}
 
-def record_generation(story_file, story_text, settings=None, workflow_mode=None, model_chain=None):
+def _compact_studio_meta(meta):
+    """Whitelist the compact, analysis-safe shadow review record for one generation."""
+    if not isinstance(meta, dict):
+        return None
+    out = {}
+    for key in ("rubric_version", "gate_mode"):
+        value = meta.get(key)
+        if isinstance(value, str) and value:
+            out[key] = value[:80]
+    for key in ("polished", "review_available", "would_hold_strict"):
+        if isinstance(meta.get(key), bool):
+            out[key] = meta[key]
+    for key in ("web_sends",):
+        value = meta.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            out[key] = value
+    bugs = meta.get("verified_bugs")
+    if isinstance(bugs, list):
+        out["verified_bug_count"] = sum(isinstance(bug, dict) for bug in bugs)
+    total = meta.get("total")
+    if isinstance(total, int) and not isinstance(total, bool) and 0 <= total <= 40:
+        out["total"] = total
+    elapsed = meta.get("elapsed")
+    if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+        if math.isfinite(float(elapsed)) and elapsed >= 0:
+            out["elapsed"] = round(float(elapsed), 3)
+    scores = meta.get("scores") if isinstance(meta.get("scores"), dict) else None
+    if scores:
+        clean_scores = {}
+        for key in ("feed_ctr", "emotional_craft", "continuity_logic", "ending_interact"):
+            value = scores.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 10:
+                clean_scores[key] = value
+        if clean_scores:
+            out["scores"] = clean_scores
+    for key in ("hard_issues", "soft_issues", "structural_issues"):
+        values = meta.get(key)
+        if isinstance(values, list):
+            out[key] = [str(value)[:240] for value in values[:20] if str(value).strip()]
+    return out or None
+
+
+def record_generation(story_file, story_text, settings=None, workflow_mode=None, model_chain=None,
+                      studio_meta=None):
     safe = _settings(settings)
     if workflow_mode in ('classic', 'clean'):
         safe['WORKFLOW_MODE'] = workflow_mode
@@ -226,6 +269,7 @@ def record_generation(story_file, story_text, settings=None, workflow_mode=None,
     fingerprint = code + ':' + _sha(json.dumps(safe, sort_keys=True, ensure_ascii=False).encode())
     name = Path(str(story_file or '')).name
     content = _sha(str(story_text or '').encode())
+    studio = _compact_studio_meta(studio_meta)
     with _LOCK:
         d, _ = _load()
         if d is None:
@@ -238,6 +282,9 @@ def record_generation(story_file, story_text, settings=None, workflow_mode=None,
             None,
         )
         if old:
+            if studio and 'studio_meta' not in old:
+                old['studio_meta'] = studio
+                _save(d)
             return {'id': old['id'], 'event': 'file_save', 'fingerprint': old['fingerprint']}
         prev = d['generations'][-1] if d['generations'] else None
         episode = prev['episode'] if prev and prev.get('fingerprint') == fingerprint else 'runtime:' + uuid.uuid4().hex
@@ -255,6 +302,8 @@ def record_generation(story_file, story_text, settings=None, workflow_mode=None,
         }
         if model_chain is not None:
             g['model_chain'] = model_chain
+        if studio is not None:
+            g['studio_meta'] = studio
         d['generations'].append(g)
         _save(d)
         return {'id': g['id'], 'event': 'file_save', 'fingerprint': fingerprint}
@@ -942,6 +991,7 @@ def contract(horizon=30, metric='likes', since='', until='', aid='', node_id='',
                     'node_id': node, 'suggested_node_id': suggested if suggested in by else None,
                     'generation_id': a.get('generation_id'),
                     'generation_version': generation.get('version'),
+                    'studio_meta': generation.get('studio_meta'),
                     'ledger_version_hint': ledger.get(a['aid']),
                     'publication_evidence': a.get('publication_evidence'),
                     'generation_episode': generation.get('episode'),
@@ -1037,5 +1087,3 @@ def contract(horizon=30, metric='likes', since='', until='', aid='', node_id='',
                             'confirmed': sum(a['attribution'] == 'confirmed' for a in articles),
                             'unassigned': sum(a['attribution'] != 'confirmed' for a in articles)},
                 'warnings': warnings}
-
-

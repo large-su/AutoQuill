@@ -30,7 +30,11 @@ from core import paths, topic_ledger
 log = logging.getLogger(__name__)
 
 _PERF_NAME = "story_performance.jsonl"
-_SEED_MIN_N = 2          # 题材先验最少观测数，不足回落全局中位
+# 题材先验最少观测数。2026-12-19：旧值 2 让仅两篇作品（含极端爆款）
+# 的冷门题材拿到 100 倍原始比值，雷达选题长期被单题材劫持；小样本必须
+# 回落/收缩到全局中位，而不是把偶然爆款当成稳定信号。
+_SEED_MIN_N = 8
+_GENRE_SHRINK_N = 12     # 经验贝叶斯收缩强度（伪样本数）
 _CACHE_TTL_SECONDS = 600.0
 _LIKE_LOOKBACK_DAYS = 56
 _LIKE_HORIZON_DAYS = 7
@@ -404,8 +408,8 @@ def summarize(genre=None, as_of=None, auto_seed=True):
     for g in sorted({a["genre"] for a in arts}):
         sub = [a for a in arts if a["genre"] == g]
         sc = med([a["score"] for a in sub])
-        if len(sub) >= _SEED_MIN_N or len(sub) == len(arts):
-            use = sc
+        if len(sub) >= _SEED_MIN_N:
+            use = (sc * len(sub) + overall * _GENRE_SHRINK_N) / (len(sub) + _GENRE_SHRINK_N)
         else:
             use = overall  # 观测不足，回落全局
         genres[g] = {
@@ -414,7 +418,7 @@ def summarize(genre=None, as_of=None, auto_seed=True):
             "likes_per_day": med([a["likes_per_day"] for a in sub]),
             "comments_per_day": med([a["comments_per_day"] for a in sub]),
             "collects_per_day": med([a["collects_per_day"] for a in sub]),
-            "boost_1x": (sc / overall) if overall else 1.0,
+            "boost_1x": (use / overall) if overall else 1.0,
             "effective_score": use,
         }
     return {"as_of": as_of.isoformat(), "n_articles": len(arts),

@@ -199,6 +199,39 @@ class ZhihuWorkflow(WorkflowBase):
                         base_likes, likes_used)
 
     @staticmethod
+    def _topic_prior_multiplier(title):
+        """Same topic priors and static downweights for DOM and radar ranking.
+
+        The radar top-5 pick must not bypass the same-age like prior, the
+        question-type prior and the recommendation downweight that the DOM
+        scoring applies. Otherwise a high-volume but low-conversion listicle
+        question can win the batch before the AI screen ever sees it.
+        """
+        if not title:
+            return 1.0
+        multiplier = 1.0
+        try:
+            from core.feedback_loop import topic_like_multiplier, topic_genre_multiplier
+            prior = topic_like_multiplier(title)
+            if prior is None:
+                prior = topic_genre_multiplier(title)
+            multiplier *= float(prior if prior is not None else 1.0)
+        except Exception:
+            pass
+        try:
+            from core.detectors import topic_type_multiplier
+            multiplier *= float(topic_type_multiplier(title) or 1.0)
+        except Exception:
+            pass
+        try:
+            from config.story import STORY_DOWNWEIGHT_FACTOR, STORY_DOWNWEIGHT_KEYWORDS
+            if any(keyword in title for keyword in STORY_DOWNWEIGHT_KEYWORDS):
+                multiplier *= STORY_DOWNWEIGHT_FACTOR
+        except Exception:
+            pass
+        return multiplier if multiplier > 0 else 1.0
+
+    @staticmethod
     def _dom_score(q):
         """DOM 卡片评分：主信号×(次信号+1)，热度标签 ×2，题材口碑加权。
 
@@ -219,24 +252,7 @@ class ZhihuWorkflow(WorkflowBase):
         if q.get("is_hot"):
             score *= 2
         if q.get("title"):
-            try:
-                from core.feedback_loop import topic_like_multiplier, topic_genre_multiplier
-                prior = topic_like_multiplier(q["title"])
-                score *= prior if prior is not None else topic_genre_multiplier(q["title"])
-            except Exception:
-                pass
-            try:
-                from core.detectors import topic_type_multiplier
-                score *= topic_type_multiplier(q["title"])
-            except Exception:
-                pass
-            try:
-                from config.story import (STORY_DOWNWEIGHT_FACTOR,
-                                          STORY_DOWNWEIGHT_KEYWORDS)
-                if any(k in q["title"] for k in STORY_DOWNWEIGHT_KEYWORDS):
-                    score *= STORY_DOWNWEIGHT_FACTOR
-            except Exception:
-                pass
+            score *= ZhihuWorkflow._topic_prior_multiplier(q["title"])
         return score
 
     def _select_auto(self, browser, avoid=None):
@@ -395,7 +411,6 @@ class ZhihuWorkflow(WorkflowBase):
                 and question_source not in ("custom", "invited")):
             try:
                 from core import topic_ledger, topic_radar
-                from core.feedback_loop import topic_genre_multiplier
                 radar_qs = topic_radar.fetch_radar_candidates(
                     browser, avoid=avoid)
                 if radar_qs:
@@ -421,11 +436,7 @@ class ZhihuWorkflow(WorkflowBase):
                         except Exception:
                             log.debug("台账查询失败（不阻断雷达选题）",
                                       exc_info=True)
-                        try:
-                            mult = float(topic_genre_multiplier(
-                                q.get("title") or "") or 1.0)
-                        except Exception:
-                            mult = 1.0
+                        mult = self._topic_prior_multiplier(q.get("title") or "")
                         q["_genre_multiplier"] = mult
                         q["score"] = (float(q.get("opportunity_score") or 0.0)
                                       * mult)

@@ -260,6 +260,31 @@ def _attribution_context(root):
         verified = source == "verified_chain"
         options = chain.get("options") if isinstance(chain.get("options"), dict) else {}
         model_mode = options.get("mode") if isinstance(options.get("mode"), str) else None
+        studio = None
+        raw_studio = generation.get("studio_meta") if isinstance(generation.get("studio_meta"), dict) else None
+        if verified and raw_studio:
+            # Whitelist only the compact shadow-review fields. Never expose
+            # manuscript quotes, issue text, prompts or any user configuration.
+            studio_scores = raw_studio.get("scores") if isinstance(raw_studio.get("scores"), dict) else {}
+            clean_scores = {
+                key: studio_scores[key]
+                for key in ("feed_ctr", "emotional_craft", "continuity_logic", "ending_interact")
+                if isinstance(studio_scores.get(key), int) and not isinstance(studio_scores.get(key), bool)
+            }
+            studio = {
+                "gate_mode": str(raw_studio.get("gate_mode") or "unknown"),
+                "review_available": raw_studio.get("review_available") is True,
+                "would_hold_strict": raw_studio.get("would_hold_strict") is True,
+                "polished": raw_studio.get("polished") is True,
+                "total": raw_studio.get("total") if isinstance(raw_studio.get("total"), int)
+                and not isinstance(raw_studio.get("total"), bool) else None,
+                "feed_ctr": clean_scores.get("feed_ctr"),
+                "scores": clean_scores,
+                "hard_issue_count": len(raw_studio.get("hard_issues") or [])
+                if isinstance(raw_studio.get("hard_issues"), list) else None,
+                "soft_issue_count": len(raw_studio.get("soft_issues") or [])
+                if isinstance(raw_studio.get("soft_issues"), list) else None,
+            }
         out[key] = {
             "title": str(article.get("title") or ""),
             "confirmed": confirmed,
@@ -273,6 +298,7 @@ def _attribution_context(root):
             "model": chain_value("model") if verified else None,
             "model_mode": model_mode if verified else None,
             "reason": reason,
+            "studio": studio,
         }
     return out
 
@@ -537,6 +563,56 @@ def _cold_start_funnel(root, observations):
     }
 
 
+def _studio_gate_band(row):
+    """Classify a fixed-horizon row by its persisted pre-publication gate."""
+    studio = (row.get("attribution") or {}).get("studio")
+    if not isinstance(studio, dict):
+        return "no_shadow_meta"
+    if not studio.get("review_available"):
+        return "review_unavailable"
+    total, ctr = studio.get("total"), studio.get("feed_ctr")
+    if not isinstance(total, (int, float)) or not isinstance(ctr, (int, float)):
+        return "review_unavailable"
+    if total < 26 or ctr < 6:
+        return "below_hard_floor"
+    if total < 32 or ctr < 8:
+        return "below_target"
+    return "meets_target"
+
+
+def _studio_gate_report(rows):
+    """Privacy-safe calibration view of shadow scores against real outcomes."""
+    bands = {}
+    hold = {}
+    mode_counts = {}
+    with_meta = 0
+    reviewed = 0
+    for row in rows:
+        studio = (row.get("attribution") or {}).get("studio")
+        if isinstance(studio, dict):
+            with_meta += 1
+            reviewed += bool(studio.get("review_available"))
+            mode = str(studio.get("gate_mode") or "unknown")
+            mode_counts[mode] = mode_counts.get(mode, 0) + 1
+            if studio.get("review_available"):
+                hold_key = "would_hold_strict" if studio.get("would_hold_strict") else "would_pass_strict"
+            else:
+                hold_key = "review_unavailable"
+        else:
+            hold_key = "no_shadow_meta"
+        bands.setdefault(_studio_gate_band(row), []).append(row)
+        hold.setdefault(hold_key, []).append(row)
+    return {
+        "n": len(rows),
+        "n_with_studio_meta": with_meta,
+        "n_reviewed": reviewed,
+        "gate_modes": mode_counts,
+        "bands": {key: _group_stats(items) for key, items in sorted(bands.items())},
+        "would_hold_strict": {key: _group_stats(items) for key, items in sorted(hold.items())},
+        "note": "只使用已确认生成链的持久化复核分；分数只作校准，不是阅读或互动增长的因果证据。",
+    }
+
+
 def build_report(data_root=DATA_ROOT, since=None, horizon=7,
                  compare_from=None, compare_to=None):
     if horizon not in (7, 14, 30, 90):
@@ -619,6 +695,10 @@ def build_report(data_root=DATA_ROOT, since=None, horizon=7,
             "all_public_context": "描述性全量公开快照上下文，不能将历史账号全部作品归因于 AutoQuill 或本版本。",
             "follower_growth": account_metrics.report(data_root, since=since),
             "cold_start_funnel": _cold_start_funnel(data_root, unique.values()),
+            "studio_gate": {
+                "latest": _studio_gate_report(latest),
+                "fixed_horizon": _studio_gate_report(fixed),
+            },
             "per_run_hour": "unavailable"}
     if compare_from_date:
         report["corpus_comparison"] = _corpus_comparison(
