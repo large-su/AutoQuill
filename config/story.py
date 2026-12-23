@@ -91,7 +91,9 @@ MICRO_STORY_AUTO_SKIP = True
 PUBLISH_DRAFT_ORDER = "newest_first"
 
 STORY_STUDIO_ENABLE = True
-STORY_STUDIO_HYBRID_API_AUX = True
+# 网页版（LLM_MODE="web"）默认严格走纯网页通道、零 API Token 消耗；
+# 仅当用户显式开启时才允许把构思/复核分流到 API 通道。
+STORY_STUDIO_HYBRID_API_AUX = False
 STORY_STUDIO_MAX_POLISH_ROUNDS = 1
 STORY_STUDIO_DEADLINE_SECONDS = 480
 STORY_STUDIO_MAX_WEB_SENDS = 4
@@ -299,9 +301,9 @@ TOPIC_GENRE_PRIOR_MIN_AGE_DAYS = 7
 # Web 通道自动降级（P1：8/29 曾因 DeepSeek 前端改版 3 连败）
 # ============================================================
 
-# Web 生成通道遇「前端改版/输入框丢失」类错误时，自动降级到 API 通道
-# 完成本轮剩余尝试（需已配置 API Key；未配置则照旧报错并提示）。
-WEB_FAILOVER_TO_API = True
+# Web 生成通道遇「前端改版/输入框丢失」类错误时，默认不静默降级消耗 API Token；
+# 仅在显式开启时自动降级到 API 通道（需已配置 API Key）。
+WEB_FAILOVER_TO_API = False
 
 # 同一次生成任务内连续失败多少次后，跳过 Web 直接走 API（断路器）。
 WEB_FAILOVER_MAX_CONSECUTIVE = 2

@@ -788,6 +788,8 @@ class PublishOrderV62Test(unittest.TestCase):
         with mock.patch("applications.zhihu_story.browser_adapter.ZhihuBrowser",
                         _ExecBrowser), \
                 mock.patch("webui.browser_tasks.browser_busy", lambda: []), \
+                mock.patch("web_drivers.browser_pool.profile_in_use",
+                           return_value=False), \
                 mock.patch("core.evolution.record_publication"), \
                 mock.patch("config.story.PUBLISH_DRAFT_ORDER",
                            "newest_first", create=True):

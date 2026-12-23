@@ -45,7 +45,8 @@ class RevisionWorkflowTests(unittest.TestCase):
         self.assertEqual(short.call_args.kwargs["previous_story"], self.draft)
 
     def test_web_failover_preserves_draft(self):
-        with patch.object(story_config, "WEB_FAILOVER_MAX_CONSECUTIVE", 1), \
+        with patch.object(story_config, "WEB_FAILOVER_TO_API", True), \
+             patch.object(story_config, "WEB_FAILOVER_MAX_CONSECUTIVE", 1), \
              patch.object(self.workflow, "_generate_api", return_value="ok") as api:
             self.workflow._web_fail_consecutive = 1
             self.workflow._generate_web_with_failover(

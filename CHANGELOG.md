@@ -5,6 +5,21 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.4.0 — 2026-12-23
+
+### Changed
+
+- **基于知乎盐选高热爆款大面积重构故事写作架构、技能渲染与全套提示词**（`core/story_studio.py`、`applications/zhihu_story/prompts.py`、`story_prompt.py`、`config/builtin_general_profile.json`、`docs/YANXUAN-STORY-CRAFT.md`、`docs/WRITING-STRATEGY.md`）：
+  - **策划与起草引擎升级**：将 Story Studio 骨架从“四个轻支点 + 单一转折 + 生活烟火余味”重构为盐选爆款结构（前 150 字零热身强钩入局、常规长篇 3–4 次分节筹码翻转与节尾钩子、快进无聊日常/特写高张力交锋、道具伏笔前埋后收、鲜明活人声口与潜台词对话、干脆痛快收束），明确禁用反复堆砌环境空镜、微动作白描（手抖/眼红/呼吸一滞/气味疤痕等）、无信息量家常问答与通篇五字碎句机械换行水文；按题目显式人称自适应视角，并从高赞参考提取纯抽象节奏/视角线索（不泄漏原文或情节）。
+  - **作者技能签名注入净化**：`render_studio_voice()` 补入 `voice_signature`、`info_control`、`satisfaction_mechanics`、`reader_promises` 等核心叙事引擎字段，同时在不改动用户磁盘 JSON 的前提下自动剥离旧作者/通用签名中的 `P10/P50/P90` 统计配额、“用身体反应代替情绪”、“以视觉/触觉切断语言流畅性”、“少写心理/感叹号”等致僵机械条款；同步更新 `AUTHOR_PROFILE_PROMPT`、`GENERAL_PROFILE_PROMPT` 与内置通用技能 `config/builtin_general_profile.json`。
+  - **审稿与精修标准纠偏（`v6.4-yanxuan-v1`）**：重塑 `build_review_prompt`、`build_polish_prompt` 与批量 `SCORE_PROMPT`、`QUESTION_SCREEN_PROMPT`，严厉扣分平缓单转折、微动作/场景注水、机械碎句换行与硬凹“生活烟火”收尾，精修阶段优先删注水、拉高戏剧冲突与反转落差；移除多样性台账提示中“本篇换个生活场景”的日常流牵引。
+- **先写后发配对间隔真正随机化**（`automation/planner.py`、`webui/static/index.html`）：排班算法版本升级至 `sched=5`，将每组「全链路撰写 → 发布草稿」延迟从原先近乎固定的 25–35 分钟改为按可用窗口与下班撰写间距动态裁剪的 25–150 分钟分层打乱随机分布（精确到秒），严格保证先写后发顺序、发布最小间隔与不与下一班撰写碰撞；撰写失败补位顺延同样附带窗口内随机抖动。
+
+### Fixed
+
+- **网页版运行不再后台消耗 API Token**（`config/story.py`、`core/story_studio.py`、`workflows/workflow_generation.py`）：将 `STORY_STUDIO_HYBRID_API_AUX` 与 `WEB_FAILOVER_TO_API` 默认改为 `False`，并在 `_StudioCalls` 与 `GenerationMixin` 增加纯网页模式硬拦截；选择网页版（`LLM_MODE="web"`）时，策划、起草、独立复核、修订全链路严格走共享浏览器网页通道，不再因本机存在闲置 API Key 而悄悄扣费。
+- **历史会话清理指纹与测试隔离同步**（`tools/ds_history_cleanup.py`、`tests/test_v62_topic_radar.py`）：收录 v6.4 新提示词指纹并将 v6.0–v6.3 旧指纹归入历史指纹集；为 `test_executor_forwards_order` 补齐浏览器 profile 占用桩，新增 9 项 v6.4 专项回归（`tests/test_v64_yanxuan_and_isolation.py`）。
+
 ## v6.3.0 — 2026-12-19
 
 ### Added

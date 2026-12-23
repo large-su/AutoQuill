@@ -2189,26 +2189,27 @@
       ],
       "writing_code_id": "950bdbe95b1b9ca12b6e0c8f4e7844b4ad5bb6d3784683eaab290f6db97e04e6",
       "provenance": "git-tag",
-      "interval_end": "2026-12-19T10:14:59+00:00"
+      "interval_end": "2026-12-19T18:14:59+08:00"
     },
     {
       "version": "6.3.0",
       "tag": "v6.3.0",
-      "commit": null,
-      "source_commit": null,
+      "commit": "9232a9fa0f119c43e45d941d453ba19bc3f152e2",
+      "source_commit": "9232a9fa0f119c43e45d941d453ba19bc3f152e2",
       "parent": "da40e272a7550379cfe48e1c2bd931c5d2477067",
       "date": "2026-12-19",
-      "released_at": "2026-12-19T10:14:59+00:00",
-      "release_time_source": "build-time-estimate",
+      "released_at": "2026-12-19T18:14:59+08:00",
+      "release_time_source": "git-commit",
       "summary": "v6.3.0: 让 Studio 质量门与选题先验真正闭环，并把复核分落盘用于校准",
       "summaries": [
         "v6.3.0: 让 Studio 质量门与选题先验真正闭环，并把复核分落盘用于校准"
       ],
-      "changed_file_count": 15,
+      "changed_file_count": 16,
       "changed_files": [
         "CHANGELOG.md",
         "README.md",
         "core/evolution.py",
+        "core/evolution_history.json",
         "core/feedback_loop.py",
         "core/story_studio.py",
         "core/version.py",
@@ -2227,6 +2228,53 @@
         "core/story_studio.py"
       ],
       "writing_code_id": "087157f85ab4df6ee166a2edafba2af14bb0783df58b0bef718bf2dd0a8239fd",
+      "provenance": "git-tag",
+      "interval_end": "2026-12-23T00:21:34+00:00"
+    },
+    {
+      "version": "6.4.0",
+      "tag": "v6.4.0",
+      "commit": null,
+      "source_commit": null,
+      "parent": "9232a9fa0f119c43e45d941d453ba19bc3f152e2",
+      "date": "2026-12-23",
+      "released_at": "2026-12-23T00:21:34+00:00",
+      "release_time_source": "build-time-estimate",
+      "summary": "v6.4.0: 网页模式严格零 API 消耗、随机化先写后发间隔，并结合盐选爆款重构故事写作架构",
+      "summaries": [
+        "v6.4.0: 网页模式严格零 API 消耗、随机化先写后发间隔，并结合盐选爆款重构故事写作架构"
+      ],
+      "changed_file_count": 19,
+      "changed_files": [
+        "CHANGELOG.md",
+        "README.md",
+        "applications/zhihu_story/prompts.py",
+        "automation/planner.py",
+        "config/builtin_general_profile.json",
+        "config/story.py",
+        "core/story_studio.py",
+        "core/version.py",
+        "docs/WRITING-STRATEGY.md",
+        "docs/YANXUAN-STORY-CRAFT.md",
+        "installer/AutoQuill.iss",
+        "story_prompt.py",
+        "tests/test_story_revision_workflow.py",
+        "tests/test_v621_write_before_publish.py",
+        "tests/test_v62_topic_radar.py",
+        "tests/test_v64_yanxuan_and_isolation.py",
+        "tools/ds_history_cleanup.py",
+        "webui/static/index.html",
+        "workflows/workflow_generation.py"
+      ],
+      "change_kind": "mixed",
+      "writing_files_changed": [
+        "applications/zhihu_story/prompts.py",
+        "config/story.py",
+        "core/story_studio.py",
+        "story_prompt.py",
+        "workflows/workflow_generation.py"
+      ],
+      "writing_code_id": "b286903a69090d9c5ecbd8b68e32c944463ad9fcc0b24d13d15a1a8ddfd9a28f",
       "provenance": "working-tree",
       "pending": true,
       "interval_end": null

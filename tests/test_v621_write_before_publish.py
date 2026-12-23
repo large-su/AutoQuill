@@ -102,7 +102,7 @@ class PlannerPairingTest(unittest.TestCase):
                 pub_at, write_at + timedelta(minutes=planner.PAIR_PUBLISH_DELAY_MINUTES))
             self.assertLessEqual(
                 pub_at, write_at + timedelta(
-                    minutes=planner.PAIR_PUBLISH_DELAY_MINUTES + 10))
+                    minutes=planner.PAIR_PUBLISH_MAX_DELAY_MINUTES))
             self.assertIn("先写后发：等待配对撰写完成", pub["note"])
         # 发布窗口与撰写窗口相同：撰写终点收紧到 23:30-25=23:05
         self.assertLessEqual(

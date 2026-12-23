@@ -40,8 +40,11 @@ CATCH_UP_GRACE_MINUTES = 10
 # 视为「已消耗配额」的状态（失败不算消耗，会重试/顺延）
 _CONSUMED = (STATUS_DONE, STATUS_RUNNING)
 
-# 先写后发：发布槽位与写完作业至少相隔的分钟数（+0~10 分钟随机抖动）
+# 先写后发：配对发布相对撰写的随机延迟区间（分钟）。
+# 下限保证撰写有足够执行缓冲且严格先写后发；上限结合下一次撰写和时段终点
+# 动态裁剪，并用分层打乱采样让同一天内每组写→发间隔有明显随机起伏。
 PAIR_PUBLISH_DELAY_MINUTES = 25
+PAIR_PUBLISH_MAX_DELAY_MINUTES = 150
 PAIR_WAIT_NOTE = "先写后发：等待配对撰写完成"
 PAIR_FAILED_SKIP_NOTE = "配对的撰写未产出新草稿，本次跳过（不动既有存稿）"
 
@@ -52,8 +55,10 @@ def plan_fingerprint(plan) -> str:
         # 排班算法版本：算法改了要 +1，否则「今天已经排过」的旧时间轴不会被重排
         # （v2 = 2026-09-19 改成「时段内铺开」+ 上限公式；
         #   v3 = 2026-09-19 修「中途改计划从早上重铺 / 未来作业被凭空顺延」，
-        #        并让新排班只落在「现在之后」）
-        "sched": 4,  # 重排不复用已消耗的槽位编号；按实际完成时间续排
+        #        并让新排班只落在「现在之后」；
+        #   v4 = 重排不复用已消耗的槽位编号；按实际完成时间续排；
+        #   v5 = 先写后发配对间隔按可用窗口大跨度随机化，消除每组等距感）
+        "sched": 5,
         "window": plan.get("window"),
         "min_gap": plan.get("min_gap_minutes"),
         "gap_jitter": plan.get("gap_jitter_ratio"),
@@ -355,29 +360,43 @@ def _build_paired_jobs(day, plan, schedule, counters, not_before):
     planned_fc.sort(key=lambda j: str(j.get("planned_at") or ""))
     candidates = active_fc + planned_fc
 
+    paired_count = min(slot_limit, len(candidates))
+
+    def _candidate_write_time(wjob):
+        if wjob.get("status") == STATUS_DONE:
+            return _parse_job_time(wjob) or eff_start
+        try:
+            return datetime.fromisoformat(wjob.get("planned_at") or "")
+        except (TypeError, ValueError):
+            return eff_start
+
+    write_times = [_candidate_write_time(candidates[i]) for i in range(paired_count)]
+    # 分层随机再打乱：同一天多组配对必然同时覆盖较短、中等与较长的写→发间隔，
+    # 顺序完全随机，且对同一 (日期, 计划指纹) 保持可复现。
+    if paired_count > 1:
+        delay_ratios = [(i + rng.uniform(0.08, 0.92)) / paired_count
+                        for i in range(paired_count)]
+        rng.shuffle(delay_ratios)
+    elif paired_count == 1:
+        delay_ratios = [rng.uniform(0.0, 1.0)]
+    else:
+        delay_ratios = []
+
     specs = []
     prev_pub = last_done
-    for idx in range(slot_limit):
-        if idx >= len(candidates):
-            break
+    extra_delay_cap = max(0, PAIR_PUBLISH_MAX_DELAY_MINUTES - PAIR_PUBLISH_DELAY_MINUTES)
+    for idx in range(paired_count):
         write_job = candidates[idx]
         write_key = write_job.get("key")
-        if write_job.get("status") == STATUS_DONE:
-            write_time = _parse_job_time(write_job) or eff_start
-        else:
-            try:
-                write_time = datetime.fromisoformat(write_job.get("planned_at") or "")
-            except (TypeError, ValueError):
-                write_time = eff_start
-        lower = write_time + timedelta(
-            minutes=PAIR_PUBLISH_DELAY_MINUTES + rng.randint(0, 10))
-        pub_time = max(eff_start, lower)
+        write_time = write_times[idx]
+        lo = max(eff_start,
+                 write_time + timedelta(minutes=PAIR_PUBLISH_DELAY_MINUTES))
         if prev_pub is not None:
-            pub_time = max(pub_time, prev_pub + timedelta(minutes=min_gap))
+            lo = max(lo, prev_pub + timedelta(minutes=min_gap))
         params = dict(pub_cfg.get("params") or {})
         if write_job.get("status") == STATUS_DONE and write_job.get("produced_qid"):
             params["qid"] = str(write_job.get("produced_qid"))
-        if pub_time > win_end:
+        if lo > win_end:
             specs.append({
                 "when": None, "status": STATUS_SKIPPED, "units": 0,
                 "params": params, "paired_write_key": write_key,
@@ -385,6 +404,30 @@ def _build_paired_jobs(day, plan, schedule, counters, not_before):
                 "order": idx,
             })
             continue
+
+        # 计算本组可用随机上界：不超过最大延迟、不超过发布窗口终点、
+        # 为后续配对发布预留同类最小间隔，并尽量落在下一班撰写之前（避免碰撞）。
+        hi = min(win_end, lo + timedelta(minutes=extra_delay_cap))
+        if write_job.get("status") != STATUS_DONE:
+            hi = min(hi, write_time + timedelta(minutes=PAIR_PUBLISH_MAX_DELAY_MINUTES))
+        remaining_after = paired_count - 1 - idx
+        if remaining_after > 0:
+            reserve_cap = win_end - timedelta(minutes=min_gap * remaining_after)
+            hi = min(hi, reserve_cap)
+        if idx + 1 < paired_count:
+            next_write = write_times[idx + 1]
+            if next_write > write_time:
+                before_next = next_write - timedelta(minutes=DECOLLISION_MINUTES)
+                hi = min(hi, before_next)
+        if hi < lo:
+            hi = lo
+
+        avail_sec = int(max(0.0, (hi - lo).total_seconds()))
+        if avail_sec > 0:
+            offset_sec = int(round(avail_sec * delay_ratios[idx]))
+            pub_time = lo + timedelta(seconds=offset_sec)
+        else:
+            pub_time = lo
         specs.append({
             "when": pub_time, "status": STATUS_PLANNED, "units": 1,
             "params": params, "paired_write_key": write_key,
@@ -392,7 +435,6 @@ def _build_paired_jobs(day, plan, schedule, counters, not_before):
         })
         prev_pub = pub_time
 
-    paired_count = min(slot_limit, len(candidates))
     unpaired_count = slot_limit - paired_count
     if unpaired_count > 0:
         unpaired_times = spread_times(eff_start, win_end, unpaired_count,
@@ -902,6 +944,8 @@ def plan_retry(now, plan, day_data, failed_job, delay_minutes=20):
             pub_win_end = None
         retry_floor = when + timedelta(minutes=PAIR_PUBLISH_DELAY_MINUTES)
         failed_key = failed_job.get("key")
+        retry_rng = random.Random("%s|%s|%s" % (
+            day_data.get("date") or "", job["key"], failed_key or ""))
         for other in sched:
             if (other.get("type") != "publish_drafts"
                     or other.get("status") != STATUS_PLANNED
@@ -913,15 +957,21 @@ def plan_retry(now, plan, day_data, failed_job, delay_minutes=20):
                 original_time = datetime.fromisoformat(other.get("planned_at") or "")
             except (TypeError, ValueError):
                 original_time = None
-            new_time = (retry_floor if original_time is None
-                        else max(original_time, retry_floor))
-            if pub_win_end is not None and new_time > pub_win_end:
+            base_time = (retry_floor if original_time is None
+                         else max(original_time, retry_floor))
+            if pub_win_end is not None and base_time > pub_win_end:
                 other["status"] = STATUS_SKIPPED
                 other["units"] = 0
                 other["planned_at"] = ""
                 other["note"] = ((other.get("note") or "")
                                  + "（配对撰写补位后超出发布时段，本次跳过）")
             else:
+                # 补位顺延同样带随机抖动（不把本可落入窗口的槽位推超时段）
+                max_extra = 25 * 60
+                if pub_win_end is not None:
+                    max_extra = min(max_extra, int(max(0.0, (pub_win_end - base_time).total_seconds())))
+                extra_sec = retry_rng.randint(0, max_extra) if max_extra > 0 else 0
+                new_time = base_time + timedelta(seconds=extra_sec)
                 other["planned_at"] = new_time.replace(microsecond=0).isoformat()
                 other["note"] = ((other.get("note") or "")
                                  + "（已跟随配对撰写补位顺延）")

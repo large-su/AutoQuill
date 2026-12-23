@@ -190,7 +190,7 @@ class GenerationMixin:
                                   WEB_FAILOVER_MAX_CONSECUTIVE)
         from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
         fails = getattr(self, "_web_fail_consecutive", 0)
-        if fails >= WEB_FAILOVER_MAX_CONSECUTIVE:
+        if WEB_FAILOVER_TO_API and fails >= WEB_FAILOVER_MAX_CONSECUTIVE:
             log.warning("Web 通道已连续失败 %d 次，本轮剩余尝试"
                         "自动降级到 API 通道", fails)
             if previous_story is None:
