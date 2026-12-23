@@ -93,7 +93,7 @@ class WebModeZeroApiIsolationTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["model_chain"]["channel"], "web")
         self.assertEqual(result["studio_meta"]["web_sends"], 3)
-        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.4-yanxuan-v1")
+        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.5-yanxuan-v2")
         self.assertEqual(result["studio_meta"]["total"], 35)
         iso.assert_called_once()
         api_non_stream.assert_not_called()
@@ -222,7 +222,7 @@ class RandomizedPairIntervalTest(unittest.TestCase):
 class YanxuanCraftAndVoiceSanitizerTest(unittest.TestCase):
     def test_studio_prompts_embody_yanxuan_drama_and_kill_ai_bloat(self):
         arch = studio.build_architect_prompt("有没有让人解气的打脸爽文？")
-        self.assertIn("3 到 4 次", arch)
+        self.assertIn("连环局势翻转", arch)
         self.assertIn("快进日常", arch)
         self.assertIn("不强行改成生活流", arch)
         self.assertNotIn("高潮与生活烟火余味", arch)

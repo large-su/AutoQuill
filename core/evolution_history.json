@@ -2229,22 +2229,22 @@
       ],
       "writing_code_id": "087157f85ab4df6ee166a2edafba2af14bb0783df58b0bef718bf2dd0a8239fd",
       "provenance": "git-tag",
-      "interval_end": "2026-12-23T00:21:34+00:00"
+      "interval_end": "2026-12-23T08:21:35+08:00"
     },
     {
       "version": "6.4.0",
       "tag": "v6.4.0",
-      "commit": null,
-      "source_commit": null,
+      "commit": "8a929841039637c2969eef0f6a6c473a70c14611",
+      "source_commit": "8a929841039637c2969eef0f6a6c473a70c14611",
       "parent": "9232a9fa0f119c43e45d941d453ba19bc3f152e2",
       "date": "2026-12-23",
-      "released_at": "2026-12-23T00:21:34+00:00",
-      "release_time_source": "build-time-estimate",
+      "released_at": "2026-12-23T08:21:35+08:00",
+      "release_time_source": "git-commit",
       "summary": "v6.4.0: 网页模式严格零 API 消耗、随机化先写后发间隔，并结合盐选爆款重构故事写作架构",
       "summaries": [
         "v6.4.0: 网页模式严格零 API 消耗、随机化先写后发间隔，并结合盐选爆款重构故事写作架构"
       ],
-      "changed_file_count": 19,
+      "changed_file_count": 20,
       "changed_files": [
         "CHANGELOG.md",
         "README.md",
@@ -2252,6 +2252,7 @@
         "automation/planner.py",
         "config/builtin_general_profile.json",
         "config/story.py",
+        "core/evolution_history.json",
         "core/story_studio.py",
         "core/version.py",
         "docs/WRITING-STRATEGY.md",
@@ -2275,6 +2276,48 @@
         "workflows/workflow_generation.py"
       ],
       "writing_code_id": "b286903a69090d9c5ecbd8b68e32c944463ad9fcc0b24d13d15a1a8ddfd9a28f",
+      "provenance": "git-tag",
+      "interval_end": "2026-12-23T15:19:17+00:00"
+    },
+    {
+      "version": "6.5.0",
+      "tag": "v6.5.0",
+      "commit": null,
+      "source_commit": null,
+      "parent": "8a929841039637c2969eef0f6a6c473a70c14611",
+      "date": "2026-12-23",
+      "released_at": "2026-12-23T15:19:17+00:00",
+      "release_time_source": "build-time-estimate",
+      "summary": "v6.5.0: 重构盐选前百字强钩与题材趣味、新增文学去量化硬拦截并补齐纯网页五步复核 [skip ci]",
+      "summaries": [
+        "v6.5.0: 重构盐选前百字强钩与题材趣味、新增文学去量化硬拦截并补齐纯网页五步复核 [skip ci]"
+      ],
+      "changed_file_count": 15,
+      "changed_files": [
+        "CHANGELOG.md",
+        "README.md",
+        "applications/zhihu_story/prompts.py",
+        "config/builtin_general_profile.json",
+        "config/story.py",
+        "core/detectors.py",
+        "core/story_studio.py",
+        "core/story_text.py",
+        "core/version.py",
+        "docs/WRITING-STRATEGY.md",
+        "docs/YANXUAN-STORY-CRAFT.md",
+        "installer/AutoQuill.iss",
+        "story_prompt.py",
+        "tests/test_v64_yanxuan_and_isolation.py",
+        "tests/test_v65_hooks_and_antiquant.py"
+      ],
+      "change_kind": "mixed",
+      "writing_files_changed": [
+        "applications/zhihu_story/prompts.py",
+        "config/story.py",
+        "core/story_studio.py",
+        "story_prompt.py"
+      ],
+      "writing_code_id": "68f2605c1b69e422ce7cd91f562ccef2f49fdb0a96b8923b536451132471a5a8",
       "provenance": "working-tree",
       "pending": true,
       "interval_end": null

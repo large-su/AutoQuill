@@ -7,8 +7,9 @@
 # 保证「生成前有约束 <-> 生成后有体检」永不脱节。
 #
 # 现役检测器：
-#   quant_density 量化堆砌(跨单位换算堆叠 / 同句>=4处数量罗列)
-#   ai_flavor     AI味指数(连接词/修饰语/排比/句式/长句率/句首重复)
+#   quant_density    量化堆砌(跨单位换算堆叠 / 同句>=4处数量罗列)
+#   numeric_overload 文学去量化检测(开篇/全文具象数字、钟表时刻、编号份数过载)
+#   ai_flavor        AI味指数(连接词/修饰语/排比/句式/长句率/句首重复)
 # 待建 naming_burst(人名轰炸)：中文分词方案未定，暂列 map 备忘
 # ============================================================
 
@@ -128,6 +129,181 @@ def check_quant_density(text):
         "flagged": bool(reasons),
         "reason": "；".join(reasons),
         "examples": examples,
+    }
+
+
+# ============================================================
+# ★ 检测器一点五：numeric_overload（文学去量化检测 — v6.5）
+#
+# 背景（2026-12-23 用户实测复盘）：AI 写故事最顽固的「论文/笔录习惯」是
+# 滥用具象化、量化数字——尤其在开篇前 100 字就塞满「第七号、十一张、十一双、
+# 八票、第三十七页、上午十点二十、下午两点四十、四个小时、四十七份、1958年、
+# 三百位、一亿两千万」。人读文学靠画面和情绪冲击，不靠数字统计。
+#
+# 设计原则：
+#   1. 跳过独立章节编号行（1、2、## **1**、第一章）及题目点名要求的数字；
+#   2. 跳过自然中文成语与常用口语（一瞬间、一会儿、三言两语、千万别、110 等）；
+#   3. 重点拦截两类强 AI 味数字：
+#      - 审计/笔录型数字（audit）：钟表几点几分、公元年份/精确月日、第X号/页/份/票/块、
+#        精确小时/分钟/百分比、具体万亿/份/票/双/位人数；
+#      - 具象数量词（general）：其余阿拉伯数字，以及 3 以上或复合中文数词+具象量词
+#        （如「十一张」「三十四岁」「十二年」「二十多天」「七个人」）。
+#      刻意放过「一个人/两个人/一声/两步/一眼/一天/两天/一半」等自然日常中文。
+#   4. 两条触发线：
+#      - 开篇窗口（正文前 220 字）：具象数字 >= 2 处即触发整改；
+#      - 全文窗口（>=400 字）：具象数字密度 > 6.0/千字，或审计/笔录型数字 >= 4 处。
+# ============================================================
+_NUM_IDIOM_RE = re.compile(
+    r"一举两得|一石二鸟|一分为二|一刀两断|一言九鼎|一目十行|一清二楚|一干二净|"
+    r"一五一十|一模一样|一心一意|一举一动|一言一行|一朝一夕|一穷二白|一无所有|"
+    r"一落千丈|一泻千里|一丝不苟|一知半解|一塌糊涂|一成不变|一帆风顺|一见钟情|"
+    r"一拍即合|一蹴而就|一针见血|一诺千金|一掷千金|一视同仁|一败涂地|一网打尽|"
+    r"一气呵成|一如既往|二话不说|三心二意|三言两语|三番两次|三令五申|三长两短|"
+    r"三教九流|三更半夜|三生有幸|三思而后行|三头六臂|三五成群|四面八方|四分五裂|"
+    r"四通八达|四脚朝天|五花八门|五颜六色|五湖四海|五体投地|五雷轰顶|五脏六腑|"
+    r"六神无主|七嘴八舌|七手八脚|七零八落|七上八下|七窍生烟|七情六欲|八九不离十|"
+    r"八面玲珑|半斤八两|九牛一毛|九死一生|九霄云外|十拿九稳|十有八九|十全十美|"
+    r"十万火急|十指连心|百口莫辩|百发百中|百感交集|百依百顺|百折不挠|千方百计|"
+    r"千叮万嘱|千军万马|千钧一发|千篇一律|千奇百怪|千山万水|千丝万缕|千真万确|"
+    r"千差万别|万箭穿心|万无一失|万众一心|万分|千万别|千万不要|千万不能|千万小心|"
+    r"千万记住|千万记得|千万不可|千万莫|万一|十分|十足|十成|百般|百倍|千百|"
+    r"成千上万|千千万万|一万个|一瞬间|一会儿|一下子|一整天|一整夜|一辈子|一生一世|"
+    r"第一时间|第一眼|第一句|第一声|第一次|第一天|第一回|第二天|第二次|"
+    r"百分之百|十万八千里|一二三"
+)
+_CHAPTER_LINE_SKIP_RE = re.compile(
+    r"^(?:#{1,6}\s*\*{0,2}(?:\d+|[一二三四五六七八九十百千万零两]+)\*{0,2}"
+    r"|#{1,6}\s*第\s*[0-9一二三四五六七八九十百千万零两]+\s*[章节回]"
+    r"|第\s*[0-9一二三四五六七八九十百千万零两]+\s*[章节回]"
+    r"|\d{1,2})\s*$"
+)
+_EMERGENCY_PHONE_RE = re.compile(r"(?<!\d)(?:110|119|120)(?!\d)")
+
+_AUDIT_NUMERIC_PARTS = (
+    # 1) 阿拉伯钟表时刻（10:20 / 14:40）
+    r"(?:[01]?\d|2[0-3])\s*[:：]\s*[0-5]\d",
+    # 2) 中文钟表时刻（上午十点二十 / 下午两点四十 / 凌晨三点半）
+    r"(?:上午|下午|凌晨|晚上|中午|傍晚|早上|夜里|清晨)?[零一二两三四五六七八九十]+点"
+    r"(?:[零一二三四五六七八九十]+分?|半|差[一二三四五六七八九十]+分?)",
+    # 3) 公元年份与精确月日（1958年 / 2023年5月12日 / 3月15日）
+    r"(?:19|20)\d{2}\s*年(?:\s*\d{1,2}\s*月(?:\s*\d{1,2}\s*[日号])?)?",
+    r"\d{1,2}\s*月\s*\d{1,2}\s*[日号]",
+    # 4) 编号/笔录序数（第七号 / 第三十七页 / 第九块 / 第3条）
+    r"第\s*(?:\d+|[三四五六七八九十百千万]+|[一二两三四五六七八九十百千万]{2,})\s*"
+    r"(?:号|页|条|款|项|份|票|块|层|楼|排|座|批|案|卷|栏|行|张|个|名|双|间|户|位|次|天|年)",
+    r"第\s*[一二两]\s*(?:号|页|条|款|项|份|票|块|排|座|批|案|卷|栏|行)",
+    # 5) 精确时长/百分比（三分钟 / 四个小时 / 七十二小时 / 前十分钟 / 10分钟 / 80%）
+    r"(?:前|后)?(?:\d+|[三四五六七八九十百千]+|[一二两三四五六七八九十百千]{2,})\s*"
+    r"(?:多|余|来|几)?(?:个?小时|分钟|秒钟?|%)",
+    # 6) 具象大额金额（四十七万 / 一亿两千万 / 两亿元 / 二十万；不误伤无前置数词的「亿元级」）
+    r"(?:\d+(?:\.\d+)?\s*(?:万元|亿元|万|亿)|"
+    r"[一二两三四五六七八九十百千零]+\s*(?:万|亿)(?:[零一二两三四五六七八九十百千万]+)?\s*(?:元|块|两|贯)?)",
+    # 7) 公文份票人数（四十七份 / 十一份 / 十一双 / 八票 / 二十几号人 / 三百位）
+    r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百千零]{2,}|[三四五六七八九十百千]+)\s*"
+    r"(?:多|余|来|几)?(?:页|份|票|笔|单|双|号人|位|名)",
+)
+_GENERAL_NUMERIC_PARTS = (
+    # 8) 其余阿拉伯数字及带量词阿拉伯数字
+    r"\d+(?:\.\d+)?(?:\s*(?:个|只|条|张|把|岁|次|回|遍|趟|人|桌|碗|杯|盘|瓶|盒|包|"
+    r"件|副|层|楼|间|户|块|元|角|天|日|夜|周|个月|年|米|公里|斤|克|毫升|套|组|批|刀|枪|针|滴|千|百|折|成))?",
+    # 9) 3以上或复合中文数词 + 具象量词（十一张 / 三十四岁 / 十二年 / 二十多天 / 七个人 / 五百块）
+    r"(?:[一二两三四五六七八九十百千零]{2,}|[三四五六七八九十百千]+)"
+    r"(?:多|余|来|几)?(?:个|只|条|张|把|岁|次|回|遍|趟|人|桌|碗|杯|盘|瓶|盒|包|"
+    r"件|副|层|楼|间|户|块|元|天|日|夜|周|个月|年|步|米|公里|斤|克|毫升|套|组|批|封|本|通|辆|排|座|刀|枪|针|滴|周年)",
+)
+_AUDIT_NUMERIC_RE = re.compile("|".join(_AUDIT_NUMERIC_PARTS))
+_CONCRETE_NUMERIC_RE = re.compile(
+    "|".join(_AUDIT_NUMERIC_PARTS + _GENERAL_NUMERIC_PARTS)
+)
+NUMERIC_OPENING_WINDOW = 220
+NUMERIC_OPENING_MAX = 1       # 开篇 220 字最多允许 1 处具象数字，>=2 即整改
+NUMERIC_BODY_DENSITY_MAX = 6.0
+NUMERIC_AUDIT_BODY_MAX = 3
+
+
+def _title_exempt_numbers(title):
+    """提取题目明确提到的数字表达，创作时按题目保留不误判。"""
+    t = str(title or "")
+    if not t:
+        return set()
+    tokens = set(re.findall(r"\d+(?:\.\d+)?", t))
+    tokens.update(re.findall(r"[一二两三四五六七八九十百千万亿]{1,8}", t))
+    return {tok for tok in tokens if tok}
+
+
+def _scan_concrete_numbers(segment, exempt_tokens):
+    cleaned = _NUM_IDIOM_RE.sub(lambda m: "　" * len(m.group(0)), segment)
+    cleaned = _EMERGENCY_PHONE_RE.sub(lambda m: "　" * len(m.group(0)), cleaned)
+    all_hits = []
+    audit_hits = []
+    for m in _CONCRETE_NUMERIC_RE.finditer(cleaned):
+        tok = m.group(0).strip()
+        if not tok:
+            continue
+        if exempt_tokens and (
+            tok in exempt_tokens
+            or any(ex in tok and len(ex) >= 2 for ex in exempt_tokens)
+            or (tok.isdigit() and tok in exempt_tokens)
+        ):
+            continue
+        all_hits.append(tok)
+        if _AUDIT_NUMERIC_RE.fullmatch(tok):
+            audit_hits.append(tok)
+    return all_hits, audit_hits
+
+
+def check_numeric_overload(text, title=""):
+    """检查开篇与全文是否滥用具象化、量化数字（v6.5 文学去量化检测）。"""
+    if not text or not str(text).strip():
+        return {
+            "flagged": False, "opening_flagged": False, "body_flagged": False,
+            "opening_hits": 0, "total_hits": 0, "audit_hits": 0,
+            "density_per_1000": 0.0, "opening_examples": [], "examples": [], "reason": "",
+        }
+    body_lines = [
+        ln.strip() for ln in str(text).splitlines()
+        if ln.strip() and not _CHAPTER_LINE_SKIP_RE.fullmatch(ln.strip())
+    ]
+    body = "\n".join(body_lines)
+    flat = re.sub(r"\s+", "", body)
+    if len(flat) < 30:
+        return {
+            "flagged": False, "opening_flagged": False, "body_flagged": False,
+            "opening_hits": 0, "total_hits": 0, "audit_hits": 0,
+            "density_per_1000": 0.0, "opening_examples": [], "examples": [], "reason": "",
+        }
+    exempt = _title_exempt_numbers(title)
+    opening_seg = flat[:NUMERIC_OPENING_WINDOW]
+    open_all, open_audit = _scan_concrete_numbers(opening_seg, exempt)
+    body_all, body_audit = _scan_concrete_numbers(body, exempt)
+
+    density = len(body_all) * 1000.0 / max(len(flat), 1)
+    opening_flagged = len(open_all) > NUMERIC_OPENING_MAX
+    body_flagged = len(flat) >= 400 and (
+        density > NUMERIC_BODY_DENSITY_MAX or len(body_audit) > NUMERIC_AUDIT_BODY_MAX
+    )
+
+    reasons = []
+    if opening_flagged:
+        sample = "、".join(dict.fromkeys(open_all[:6]))
+        reasons.append(f"开篇前{NUMERIC_OPENING_WINDOW}字具象数字过多（{len(open_all)}处：{sample}）")
+    if body_flagged:
+        sample = "、".join(dict.fromkeys((body_audit + body_all)[:8]))
+        reasons.append(
+            f"全文具象/笔录式数字过密（共{len(body_all)}处、{density:.1f}/千字，"
+            f"笔录型{len(body_audit)}处：{sample}）"
+        )
+    return {
+        "flagged": bool(reasons),
+        "opening_flagged": opening_flagged,
+        "body_flagged": body_flagged,
+        "opening_hits": len(open_all),
+        "total_hits": len(body_all),
+        "audit_hits": len(body_audit),
+        "density_per_1000": round(density, 1),
+        "opening_examples": list(dict.fromkeys(open_all))[:6],
+        "examples": list(dict.fromkeys(body_audit + body_all))[:8],
+        "reason": "；".join(reasons),
     }
 
 
@@ -421,6 +597,7 @@ def check_summary_opening(text):
 # ============================================================
 DETECTORS = {
     "quant_density": check_quant_density,
+    "numeric_overload": check_numeric_overload,
     "ai_flavor": check_ai_flavor,
     "scene_dump": check_scene_dump,
     "summary_opening": check_summary_opening,
@@ -430,6 +607,7 @@ DETECTORS = {
 PROMPT_RULE_MAP = {
     "行文去AI味守则": ["ai_flavor"],
     "量化克制守则": ["quant_density"],
+    "文学去量化守则": ["numeric_overload"],
     "人物命名与出场守则": [],  # naming_burst 待中文分词方案落地
     "环境与场景描写守则": ["scene_dump"],
     "开篇事件化守则": ["summary_opening"],

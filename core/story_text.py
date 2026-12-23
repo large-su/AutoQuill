@@ -29,6 +29,7 @@ PARA_LENGTH_THRESHOLD = 80
 
 # 检测器已收敛至 core/detectors.py；此处保留兼容 re-export。
 from core.detectors import (  # noqa: F401
+    check_numeric_overload,
     check_quant_density,
     check_scene_dump,
     check_summary_opening,
@@ -206,7 +207,11 @@ def story_content_issues(text):
     _STUDIO_SPINE_RE = re.compile(
         r"^(?:===\s*(?:选定故事骨架|方案[123])\s*===|"
         r"【(?:读者核心情绪|核心设定与人物关系|人物与声口|前135字开场画面|"
-        r"中段升温与关键转折|高潮与生活烟火余味)】)"
+        r"中段升温与关键转折|高潮与生活烟火余味|"
+        r"开篇强钩(?:（前150字）)?|分节局势翻转(?:（3到4次反转）)?|"
+        r"伏笔道具与高潮兑现|痛快收束与余味|"
+        r"题材底色与趣味点|前100字引子钩子|活人人设与声口|"
+        r"分节局势翻转与早爽点|核心悬念与高潮兑现|痛快收束与点赞余震)】)"
     )
     offset = 0
     for raw in lines:
