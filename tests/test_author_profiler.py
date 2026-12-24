@@ -276,10 +276,11 @@ class TestProfileLlmDispatch(unittest.TestCase):
              mock.patch("config.KB_LLM_MODEL", "kb-model", create=True):
             captured = {}
             def _fake(prompt, max_tokens, temperature, api_key, base_url,
-                      model, on_chunk, label):
+                      model, on_chunk, label, extra_body=None):
                 captured.update(prompt=prompt, max_tokens=max_tokens,
                                 temperature=temperature, api_key=api_key,
-                                base_url=base_url, model=model, label=label)
+                                base_url=base_url, model=model, label=label,
+                                extra_body=extra_body)
                 return '{"style": "短句"}', 3.0, None
             with mock.patch("llm_client._call_llm_streaming",
                             side_effect=_fake):
@@ -299,7 +300,7 @@ class TestProfileLlmDispatch(unittest.TestCase):
              mock.patch("config.LLM_API_KEY", "root-key"):
             captured = {}
             def _fake(prompt, max_tokens, temperature, api_key, base_url,
-                      model, on_chunk, label):
+                      model, on_chunk, label, extra_body=None):
                 captured["api_key"] = api_key
                 return '{"style": "短句"}', 3.0, None
             with mock.patch("llm_client._call_llm_streaming",
@@ -372,7 +373,7 @@ class TestProfileLlmDispatch(unittest.TestCase):
                  mock.patch("web_drivers.reset_driver") as reset:
                 self.assertEqual(ap._call_profile_llm("p"),
                                  {"style": "短句"})
-            reset.assert_called_once_with(delete_session=True)
+            reset.assert_called_once_with(delete_session=False)
         finally:
             set_runtime_mode(LLM_MODE, persist=False)
 
@@ -386,7 +387,7 @@ class TestProfileLlmDispatch(unittest.TestCase):
                  mock.patch("web_drivers.reset_driver") as reset:
                 self.assertIsNone(ap._call_profile_llm("p"))
             self.assertEqual(once.call_count, 2)
-            reset.assert_called_once_with(delete_session=True)
+            reset.assert_called_once_with(delete_session=False)
         finally:
             set_runtime_mode(LLM_MODE, persist=False)
 
@@ -400,14 +401,14 @@ class TestProfileLlmDispatch(unittest.TestCase):
                  mock.patch("web_drivers.reset_driver") as reset:
                 with self.assertRaises(RuntimeError):
                     ap._call_profile_llm("p")
-            reset.assert_called_once_with(delete_session=True)
+            reset.assert_called_once_with(delete_session=False)
 
             with mock.patch.object(ap, "_call_profile_llm_once",
                                    side_effect=KeyboardInterrupt()), \
                  mock.patch("web_drivers.reset_driver") as reset:
                 with self.assertRaises(KeyboardInterrupt):
                     ap._call_profile_llm("p")
-            reset.assert_called_once_with(delete_session=True)
+            reset.assert_called_once_with(delete_session=False)
         finally:
             set_runtime_mode(LLM_MODE, persist=False)
 

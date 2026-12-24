@@ -78,8 +78,54 @@ class WebLLMDriver:
         self._session_broken = False  # 页面/会话损坏 → 下次开新会话
         self._session_id = None       # 站点侧会话 ID（探测得到时记录，删除用）
         self._session_title = ""      # 首条 prompt 摘要（区分尚未获得 ID 的清理责任）
-        self._pending_sessions = []   # 替换时未删成功的自有会话，任务结束再试
+        self._pending_sessions = []   # 仅在显式开启自动清理时跟踪未完成目标
         self._deleting_pending = False
+        self._last_send_at = 0.0      # 单页同会话温和节拍计时（防连续毫秒级连发）
+
+    @staticmethod
+    def _auto_delete_enabled():
+        try:
+            from config.story import WEB_AUTO_DELETE_SESSION
+            return bool(WEB_AUTO_DELETE_SESSION)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _auto_resend_enabled():
+        try:
+            from config.story import WEB_ALLOW_AUTOMATIC_RESEND
+            return bool(WEB_ALLOW_AUTOMATIC_RESEND)
+        except Exception:
+            return False
+
+    def _pace_before_send(self):
+        """单页连续发送间保持温和间隔，避免高频连击触发平台限流。"""
+        if not self._last_send_at:
+            return
+        try:
+            from config.story import WEB_MIN_SEND_INTERVAL_SECONDS
+            min_gap = float(WEB_MIN_SEND_INTERVAL_SECONDS or 0.0)
+        except Exception:
+            min_gap = 0.0
+        if min_gap <= 0:
+            return
+        # 仅在配置了正常站点轮询间隔且页面可用时通过页面时钟温和等待（单测零拖慢）
+        if not self.config.get("poll_interval") or self._page is None or self._page.is_closed():
+            return
+        elapsed = time.monotonic() - self._last_send_at
+        wait_sec = min_gap - elapsed
+        if wait_sec > 0.05:
+            from web_drivers.browser_pool import _check_cancel
+            _check_cancel()
+            log.info("web_drivers: 发送节拍缓冲 %.1fs（降低连续访问频率）", wait_sec)
+            try:
+                self._page.wait_for_timeout(int(wait_sec * 1000))
+            except Exception:
+                pass
+
+    def begin_new_story(self):
+        """规范化单元原语：标记下一篇故事切新上下文，保留原会话历史、零远端删除。"""
+        self._reset_session_state()
 
     # ---------------- 会话管理 ----------------
 
@@ -130,10 +176,14 @@ class WebLLMDriver:
         raise RuntimeError(f"网页版 LLM 站点打开失败：{url}") from last_exc
 
     def close_session(self):
-        """关闭本 driver 的独立页面（不关共享浏览器）。"""
-        if self._session_owned or self._pending_sessions:
+        """关闭本 driver 的独立页面（不关共享浏览器）。
+
+        v6.6 去风控纪律：默认关页只释放本地浏览器标签，保留平台聊天历史、
+        不自动发远端删除请求；仅当显式开启 WEB_AUTO_DELETE_SESSION 时才清理。
+        """
+        if self._auto_delete_enabled() and (self._session_owned or self._pending_sessions):
             self.delete_current_session()
-        self._remember_current_session()
+            self._remember_current_session()
         if self._page is not None:
             try:
                 self._page.close()
@@ -192,9 +242,9 @@ class WebLLMDriver:
                 self._pending_sessions.append(session)
 
     def _prepare_new_session(self):
-        if self._session_owned or self._pending_sessions:
+        if self._auto_delete_enabled() and (self._session_owned or self._pending_sessions):
             self.delete_current_session()
-        self._remember_current_session()
+            self._remember_current_session()
         self._reset_session_state()
 
     def _adopt_pending_sessions(self, previous):
@@ -549,14 +599,19 @@ class WebLLMDriver:
         raise NotImplementedError
 
     def generate(self, prompt, reuse_session=True):
-        """Generate a complete answer, retrying one explicit interrupted turn."""
+        """Generate a complete answer.
+
+        v6.6 去风控纪律：默认禁止响应中断后的隐式自动重发（WEB_ALLOW_AUTOMATIC_RESEND=False），
+        由上层预算明确决定是否需要操作。
+        """
         from web_drivers.browser_pool import WebResponseInterrupted
-        for attempt in range(2):
+        max_attempts = 2 if self._auto_resend_enabled() else 1
+        for attempt in range(max_attempts):
             try:
                 return self._generate_once(prompt, reuse_session=reuse_session)
             except WebResponseInterrupted:
                 self._mark_session_broken()
-                if attempt:
+                if attempt + 1 >= max_attempts:
                     raise
                 log.warning("%s 本轮响应中断，保留诊断内容并在原模型重试一次",
                             getattr(self, 'provider_name', type(self).__name__))
@@ -567,9 +622,10 @@ class WebLLMDriver:
         reuse_session=True（默认）：若已有本驱动创建的健康会话，在
         同一会话内继续提问（不重新导航、不新开会话、上下文连贯）——
         单次完整链路从始至终只开一个聊天会话；仅在会话损坏时新开。
-        reuse_session=False：总是新开会话（并行调度各 slot 用）。
+        reuse_session=False：总是新开会话（仅在切新故事时使用，不删旧会话）。
         生成超时时标记会话损坏，下次自动新开。
         """
+        self._pace_before_send()
         if reuse_session and self._can_reuse_session():
             log.info("web_drivers: 复用当前会话继续提问（单链路一会话）")
             self.setup()
@@ -584,6 +640,7 @@ class WebLLMDriver:
             self._mark_session_used(prompt)
             send = self.send
         try:
+            self._last_send_at = time.monotonic()
             send()
             self._refresh_session_id()
             completed = self.wait_complete(max_wait=self.config.get("max_wait"))

@@ -122,7 +122,8 @@ class TestWebLoginStatus(unittest.TestCase):
         self.assertEqual(setup_mod._login_error, "窗口已关闭")
 
     def test_status_exposes_check_diagnostic_without_changing_bool(self):
-        with mock.patch(
+        with mock.patch("config.LLM_MODE", "web"), \
+             mock.patch(
                 "applications.zhihu_story.browser_adapter.EDGE_PATH",
                 "C:/fake/msedge.exe"):
             with mock.patch.object(

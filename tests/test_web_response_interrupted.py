@@ -124,9 +124,17 @@ class _RetryDriver(WebLLMDriver):
 
 
 class WebLLMRetryTests(unittest.TestCase):
+    def test_interruption_stops_without_silent_resend_by_default(self):
+        driver = _RetryDriver([WebResponseInterrupted("first"), "answer"])
+        with self.assertRaisesRegex(WebResponseInterrupted, "first"):
+            driver.generate("same prompt")
+        self.assertEqual(len(driver.calls), 1)
+        self.assertTrue(driver._session_broken)
+
     def test_interruption_retries_once_with_same_prompt_and_model(self):
         driver = _RetryDriver([WebResponseInterrupted("first"), "answer"])
-        self.assertEqual(driver.generate("same prompt"), "answer")
+        with mock.patch("config.story.WEB_ALLOW_AUTOMATIC_RESEND", True):
+            self.assertEqual(driver.generate("same prompt"), "answer")
         self.assertEqual(
             driver.calls,
             [("same prompt", True, "fixed-model"),
@@ -138,8 +146,9 @@ class WebLLMRetryTests(unittest.TestCase):
         driver = _RetryDriver([
             WebResponseInterrupted("first"), WebResponseInterrupted("second")
         ])
-        with self.assertRaisesRegex(WebResponseInterrupted, "second"):
-            driver.generate("same prompt")
+        with mock.patch("config.story.WEB_ALLOW_AUTOMATIC_RESEND", True):
+            with self.assertRaisesRegex(WebResponseInterrupted, "second"):
+                driver.generate("same prompt")
         self.assertEqual(len(driver.calls), 2)
         self.assertEqual([call[0] for call in driver.calls], ["same prompt"] * 2)
 

@@ -124,10 +124,10 @@ def _review_web(prompt, story):
     for attempt in range(2):
         try:
             reply = generate_isolated(prompt)
-        except (WebInteractionError, WorkflowCancelled):
-            raise
         except WebPromptNotConfirmed as exc:
             return unavailable(str(exc))
+        except (WebInteractionError, WorkflowCancelled):
+            raise
         except Exception as exc:
             log.warning("网页全文编辑复核请求失败：%s", type(exc).__name__)
             return unavailable("网页全文编辑复核请求失败")
@@ -158,8 +158,8 @@ def review_story(question, story):
         return unavailable(f"稿件超过全文复核上限（{MAX_REVIEW_CHARS}字符），未发送片段替代全文")
     prompt = (EDITOR_PROMPT + "\n\n<question>\n" + str(question or "")
               + "\n</question>\n<story>\n" + story + "\n</story>")
-    from config import LLM_MODE
-    if LLM_MODE == "web":
+    from core.llm_route import current_route
+    if current_route() == "web":
         return _review_web(prompt, story)
 
     from llm_client import call_llm_non_streaming, resolve_kb_llm_config

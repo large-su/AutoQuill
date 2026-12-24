@@ -44,6 +44,8 @@ def generate_story(question_title, reference_answer=None, recipe=None,
     返回：
         生成的故事文本（已清洗），失败返回 None
     """
+    from core.llm_route import require_api_route
+    require_api_route("API 故事生成")
     from config import LLM_API_KEY, LLM_API_MAX_TOKENS, LLM_API_MODEL
 
     if not LLM_API_KEY:
@@ -164,6 +166,8 @@ def generate_story_parallel(question_title, reference_answer, task_id, progress,
     返回：
         生成的故事文本（已清洗），失败返回 None
     """
+    from core.llm_route import require_api_route
+    require_api_route("API 并行故事生成")
     from config import LLM_API_KEY, LLM_API_MAX_TOKENS
 
     short_title = question_title[:20] + "..." if len(question_title) > 20 else question_title
@@ -251,6 +255,8 @@ def generate_story_clean(question_title, reference_answer=None, feedback=None,
     只做无侵入清洗（去 AI 废话前缀）；篇幅与结构交给模型按高赞回答
     的风格自由发挥。原创性由生成后的审核环节（core/originality）把关。
     """
+    from core.llm_route import require_api_route
+    require_api_route("API 纯净模式故事生成")
     from config import LLM_API_KEY, LLM_API_MAX_TOKENS, LLM_API_MODEL
 
     if not LLM_API_KEY:

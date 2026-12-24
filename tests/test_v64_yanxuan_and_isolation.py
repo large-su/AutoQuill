@@ -85,17 +85,19 @@ class WebModeZeroApiIsolationTest(unittest.TestCase):
             writer = web_mock.return_value
             writer.provider_name = "Yuanbao"
             writer.observed_model_selection = {"model": "DeepSeek"}
-            writer.generate.side_effect = [SPINE, STORY]
-            iso = enter(patch("web_drivers.generate_isolated", return_value=_review(9, 9, 8, 9)))
+            writer.generate.return_value = STORY
+            iso = enter(patch("web_drivers.generate_isolated",
+                              side_effect=AssertionError("v6.6 网页轻量化单会话模式绝不开第二审稿页")))
 
             result = studio.run_story_studio("有没有让人拍案叫绝的反转故事？")
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["model_chain"]["channel"], "web")
-        self.assertEqual(result["studio_meta"]["web_sends"], 3)
-        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.5-yanxuan-v2")
-        self.assertEqual(result["studio_meta"]["total"], 35)
-        iso.assert_called_once()
+        self.assertEqual(result["studio_meta"]["web_sends"], 1)
+        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.6-light-harness")
+        self.assertEqual(result["studio_meta"]["execution_mode"], "web_light_single_session")
+        self.assertTrue(result["studio_meta"]["local_verified"])
+        iso.assert_not_called()
         api_non_stream.assert_not_called()
         api_stream.assert_not_called()
         resolve_kb.assert_not_called()

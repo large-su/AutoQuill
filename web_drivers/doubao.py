@@ -405,6 +405,12 @@ class DoubaoDriver(WebLLMDriver):
             log.warning("web_drivers[doubao]: Enter 发送失败：%s", exc)
         if self._wait_sent(before, accept_timeout, before_input):
             return self
+        if not self._auto_resend_enabled():
+            from web_drivers.browser_pool import WebPromptNotConfirmed
+            self._mark_session_broken()
+            raise WebPromptNotConfirmed(
+                f"豆包 Enter 发送后 {accept_timeout}s 内未确认接收，已停止二次点击发送以防重复提交"
+            )
         # 兜底点发送按钮：用精确 selector（[class*='send'] 会命中消息气泡等
         # 多个元素 → strict mode violation，2026-09-09 真实日志）
         for sel in _SEND_BUTTON_SELECTORS:
@@ -420,11 +426,11 @@ class DoubaoDriver(WebLLMDriver):
                             sel, exc)
         if self._wait_sent(before, accept_timeout, before_input):
             return self
+        from web_drivers.browser_pool import WebPromptNotConfirmed
         self._mark_session_broken()
-        raise RuntimeError(
+        raise WebPromptNotConfirmed(
             "豆包未接收本次消息（发送后用户消息条数未增加、输入框未清空，"
-            f"等待 {accept_timeout}s）——上一轮生成可能仍在进行，"
-            "已标记会话损坏，请重开新会话重试")
+            f"等待 {accept_timeout}s）——已停止重复发送")
 
     def _wait_sent(self, before_count, timeout, before_input_len=-1):
         """确认消息已被豆包接收：用户消息条数增加，或输入框从有内容变空。
@@ -657,14 +663,19 @@ class DoubaoDriver(WebLLMDriver):
     # ★ 操作按钮是 hover 才显示的（tailwind hidden group-hover:block），
     #   必须用 Playwright 真 hover——JS dispatchEvent('mouseover') 不触发。
     def _delete_current_session_impl(self):
-        """先试内部接口（历史实测 401，保留以防站点恢复），再走侧栏 DOM。"""
+        """仅在显式要求删除时走侧栏 DOM；默认禁用未公开删除接口。"""
         sid = self._session_id
         if (not sid or str(sid).startswith("local_")) and not self._deleting_pending:
             sid = self._detect_session_id()
             self._session_id = sid
         if not sid or str(sid).startswith("local_"):
             return False
-        if sid and self._delete_session_via_api():
+        try:
+            from config.story import WEB_PRIVATE_API_ENABLED
+            allow_private_api = bool(WEB_PRIVATE_API_ENABLED)
+        except Exception:
+            allow_private_api = False
+        if allow_private_api and sid and self._delete_session_via_api():
             return True
         return self._delete_session_via_dom()
 

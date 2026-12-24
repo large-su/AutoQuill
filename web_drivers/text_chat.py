@@ -44,6 +44,9 @@ class ConfiguredTextChatDriver(WebLLMDriver):
         if status == "restricted":
             from web_drivers.browser_pool import WebAccountRestricted
             raise WebAccountRestricted(f"{self.provider_name}：{state.get('message', '网页账号受限')}")
+        if status == "rate_limited":
+            from web_drivers.browser_pool import WebRateLimited
+            raise WebRateLimited(f"{self.provider_name}：{state.get('message', '网页触发频率限制，已自动停止')}")
         if status == "challenge":
             from web_drivers.browser_pool import WebVerificationRequired
             raise WebVerificationRequired(f"{self.provider_name}：{state.get('message', '网页需要人工验证')}")
@@ -169,7 +172,8 @@ class ConfiguredTextChatDriver(WebLLMDriver):
         try:
             page.locator(input_selector).first.press("Enter", timeout=5000)
         except Exception as exc:
-            raise RuntimeError(f"{self.provider_name} 发送失败") from exc
+            raise WebPromptNotConfirmed(
+                f"{self.provider_name} Enter 发送状态未确认，已停止重复发送") from exc
         self._confirm_sent()
 
     def _confirm_sent(self):

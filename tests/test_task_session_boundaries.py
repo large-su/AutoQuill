@@ -44,7 +44,7 @@ class BatchSessionBoundaryTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 harness._batch_generate_web_serial([_material(1)])
 
-        reset.assert_called_once_with(delete_session=True)
+        reset.assert_called_once_with(delete_session=False)
 
     def test_generate_resets_when_workflow_is_cancelled(self):
         harness = _BatchHarness([WorkflowCancelled("cancel")])
@@ -54,7 +54,7 @@ class BatchSessionBoundaryTests(unittest.TestCase):
             with self.assertRaises(WorkflowCancelled):
                 harness._batch_generate_web_serial(materials)
 
-        reset.assert_called_once_with(delete_session=True)
+        reset.assert_called_once_with(delete_session=False)
         self.assertNotIn("story", materials[1])
 
     def test_retry_resets_after_each_material_even_when_one_fails(self):
@@ -75,7 +75,7 @@ class BatchSessionBoundaryTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 harness._batch_retry_web_serial([_material(1)], [])
 
-        reset.assert_called_once_with(delete_session=True)
+        reset.assert_called_once_with(delete_session=False)
 
     def test_retry_propagates_workflow_cancellation_and_stops_batch(self):
         harness = _BatchHarness([WorkflowCancelled("cancel")])
@@ -85,7 +85,7 @@ class BatchSessionBoundaryTests(unittest.TestCase):
             with self.assertRaises(WorkflowCancelled):
                 harness._batch_retry_web_serial(materials, [])
 
-        reset.assert_called_once_with(delete_session=True)
+        reset.assert_called_once_with(delete_session=False)
         self.assertNotIn("story", materials[1])
 
 

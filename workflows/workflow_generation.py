@@ -104,17 +104,18 @@ class GenerationMixin:
         feedback：重试修正反馈（str 或 str 列表，可选），透传给 prompt
         构建，供模型在新一轮生成中针对性修正上一版的问题。
         """
-        from config import LLM_MODE
+        from core.llm_route import current_route
+        route = current_route()
 
         log.info("=" * 50)
-        log.info(f"步骤 3：生成故事（模式：{LLM_MODE}）")
+        log.info(f"步骤 3：生成故事（模式：{route}）")
         if recipe:
             log.info(f"  配方模式：[{recipe.get('genre', '?')}] "
                      f"{recipe.get('hook', '?')[:25]}")
         # 如果已加载了元知识，提示一下
         log.info("=" * 50)
 
-        if LLM_MODE == "api":
+        if route == "api":
             if previous_story is None:
                 return self._generate_api(question_title, top_answer, recipe,
                                           feedback=feedback)
@@ -122,8 +123,6 @@ class GenerationMixin:
                                       feedback=feedback,
                                       previous_story=previous_story)
         else:
-            # Web 通道带断路器与 API 自动降级（P1：8/29 DeepSeek 前端
-            # 改版 3 连败教训；同任务内连续失败 N 次后跳过 Web 直走 API）
             if previous_story is None:
                 return self._generate_web_with_failover(
                     question_title, top_answer, recipe, feedback=feedback)
@@ -133,7 +132,7 @@ class GenerationMixin:
 
     def _generate_api(self, question_title, top_answer, recipe=None,
                       feedback=None, previous_story=None):
-        """API 模式：流式 HTTP 请求"""
+        """API 模式：纯流式 HTTP 请求（v6.6 严禁跨路由切网页模式）"""
         from story_generation import generate_story
         from core.story_model_index import api_chain
 
@@ -144,18 +143,7 @@ class GenerationMixin:
             kwargs['previous_story'] = previous_story
         story = generate_story(question_title, top_answer, **kwargs)
         if not story:
-            log.error("API 生成失败")
-            from desktop_utils import focus_edge
-            fallback = input("切换到网页模式重试？(y/n) >> ").strip().lower()
-            if fallback == 'y':
-                focus_edge()
-                if previous_story is None:
-                    return self._generate_web(
-                        question_title, top_answer, recipe, feedback=feedback)
-                return self._generate_web(
-                    question_title, top_answer, recipe, feedback=feedback,
-                    previous_story=previous_story
-                )
+            log.error("API 生成失败（严格双路由隔离，不切换网页模式）")
             return None
         self._set_last_story_model_chain(model_chain)
         return story
@@ -179,26 +167,8 @@ class GenerationMixin:
     def _generate_web_with_failover(self, question_title, top_answer,
                                     recipe=None, feedback=None,
                                     previous_story=None):
-        """Web 生成，带「前端改版/输入框丢失」类故障的自动降级。
-
-        - 单次失败：告警并立即用 API 通道补跑本轮（需已配置 API Key）
-        - 连续失败 >= WEB_FAILOVER_MAX_CONSECUTIVE：本轮剩余尝试跳过
-          Web 直走 API（断路器），避免每次尝试都白等页面重试
-        - 非故障类异常（风控/超时等）照旧抛出，不吞错误
-        """
-        from config.story import (WEB_FAILOVER_TO_API,
-                                  WEB_FAILOVER_MAX_CONSECUTIVE)
+        """纯网页生成（v6.6 严格双路由隔离：任何网页故障均不跨路由调用 API）。"""
         from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
-        fails = getattr(self, "_web_fail_consecutive", 0)
-        if WEB_FAILOVER_TO_API and fails >= WEB_FAILOVER_MAX_CONSECUTIVE:
-            log.warning("Web 通道已连续失败 %d 次，本轮剩余尝试"
-                        "自动降级到 API 通道", fails)
-            if previous_story is None:
-                return self._generate_api(question_title, top_answer, recipe,
-                                          feedback=feedback)
-            return self._generate_api(question_title, top_answer, recipe,
-                                      feedback=feedback,
-                                      previous_story=previous_story)
         try:
             if previous_story is None:
                 story = self._generate_web(question_title, top_answer, recipe,
@@ -210,23 +180,12 @@ class GenerationMixin:
             self._web_fail_consecutive = 0
             return story
         except (WebInteractionError, WorkflowCancelled):
-            # A confirmed sign-out needs the login guide; never disguise it as
-            # a transient DOM fault and spend the user's API fallback.
             raise
         except RuntimeError as exc:
             msg = str(exc)
-            is_break = any(h in msg for h in self._WEB_BREAK_HINTS)
-            if WEB_FAILOVER_TO_API and is_break:
-                self._web_fail_consecutive = fails + 1
-                log.warning(
-                    "Web 通道故障（%s…），自动降级到 API 通道"
-                    "（连续第 %d 次）", msg[:70], self._web_fail_consecutive)
-                if previous_story is None:
-                    return self._generate_api(question_title, top_answer,
-                                              recipe, feedback=feedback)
-                return self._generate_api(question_title, top_answer,
-                                          recipe, feedback=feedback,
-                                          previous_story=previous_story)
+            if any(h in msg for h in self._WEB_BREAK_HINTS):
+                self._web_fail_consecutive = getattr(self, "_web_fail_consecutive", 0) + 1
+                log.warning("Web 通道故障（%s…），严格隔离模式不回退 API", msg[:70])
             raise
 
     def _generate_web_short_form(self, question_title, top_answer, recipe=None,
@@ -426,15 +385,16 @@ class GenerationMixin:
         去AI味/命名/章节守则。原创底线由 prompt 禁令 + 生成后的
         generate_clean_with_retry 审核环节共同把关。
         """
-        from config import LLM_MODE
+        from core.llm_route import current_route
+        route = current_route()
         from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
         from story_prompt import build_clean_prompt
 
         log.info("=" * 50)
-        log.info(f"步骤 3：纯净模式生成（{LLM_MODE}）")
+        log.info(f"步骤 3：纯净模式生成（{route}）")
         log.info("=" * 50)
 
-        if LLM_MODE == "api":
+        if route == "api":
             from story_generation import generate_story_clean
             from core.story_model_index import api_chain
             model_chain = api_chain()

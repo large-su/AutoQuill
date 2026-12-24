@@ -2,7 +2,9 @@
 import unittest
 from unittest import mock
 
-from web_drivers.browser_pool import WebAccountRestricted, WebLoginRequired
+from web_drivers.browser_pool import (
+    WebAccountRestricted, WebLoginRequired, WebRateLimited,
+)
 from web_drivers.deepseek_auth import DeepSeekAuthObserver
 
 
@@ -68,10 +70,16 @@ class DeepSeekAuthTest(unittest.TestCase):
             self.observer.raise_if_rejected()
 
     def test_network_challenge_rate_limit_and_server_error_are_not_logout(self):
-        for status in (200, 403, 429, 500, 503):
+        for status in (200, 403, 500, 503):
             with self.subTest(status=status):
+                self.observer = DeepSeekAuthObserver(self.page)
                 self.emit({"code": 0}, status=status)
                 self.observer.raise_if_rejected()
+        # v6.6：HTTP 429 明确触发频率限制（WebRateLimited），而非误报登出
+        self.observer = DeepSeekAuthObserver(self.page)
+        self.emit({"code": 0}, status=429)
+        with self.assertRaises(WebRateLimited):
+            self.observer.raise_if_rejected()
 
     def test_stream_is_not_read_and_unrelated_origins_are_ignored(self):
         stream = self.emit(content_type="text/event-stream", payload={"code": 40003})

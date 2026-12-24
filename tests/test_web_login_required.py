@@ -24,6 +24,7 @@ class TestWebLoginRequiredPropagation(unittest.TestCase):
 
         candidates = [{"index": 1, "title": "题目", "answer": "回答"}]
         with mock.patch("config.LLM_MODE", "web"), \
+                mock.patch("config.story.WEB_TOPIC_SCREEN_MODE", "llm"), \
                 mock.patch("web_drivers.get_driver", return_value=mock.Mock(
                     generate=mock.Mock(side_effect=WebLoginRequired("signed out")))):
             with self.assertRaises(WebLoginRequired):

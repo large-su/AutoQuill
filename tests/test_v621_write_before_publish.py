@@ -686,6 +686,7 @@ class DeepSeekV4BudgetTest(unittest.TestCase):
 
             with contextlib.ExitStack() as stack:
                 for name, value in (
+                        ("LLM_MODE", "api"),
                         ("LLM_API_KEY", "sk-test-key"),
                         ("LLM_API_BASE_URL", "https://api.example.com"),
                         ("LLM_API_MODEL", model),

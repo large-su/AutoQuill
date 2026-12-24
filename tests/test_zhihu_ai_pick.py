@@ -83,7 +83,7 @@ class ZhihuAiPickTest(unittest.TestCase):
                     '{"index":2,"keep":true,"score":8}],"best_index":1}')
         with mock.patch.multiple("config.story", QUESTION_SELECT_MODE="auto", QUESTION_SOURCE="recommend",
                                  ENABLE_STORY_FILTER=True, QUESTION_AI_SCREEN=True, PARALLEL_EXTRACT_LIMIT=2,
-                                 MATERIAL_MIN_LIKES=20), \
+                                 MATERIAL_MIN_LIKES=20, WEB_TOPIC_SCREEN_MODE="llm"), \
                 mock.patch("config.LLM_MODE", "web"), \
                 mock.patch("core.topic_ledger.load_seen_urls", return_value={cards[2]["href"]}), \
                 mock.patch("core.feedback_loop.topic_like_multiplier", side_effect=lambda title: 1.3 if "古代" in title else 0.9), \

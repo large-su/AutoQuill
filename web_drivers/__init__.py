@@ -62,7 +62,9 @@ def login_web_flow(timeout=300):
 
 
 def get_driver():
-    """获取当前 Web 驱动实例（单例）"""
+    """获取当前 Web 驱动实例（单例；受双路由隔离守卫保护）"""
+    from core.llm_route import require_web_route
+    require_web_route("获取网页模型驱动")
     global _driver_instance
     if _driver_instance is None:
         _driver_instance = create_driver()
@@ -71,12 +73,14 @@ def get_driver():
 
 
 def create_driver():
-    """创建一个新的驱动实例（非单例）。
+    """创建一个新的驱动实例（非单例；受双路由隔离守卫保护）。
 
     并行场景每 slot 一个实例（web_drivers/parallel.py）；
     不修改 _driver_instance 单例，与 get_driver() 互不影响。
     惰性：构造时不启动浏览器，首次页面交互才开。
     """
+    from core.llm_route import require_web_route
+    require_web_route("创建网页模型驱动")
     from config import WEB_DRIVER_NAME, WEB_DRIVERS
     import importlib
 
@@ -94,31 +98,27 @@ def create_driver():
 
 
 def generate_isolated(prompt):
-    """在共享浏览器中新开审稿页面，不替换串行写作器的当前会话。
+    """在共享浏览器中新开一次性页面，不替换串行写作器的当前会话。
 
-    这只适用于不能继承写作上下文的一次性请求（全文编辑复核）。审稿
-    driver 的页面和会话均归本调用；清理失败时把未完成的清理责任交给
-    仍存活的串行 driver，由任务末尾的既有清理路径继续处理。
+    v6.6：受双路由守卫保护；关页默认保留历史、零远端自动删除。
     """
+    from core.llm_route import require_web_route
+    require_web_route("独立网页模型请求")
     writer = get_driver()
     reviewer = create_driver()
     try:
         return reviewer.generate(prompt, reuse_session=False)
     finally:
-        # close_session 会先按既有会话契约尽力删除，再只关闭审稿页面；
-        # 不会关闭共享浏览器或写作器页面。
         try:
             reviewer.close_session()
         finally:
             writer._adopt_pending_sessions(reviewer)
 
 
-def reset_driver(delete_session=True):
+def reset_driver(delete_session=False):
     """关闭当前驱动会话并重置单例。
 
-    delete_session=True（默认）：先删除本次网页会话再关页——单链路
-    完成后在网页端把该会话删掉（减少会话堆积触发平台风控）。
-    仅删除本驱动自己创建/使用过的会话，绝不误删用户已有会话。
+    v6.6 去风控默认：delete_session=False（关页保留平台历史，零自动删会话）。
     """
     global _driver_instance
     try:

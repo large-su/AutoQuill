@@ -297,7 +297,8 @@ def _checkin(job, should_stop=None, progress=None):
     另外它每次都会刷新当日打卡快照，界面据此显示今天打卡成没成。
     """
     from web_drivers.browser_pool import (
-        ProfileBusy, close_shared_browser, get_browser, profile_in_use,
+        ProfileBusy, WebInteractionError,
+        close_shared_browser, get_browser, profile_in_use,
     )
     busy = _browser_busy()
     if busy:
@@ -308,31 +309,37 @@ def _checkin(job, should_stop=None, progress=None):
     from applications.zhihu_story import checkin_task
     # 补评论也会用网页版模型，和回复任务一样使用本线程的共享浏览器。
     # 独占浏览器会让模型驱动再开 profile 时撞锁。
+    from core.llm_route import route_scope
     b = None
+    active_route = None
     try:
-        b = get_browser()
-        if not b.is_logged_in():
-            raise NeedHuman(LOGIN_EXPIRED_MSG)
-        _sync_progress(b, note="打卡顺带校核")
+        with route_scope() as active_route:
+            b = get_browser()
+            if not b.is_logged_in():
+                raise NeedHuman(LOGIN_EXPIRED_MSG)
+            _sync_progress(b, note="打卡顺带校核")
 
-        def _say(text):
-            if progress:
-                try:
-                    progress({"message": text})
-                except Exception:      # noqa: BLE001
-                    pass
+            def _say(text):
+                if progress:
+                    try:
+                        progress({"message": text})
+                    except Exception:      # noqa: BLE001
+                        pass
 
-        r = checkin_task.run_checkin_job(b, progress=_say,
-                                       comment_ctx=_checkin_context(job))
+            r = checkin_task.run_checkin_job(b, progress=_say,
+                                           comment_ctx=_checkin_context(job))
     except ProfileBusy as exc:
         raise BrowserBusy(str(exc))
+    except WebInteractionError as exc:
+        raise NeedHuman(str(exc)) from exc
     finally:
         if b is not None:
-            try:
-                from web_drivers import reset_driver
-                reset_driver(delete_session=True)
-            except Exception:          # noqa: BLE001
-                pass
+            if active_route == "web":
+                try:
+                    from web_drivers import reset_driver
+                    reset_driver(delete_session=False)
+                except Exception:          # noqa: BLE001
+                    pass
             try:
                 close_shared_browser()
             except Exception:          # noqa: BLE001
@@ -369,6 +376,7 @@ def _reply_comment(job, should_stop=None, progress=None):
     tests/test_static_checks.py 的 pyflakes 扫描 + 处理器冒烟测试守住。
     """
     from web_drivers.browser_pool import (
+        ProfileBusy, WebInteractionError,
         close_shared_browser, get_browser, profile_in_use,
     )
     from applications.zhihu_story.browser_adapter import LOGIN_EXPIRED_MSG
@@ -389,24 +397,34 @@ def _reply_comment(job, should_stop=None, progress=None):
             except Exception:      # noqa: BLE001
                 pass
 
+    from core.llm_route import route_scope
     r = {}
-    b = get_browser()          # 共享实例（懒启动，内部自己拿锁）
+    b = None
+    active_route = None
     try:
-        if not b.is_logged_in():
-            raise NeedHuman(LOGIN_EXPIRED_MSG)
-        _sync_progress(b, note="回复评论前校核")
-        r = reply_task.run_reply_job(b, count=count, dry_run=dry_run,
-                                     progress=_say) or {}
+        with route_scope() as active_route:
+            b = get_browser()          # 共享实例（懒启动，内部自己拿锁）
+            if not b.is_logged_in():
+                raise NeedHuman(LOGIN_EXPIRED_MSG)
+            _sync_progress(b, note="回复评论前校核")
+            r = reply_task.run_reply_job(b, count=count, dry_run=dry_run,
+                                         progress=_say) or {}
+    except ProfileBusy as exc:
+        raise BrowserBusy(str(exc))
+    except WebInteractionError as exc:
+        raise NeedHuman(str(exc)) from exc
     finally:
-        try:
-            from web_drivers import reset_driver
-            reset_driver(delete_session=True)   # 会话纪律：用完即删
-        except Exception:          # noqa: BLE001
-            pass
-        try:
-            close_shared_browser()
-        except Exception:          # noqa: BLE001
-            pass
+        if active_route == "web":
+            try:
+                from web_drivers import reset_driver
+                reset_driver(delete_session=False)
+            except Exception:          # noqa: BLE001
+                pass
+        if b is not None:
+            try:
+                close_shared_browser()
+            except Exception:          # noqa: BLE001
+                pass
     ok = bool(r.get("ok"))
     checked = bool(r.get("checked"))
     message = r.get("detail") or ("完成" if ok else "未完成")

@@ -188,11 +188,15 @@ class WebModelUnavailable(WebInteractionError):
     """The selected web model explicitly refused a request or has no capacity."""
 
 
+class WebRateLimited(WebInteractionError):
+    """The website explicitly rate-limited requests; stop instead of retrying into a ban."""
+
+
 class WebResponseInterrupted(WebInteractionError):
     """The website ended this response early; partial text is not a result."""
 
 
-class WebPromptNotConfirmed(RuntimeError):
+class WebPromptNotConfirmed(WebInteractionError):
     """The driver could not verify that the website accepted the prompt."""
 
 

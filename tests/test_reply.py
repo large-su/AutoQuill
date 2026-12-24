@@ -392,7 +392,7 @@ class TestRunReplyJobDailyReaderCheck(unittest.TestCase):
             result = rt.run_reply_job(self.browser, dry_run=True, now=self.NOW)
         self.assertEqual(result['units'], 1)
         self.assertTrue(compose.call_args.kwargs['reuse_session'])
-        driver.delete_current_session.assert_called_once_with()
+        driver.delete_current_session.assert_not_called()
         driver.close_session.assert_called_once_with()
 
     def test_job_driver_is_closed_when_selection_is_cancelled(self):
@@ -403,7 +403,7 @@ class TestRunReplyJobDailyReaderCheck(unittest.TestCase):
                 patch.object(rt, 'ask_llm', side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 rt.run_reply_job(self.browser, now=self.NOW)
-        driver.delete_current_session.assert_called_once_with()
+        driver.delete_current_session.assert_not_called()
         driver.close_session.assert_called_once_with()
 
 

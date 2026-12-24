@@ -45,13 +45,18 @@ class RevisionWorkflowTests(unittest.TestCase):
         self.assertEqual(short.call_args.kwargs["previous_story"], self.draft)
 
     def test_web_failover_preserves_draft(self):
-        with patch.object(story_config, "WEB_FAILOVER_TO_API", True), \
+        # v6.6 严格双路由隔离：网页模式绝不跨路由调用 _generate_api，修订仍在网页侧保留草稿
+        with patch.object(config, "LLM_MODE", "web"), \
+             patch.object(story_config, "WEB_FAILOVER_TO_API", True), \
              patch.object(story_config, "WEB_FAILOVER_MAX_CONSECUTIVE", 1), \
-             patch.object(self.workflow, "_generate_api", return_value="ok") as api:
+             patch.object(self.workflow, "_generate_web", return_value="ok-web") as web, \
+             patch.object(self.workflow, "_generate_api") as api:
             self.workflow._web_fail_consecutive = 1
-            self.workflow._generate_web_with_failover(
+            res = self.workflow._generate_web_with_failover(
                 "题", "参考", previous_story=self.draft)
-        self.assertEqual(api.call_args.kwargs["previous_story"], self.draft)
+        self.assertEqual(res, "ok-web")
+        self.assertEqual(web.call_args.kwargs["previous_story"], self.draft)
+        api.assert_not_called()
 
     def test_clean_api_preserves_draft(self):
         with patch("story_generation.generate_story_clean", return_value="ok") as generate:

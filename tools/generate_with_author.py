@@ -58,8 +58,20 @@ def main():
     print(f"  作者：{args.author}（技能签名已加载，{profile['profiled_at']}）")
     print()
 
-    from story_generation import generate_story
-    story = generate_story(args.question, recipe=recipe, author=args.author)
+    from core.llm_route import current_route
+    route = current_route()
+    print(f"  当前路由：{route}")
+    if route == "web":
+        from story_prompt import build_story_prompt
+        from web_drivers import get_driver, reset_driver
+        prompt, _mode = build_story_prompt(args.question, recipe=recipe, author_profile=profile)
+        try:
+            story = get_driver().generate(prompt, reuse_session=False)
+        finally:
+            reset_driver(delete_session=False)
+    else:
+        from story_generation import generate_story
+        story = generate_story(args.question, recipe=recipe, author=args.author)
 
     print()
     if not story:

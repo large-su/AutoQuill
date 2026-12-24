@@ -110,12 +110,14 @@ class AntiQuantificationDetectorTest(unittest.TestCase):
 
 
 class PureWebFiveSendLoopAndHygieneTest(unittest.TestCase):
-    def test_default_web_send_budget_supports_five_step_polish_verification(self):
-        self.assertEqual(settings.STORY_STUDIO_MAX_WEB_SENDS, 5)
+    def test_default_web_send_budget_supports_light_two_send_loop(self):
+        # v6.6 轻量化升级：单篇网页发送硬上限压降至 2（1 次成稿 + 最多 1 次同会话定向修订）
+        self.assertEqual(settings.STORY_STUDIO_MAX_WEB_SENDS, 2)
+        self.assertEqual(settings.WEB_STORY_MAX_SENDS, 2)
         self.assertFalse(settings.STORY_STUDIO_HYBRID_API_AUX)
         self.assertFalse(settings.WEB_FAILOVER_TO_API)
 
-    def test_pure_web_five_sends_polishes_numeric_draft_and_verifies_revision_zero_api(self):
+    def test_pure_web_two_sends_polishes_numeric_draft_in_same_session_zero_api(self):
         with ExitStack() as stack:
             enter = stack.enter_context
             enter(patch.multiple(
@@ -133,7 +135,7 @@ class PureWebFiveSendLoopAndHygieneTest(unittest.TestCase):
                 RECENT_NAMES_AVOID_ENABLE=False,
                 STORY_QUALITY_GATE_ENABLE=True,
                 STORY_STUDIO_MAX_POLISH_ROUNDS=1,
-                STORY_STUDIO_MAX_WEB_SENDS=5,
+                STORY_STUDIO_MAX_WEB_SENDS=2,
             ))
             api_mock = enter(patch("llm_client.call_llm_non_streaming",
                                    side_effect=AssertionError("纯网页模式绝不能调用 API")))
@@ -141,23 +143,25 @@ class PureWebFiveSendLoopAndHygieneTest(unittest.TestCase):
             writer = web_mock.return_value
             writer.provider_name = "Yuanbao"
             writer.observed_model_selection = {"model": "DeepSeek"}
-            writer.generate.side_effect = [SPINE_V65, NUMERIC_OPENING_STORY, CLEAN_STORY]
+            writer.generate.side_effect = [NUMERIC_OPENING_STORY, CLEAN_STORY]
             iso = enter(patch("web_drivers.generate_isolated",
-                              side_effect=[_review(5, 5, 7, 6, need_polish=True), _review(9, 9, 8, 9)]))
+                              side_effect=AssertionError("轻量化单会话模式不开第二审稿页")))
 
             result = studio.run_story_studio("有没有让人后背发凉又拍案叫绝的灵异故事？")
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["story"], CLEAN_STORY)
         self.assertTrue(result["studio_meta"]["polished"])
-        self.assertTrue(result["studio_meta"]["review_available"])
-        self.assertEqual(result["studio_meta"]["total"], 35)
-        self.assertEqual(result["studio_meta"]["web_sends"], 5)
-        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.5-yanxuan-v2")
-        self.assertEqual(iso.call_count, 2)
+        self.assertTrue(result["studio_meta"]["local_verified"])
+        self.assertEqual(result["studio_meta"]["web_sends"], 2)
+        self.assertEqual(result["studio_meta"]["execution_mode"], "web_light_single_session")
+        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.6-light-harness")
+        self.assertEqual([c.kwargs["reuse_session"] for c in writer.generate.call_args_list],
+                         [False, True])
+        iso.assert_not_called()
         api_mock.assert_not_called()
-        # 确认精修提示收到了文学去量化整改反馈
-        polish_prompt = writer.generate.call_args_list[2].args[0]
+        # 确认第 2 次同会话精修提示收到了文学去量化整改反馈
+        polish_prompt = writer.generate.call_args_list[1].args[0]
         self.assertIn("文学去量化整改", polish_prompt)
         self.assertIn("第七号", polish_prompt)
 

@@ -445,7 +445,7 @@ class CommentFallbackTest(unittest.TestCase):
                 self.assertEqual(ask('题'), '答')
                 self.assertIs(call.call_args.kwargs['driver'], driver)
             ask.close()
-        driver.delete_current_session.assert_called_once_with()
+        driver.delete_current_session.assert_not_called()
         driver.close_session.assert_called_once_with()
 
     def test_default_fallback_ask_closes_after_generation_cancel(self):
@@ -466,7 +466,7 @@ class CommentFallbackTest(unittest.TestCase):
                          'story': {'title': '题', 'text': '正文有具体细节。',
                                    'url': 'https://example.test/q/1'}},
                     state=state)
-        driver.delete_current_session.assert_called_once_with()
+        driver.delete_current_session.assert_not_called()
         driver.close_session.assert_called_once_with()
 
     def test_injected_ask_is_not_closed_by_fallback_wrapper(self):

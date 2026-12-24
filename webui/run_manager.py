@@ -141,12 +141,15 @@ class TaskRunner:
 
     def start(self, spec: _RunSpec, *, checkin_context=None):
         """Accept one run and return its handle for internal callers."""
+        from core.llm_route import current_route
         with self._lock:
             if self._thread and self._thread.is_alive():
                 raise HTTPException(409, "已有任务在运行")
             self._run_seq += 1
+            frozen_route = current_route()
             control = {
                 "id": self._run_seq,
+                "route": frozen_route,
                 "stop": threading.Event(),
                 "finished": threading.Event(),
                 "watchdog_stop": threading.Event(),
@@ -225,10 +228,12 @@ class TaskRunner:
                             k: snapshot[k] for k in ("state", "at", "deadline")}
                     control["last_generation_check"] = snapshot["at"]
 
-            with cancellation_scope(_run_cancel_reason), generation_activity_scope(_observe_generation):
+            from core.llm_route import route_scope
+            with route_scope(control.get("route")) as active_route, cancellation_scope(_run_cancel_reason), generation_activity_scope(_observe_generation):
+                control["route"] = active_route
                 _check_cancel()
-                # 防卡死：workflow 内部有阻塞 input()（base.py:98 API 失败回退、
-                # zhihu.py:204 手动选题编号），Web 运行一律给默认值
+                # 防卡死：workflow 内部有阻塞 input()（zhihu.py:204 手动选题编号），
+                # Web 运行一律给默认值
                 builtins.input = lambda *a, **k: "1"
                 if self._handler is not None:
                     log_capture.uninstall(self._handler)
@@ -239,12 +244,12 @@ class TaskRunner:
                     target=self._watchdog, args=(spec, control), daemon=True)
                 watchdog.start()
 
-                # 闭环兜底：LLM 任务运行前检测当前通道可用性。预检异常也
+                # 闭环兜底：LLM 任务运行前检测当前冻结路由可用性。预检异常也
                 # 必须经过 finally，以免状态显示结束但浏览器仍在清理。
                 if spec.mode in ("generate", "single", "clean", "batch",
                                  "profile", "general_profile"):
-                    from config import LLM_MODE, WEB_DRIVER_NAME
-                    if LLM_MODE == "web":
+                    from config import WEB_DRIVER_NAME
+                    if active_route == "web":
                         from web_drivers.capabilities import get_provider_settings
                         selected = get_provider_settings(WEB_DRIVER_NAME)["selection"]
                         log.info("本次网页模型：%s / %s / %s", WEB_DRIVER_NAME,
@@ -252,7 +257,7 @@ class TaskRunner:
                                  selected.get("options") or {})
                         from web_drivers import reset_driver, web_llm_logged_in
                         from web_drivers.browser_pool import WebLoginCheckError
-                        reset_driver()
+                        reset_driver(delete_session=False)
                         _check_cancel()
                         try:
                             logged_in = web_llm_logged_in()
@@ -301,7 +306,12 @@ class TaskRunner:
                 "deepseek_login",
             )
         except BaseException as exc:
-            if control["timeout"]:
+            from web_drivers.browser_pool import WebRateLimited, WebPromptNotConfirmed
+            if isinstance(exc, WebRateLimited):
+                terminal = ("error", f"{exc}。任务已自动暂停，未继续发送或重试", "web_rate_limited")
+            elif isinstance(exc, WebPromptNotConfirmed):
+                terminal = ("error", f"{exc}。任务已自动暂停，未重复发送", "web_prompt_unconfirmed")
+            elif control["timeout"]:
                 terminal = ("timeout", control["timeout"], None)
             elif control["stop"].is_set():
                 terminal = ("stopped", f"已中断：{exc}", None)
@@ -312,13 +322,14 @@ class TaskRunner:
             checkin.clear_context()
             control["watchdog_stop"].set()
             builtins.input = _orig_input
-            # 任务拥有的浏览器只能由任务线程清理；状态留在 running/stopping
-            # 直到这两步完成，调度器不会误以为资源已可复用。
-            try:
-                from web_drivers import reset_driver
-                reset_driver(delete_session=True)
-            except Exception:
-                log.exception("任务会话清理失败")
+            # 任务拥有的浏览器只能由任务线程清理；API 路由不触碰网页模型驱动，
+            # Web 路由关页默认保留平台历史（零自动删会话）。
+            if control.get("route") == "web":
+                try:
+                    from web_drivers import reset_driver
+                    reset_driver(delete_session=False)
+                except Exception:
+                    log.exception("任务会话清理失败")
             try:
                 from web_drivers.browser_pool import close_shared_browser
                 close_shared_browser()
@@ -421,6 +432,13 @@ class TaskRunner:
                     last_error = exc
                     log.warning("%s第 %d/%d 轮失败：%s", label, rnd, rounds, exc)
                 if rnd < rounds:
+                    from core.llm_route import current_route
+                    if current_route() == "web":
+                        try:
+                            from web_drivers import reset_driver
+                            reset_driver(delete_session=False)
+                        except Exception:
+                            pass
                     time.sleep(2)
             log.info("%s %d 轮完成：成功 %d/%d", label, rounds, success, rounds)
             if not success and last_error is not None:

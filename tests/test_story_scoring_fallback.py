@@ -61,7 +61,8 @@ class ScoringFallbackTest(unittest.TestCase):
         self.assertEqual(len(calls), 1, "非鉴权错误不应重试")
 
     def test_web_mode_scores_via_web_llm(self):
-        # Web 模式：评分应走网页版大模型（_web_llm_generate），不依赖 API Key
+        # Web 模式显式开启 llm 评分时走网页版大模型（_web_llm_generate），不依赖 API Key
+        from unittest import mock
         config.LLM_MODE = "web"
         orig = story_scoring._web_llm_generate
         seen = {}
@@ -74,21 +75,24 @@ class ScoringFallbackTest(unittest.TestCase):
 
         story_scoring._web_llm_generate = fake_web
         try:
-            out = story_scoring.score_stories(
-                [{"index": 1, "title": "t", "story": "正文" * 200}])
+            with mock.patch("config.story.WEB_BATCH_SCORE_MODE", "llm"):
+                out = story_scoring.score_stories(
+                    [{"index": 1, "title": "t", "story": "正文" * 200}])
         finally:
             story_scoring._web_llm_generate = orig
-        self.assertEqual(seen.get("what"), "评分", "Web 模式应走网页版大模型")
+        self.assertEqual(seen.get("what"), "评分", "Web 模式显式 llm 评分应走网页版大模型")
         self.assertTrue(out and "score" in out[0], "评分应合并进结果")
 
     def test_web_mode_fallback_when_web_down(self):
-        # Web 通道不可用时回退原顺序（不抛错、不阻断）
+        # Web 显式 llm 评分不可用时回退原顺序（不抛错、不阻断）
+        from unittest import mock
         config.LLM_MODE = "web"
         orig = story_scoring._web_llm_generate
         story_scoring._web_llm_generate = lambda prompt, what="": None
         try:
-            out = story_scoring.score_stories(
-                [{"index": 1, "title": "t", "story": "正文" * 200}])
+            with mock.patch("config.story.WEB_BATCH_SCORE_MODE", "llm"):
+                out = story_scoring.score_stories(
+                    [{"index": 1, "title": "t", "story": "正文" * 200}])
         finally:
             story_scoring._web_llm_generate = orig
         self.assertTrue(out and "score" not in out[0], "失败应原样返回")

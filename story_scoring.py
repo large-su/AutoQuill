@@ -133,6 +133,97 @@ def build_score_preview(story):
     return "\n\n".join(output)
 
 
+def _local_screen_candidates(candidates, keep_best_only=False, *,
+                             topic_preference=None):
+    """网页模式纯本地候选筛选排序（0 次网页模型调用）。
+
+    结合热点雷达机会分、互动点赞、题型受众先验与同龄读者偏好排序，
+    直接排除明显非故事清单/散文随笔题，替代高风险的多轮网页 LLM 筛选。
+    """
+    from core.detectors import order_prefer_large_audience, topic_type_multiplier
+    _BAD_TITLE_RE = re.compile(
+        r"求书单|书单推荐|写作教程|怎么写小说|如何写小说|写作变现|"
+        r"家乡值得记录|平淡日常随笔|推荐几本|推书单"
+    )
+
+    def _safe_float(val, default=0.0):
+        try:
+            n = float(val)
+            return n if math.isfinite(n) else default
+        except (TypeError, ValueError):
+            return default
+
+    scored = []
+    for pos, cand in enumerate(candidates):
+        title = str((cand or {}).get("title") or "").strip()
+        if _BAD_TITLE_RE.search(title):
+            continue
+        ans = str((cand or {}).get("answer") or "").strip()
+        opp = _safe_float(cand.get("opportunity_score"), 0.0)
+        likes = _safe_float(cand.get("likes") or (cand.get("footer") or {}).get("likes"), 0.0)
+        base = opp if opp > 0 else (math.log1p(max(0.0, likes)) * 12.0 + 30.0)
+        if len(ans) >= 1200:
+            base += 8.0
+        elif len(ans) < 300:
+            base -= 10.0
+        mult = topic_type_multiplier(title)
+        if callable(topic_preference):
+            try:
+                pref = topic_preference(title)
+                if pref is not None and math.isfinite(float(pref)):
+                    mult *= float(pref)
+            except Exception:
+                pass
+        scored.append((base * mult, -pos, cand))
+
+    if not scored:
+        # 全部命中保守排除时回退原顺序，避免空转重拉
+        kept = order_prefer_large_audience(list(candidates), title_key="title")
+    else:
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        kept = order_prefer_large_audience([item[2] for item in scored], title_key="title")
+
+    log.info("问题池筛选（Web 模式纯本地排序，0 次模型调用）：保留 %d/%d 题，首选「%s」",
+             len(kept), len(candidates), str((kept[0] or {}).get("title") or "")[:30])
+    return [kept[0]] if (keep_best_only and kept) else kept
+
+
+def _local_score_stories(stories_data):
+    """网页模式纯本地批量质量排序（0 次网页模型调用）。"""
+    from core.story_studio import deterministic_studio_check
+    for item in stories_data:
+        title = str(item.get("title") or "")
+        story = str(item.get("story") or "")
+        ref = str(item.get("answer") or "")
+        checks = deterministic_studio_check(story, title, ref)
+        hard = len(checks.get("hard_issues") or [])
+        soft = len(checks.get("soft_issues") or [])
+        stats = checks.get("stats") or {}
+        chars = int(stats.get("chars") or len(story))
+        # 基准 50 分（满 60 体系），硬伤重扣、软伤轻扣、篇幅落 3400~6000 区间加分
+        score = 52 - hard * 15 - soft * 5
+        if 3400 <= chars <= 6000:
+            score += 4
+        if int(stats.get("opening_numeric_hits") or 0) == 0:
+            score += 2
+        score = max(1, min(60, score))
+        item["score"] = score
+        item["score_detail"] = {
+            "本地硬伤数": hard,
+            "本地软提示数": soft,
+            "开篇数字数": int(stats.get("opening_numeric_hits") or 0),
+            "正文字数": chars,
+        }
+        item["score_comment"] = (
+            "本地质量体检通过" if (hard == 0 and soft == 0)
+            else "；".join((checks["hard_issues"] + checks["soft_issues"])[:2])
+        )
+    stories_data.sort(key=lambda x: x.get("score", 0), reverse=True)
+    log.info("批量评分（Web 模式纯本地排序，0 次模型调用）：共 %d 篇，最高 %d 分",
+             len(stories_data), stories_data[0].get("score", 0) if stories_data else 0)
+    return stories_data
+
+
 def _web_llm_generate(prompt, what="请求", *, reuse_session=True):
     """Web 模式：用共享浏览器里的网页版大模型生成一次回答。
 
@@ -171,10 +262,24 @@ def screen_question_pool(candidates, keep_best_only=False, *, topic_preference=N
     通道：API 模式走服务商 API；Web 模式走网页版大模型（同一结果）。
     """
     from applications.zhihu_story.prompts import QUESTION_SCREEN_PROMPT
-    from config import LLM_MODE
+    from core.llm_route import current_route
+    route = current_route()
 
     if not candidates:
         return []
+
+    # v6.6 网页模式轻量化：默认走纯本地确定性精选（0 次网页大模型发送，
+    # 避免写一篇故事前先消耗 1~6 次筛选请求并制造多余会话）。
+    if route == "web":
+        try:
+            from config.story import WEB_TOPIC_SCREEN_MODE
+        except Exception:
+            WEB_TOPIC_SCREEN_MODE = "local"
+        if str(WEB_TOPIC_SCREEN_MODE or "local").strip().lower() == "local":
+            return _local_screen_candidates(
+                candidates, keep_best_only=keep_best_only,
+                topic_preference=topic_preference,
+            )
 
     def _traffic_hint(candidate):
         """把雷达流量信号折成一行预览提示；不改动候选原字典。"""
@@ -232,7 +337,7 @@ def screen_question_pool(candidates, keep_best_only=False, *, topic_preference=N
             f"[{c.get('index')}] 问题：{title}\n回答摘要：{answer}{hint}")
     prompt = QUESTION_SCREEN_PROMPT + "\n\n--- 候选列表 ---\n" + "\n---\n".join(preview)
 
-    if LLM_MODE == "api":
+    if route == "api":
         api_key, base_url, model, extra_body = resolve_kb_llm_config()
         if not api_key:
             log.warning("问题池筛选跳过（无 API Key）")
@@ -458,13 +563,22 @@ def score_stories(stories_data):
     通道：API 模式走服务商 API（含 KB Key 401/403 回退生成 Key）；
     Web 模式走网页版大模型（不依赖 API Key），失败回退原顺序。
     """
-    from config import LLM_MODE
+    from core.llm_route import current_route
 
     if not stories_data:
         log.warning("评分跳过（无故事）")
         return stories_data
 
-    is_web_mode = LLM_MODE == "web"
+    is_web_mode = current_route() == "web"
+
+    # v6.6 网页模式轻量化：默认用本地质量分排序（0 次额外网页发送）
+    if is_web_mode:
+        try:
+            from config.story import WEB_BATCH_SCORE_MODE
+        except Exception:
+            WEB_BATCH_SCORE_MODE = "local"
+        if str(WEB_BATCH_SCORE_MODE or "local").strip().lower() == "local":
+            return _local_score_stories(stories_data)
 
     log.info(f"=" * 50)
     log.info(f"文章质量评分（共 {len(stories_data)} 篇）")

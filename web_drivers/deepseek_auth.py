@@ -3,11 +3,14 @@ import logging
 import re
 from urllib.parse import urlsplit
 
-from web_drivers.browser_pool import WebAccountRestricted, WebLoginRequired
+from web_drivers.browser_pool import (
+    WebAccountRestricted, WebLoginRequired, WebRateLimited,
+)
 
 log = logging.getLogger(__name__)
 _AUTH_CODES = {40002, 40003}  # Official web client: MISSING_TOKEN, INVALID_TOKEN.
 _RESTRICTED_CODES = {40012, 50006}  # USER_IS_BANNED, MUTED in the official client.
+_RATE_LIMIT_CODES = {42900}
 
 
 class DeepSeekAuthObserver:
@@ -36,6 +39,11 @@ class DeepSeekAuthObserver:
                     or not url.path.startswith("/api/v0/")):
                 return
             status = response.status
+            if status == 429:
+                endpoint = url.path if re.fullmatch(r"/api/v0/[a-z_/]+", url.path) else "/api/v0/[other]"
+                self._rejection = (status, 429, None)
+                log.warning("DeepSeek 触发频率限制：endpoint=%s http=429", endpoint)
+                return
             if status == 401 and self._ignore_auth_errors:
                 return
             code = biz_code = None
@@ -52,8 +60,8 @@ class DeepSeekAuthObserver:
                 # Keep only protocol integers; response text and headers may contain secrets.
                 code = code if type(code) is int else None
                 biz_code = biz_code if type(biz_code) is int else None
-                accepted_codes = (_RESTRICTED_CODES if self._ignore_auth_errors
-                                  else _AUTH_CODES | _RESTRICTED_CODES)
+                accepted_codes = ((_RESTRICTED_CODES | _RATE_LIMIT_CODES) if self._ignore_auth_errors
+                                  else _AUTH_CODES | _RESTRICTED_CODES | _RATE_LIMIT_CODES)
                 if not {code, biz_code} & accepted_codes:
                     return
             endpoint = url.path if re.fullmatch(r"/api/v0/[a-z_/]+", url.path) else "/api/v0/[other]"
@@ -68,6 +76,11 @@ class DeepSeekAuthObserver:
     def raise_if_rejected(self):
         if self._rejection is not None:
             status, code, biz_code = self._rejection
+            if status == 429 or any(c in _RATE_LIMIT_CODES for c in (code, biz_code)):
+                from web_drivers.account_status import remember_status
+                message = ("DeepSeek 网页端触发频率限制（HTTP 429），已自动停止发送以保护账号，请稍后再试")
+                remember_status("DeepSeek", "rate_limited", message)
+                raise WebRateLimited(message)
             restricted_code = next((c for c in (code, biz_code)
                                     if c in _RESTRICTED_CODES), None)
             if restricted_code is not None:

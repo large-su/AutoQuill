@@ -54,21 +54,23 @@ class WebFailoverTest(unittest.TestCase):
         ]
 
     def test_single_failure_falls_back_to_api(self):
+        # v6.6 严格双路由隔离：网页模式即使开启历史 WEB_FAILOVER_TO_API 也绝不跨路由调用 API
         g = self._make()
         with self._patch()[0], self._patch()[1], self._patch()[2]:
-            story = g.generate_story("题目", "回答")
-        self.assertEqual(story, "api-story")
+            with self.assertRaises(RuntimeError):
+                g.generate_story("题目", "回答")
         self.assertEqual(g.web_calls, 1)
-        self.assertEqual(g.api_calls, 1)
+        self.assertEqual(g.api_calls, 0)
 
     def test_circuit_breaker_skips_web_after_n_failures(self):
+        # v6.6：累计故障不跨路由切换 API，只如实记录连续故障次数并抛出
         g = self._make()
         with self._patch()[0], self._patch()[1], self._patch()[2]:
-            g.generate_story("题目", "回答")   # web 失败 → api
-            g.generate_story("题目", "回答")   # web 失败 → api
-            g.generate_story("题目", "回答")   # 断路器：跳过 web 直走 api
-        self.assertEqual(g.web_calls, 2)
-        self.assertEqual(g.api_calls, 3)
+            for _ in range(3):
+                with self.assertRaises(RuntimeError):
+                    g.generate_story("题目", "回答")
+        self.assertEqual(g.web_calls, 3)
+        self.assertEqual(g.api_calls, 0)
 
     def test_non_ui_error_not_caught(self):
         g = self._make()
@@ -86,10 +88,9 @@ class WebFailoverTest(unittest.TestCase):
                 self.web_calls = 0
                 self.api_calls = 0
                 self.web_results = iter([
-                    RuntimeError("找不到 DeepSeek 输入框"),  # 1 失败 → api
-                    "ok-web",                                # 2 成功，计数清零
-                    RuntimeError("找不到 DeepSeek 输入框"),  # 3 失败 → api
-                    "ok-web",                                # 4 成功
+                    RuntimeError("找不到 DeepSeek 输入框"),
+                    "ok-web",
+                    RuntimeError("找不到 DeepSeek 输入框"),
                 ])
 
             def _generate_web(self, *a, **k):
@@ -105,11 +106,16 @@ class WebFailoverTest(unittest.TestCase):
 
         g = Fake()
         with self._patch()[0], self._patch()[1], self._patch()[2]:
-            g.generate_story("题目", "回答")  # 失败 → api
-            g.generate_story("题目", "回答")  # 成功，计数清零
-            g.generate_story("题目", "回答")  # 再次失败 → api（计数从 1 起）
+            with self.assertRaises(RuntimeError):
+                g.generate_story("题目", "回答")
+            self.assertEqual(g._web_fail_consecutive, 1)
+            self.assertEqual(g.generate_story("题目", "回答"), "ok-web")
+            self.assertEqual(g._web_fail_consecutive, 0)
+            with self.assertRaises(RuntimeError):
+                g.generate_story("题目", "回答")
+            self.assertEqual(g._web_fail_consecutive, 1)
         self.assertEqual(g.web_calls, 3)
-        self.assertEqual(g.api_calls, 2)
+        self.assertEqual(g.api_calls, 0)
 
 
 class AdaptiveThresholdTest(unittest.TestCase):

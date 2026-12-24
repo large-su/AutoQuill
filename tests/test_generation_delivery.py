@@ -10,6 +10,7 @@ class GenerationDeliveryTest(unittest.TestCase):
         from story_generation import generate_story, generate_story_clean
         for generate in (generate_story, generate_story_clean):
             with self.subTest(route=generate.__name__), \
+                 patch('config.LLM_MODE', 'api'), \
                  patch('config.LLM_API_KEY', 'test-only-key'), \
                  patch('llm_client._call_llm_streaming',
                        return_value=('故事写到一半，门外忽然有人说：', 1.2, '连接中断')), \
@@ -21,6 +22,7 @@ class GenerationDeliveryTest(unittest.TestCase):
         body = '“这次听我的。”她说。我把钥匙递给她——那是最后一把。\n\n门开了。'
         for generate in (generate_story, generate_story_clean):
             with self.subTest(route=generate.__name__), \
+                 patch('config.LLM_MODE', 'api'), \
                  patch('config.LLM_API_KEY', 'test-only-key'), \
                  patch('llm_client._call_llm_streaming', return_value=(body, 1.2, None)), \
                  contextlib.redirect_stdout(io.StringIO()):

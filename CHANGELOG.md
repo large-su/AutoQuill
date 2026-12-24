@@ -5,6 +5,33 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.6.0 — 2026-12-24
+
+### Added
+
+- **单源不可变双路由隔离层（`core/llm_route.py`）**：新增 `route_scope()`、`current_route()`、`require_api_route()`、`require_web_route()` 与 `RouteIsolationError`，在任务启动前将本次运行的路由（`web` 或 `api`）冻结至线程/协程上下文（并向线程池传播），禁止嵌套切换相反路由。
+  - 选择网页路由（`web`）时，全仓库 HTTP API 出口（`llm_client`、`story_generation`）硬拦截所有模型 API 发包，严格零 API Token 消耗（仅人工点击连通性测试通过 `allow_explicit_api_probe()` 例外）；
+  - 选择 API 路由（`api`）时，全仓库网页模型驱动入口（`web_drivers.get_driver` / `create_driver` / `generate_isolated`）硬拦截，控制台 `/api/setup/status` 仅读取内存缓存而不再拉起浏览器探活网页版模型站点。
+- **网页端限流与未确认发送显式停止异常（`WebRateLimited`、`WebPromptNotConfirmed`）**（`web_drivers/browser_pool.py`、`web_drivers/deepseek_auth.py`、`web_drivers/account_status.py`、`webui/run_manager.py`、`automation/executor.py`）：
+  - 统一识别 HTTP `429` / `42900` 与页面「请求过于频繁 / rate limit」提示，透传至任务终态与自动化调度器并映射为 `NeedHuman` 立即暂停，不再被吞掉或触发 20 分钟自动重试；
+  - 发送操作（Enter / 发送按钮）状态未确认且禁止自动重发时，立即抛出 `WebPromptNotConfirmed` 并标记会话损坏，避免向网页重复提交同一提示词。
+- 新增 17 项 v6.6 专项回归测试（`tests/test_v66_light_harness_isolation.py`），覆盖双路由硬隔离、原子化 KB 凭据防混拼、零自动删会话、零私有删除接口、单页串行上限、防重复提交、限流直达 `NeedHuman` 暂停、单会话 1–2 次发送轻量化与长篇滑动窗口原创检测。
+
+### Changed
+
+- **网页端写作流水线彻底轻量化（单页、单会话、每篇 1–2 次发送）**（`core/story_studio.py`、`story_scoring.py`、`core/originality.py`、`config/story.py`、`workflows/base.py`、`workflows/workflow_batch.py`）：
+  - **Studio 网页单会话轻量化模式（`rubric_version = "v6.6-light-harness"`、`execution_mode = "web_light_single_session"`）**：取消网页模式独立策划轮与多开独立复核页，将 v6.5 盐选前百字强钩、文学去量化、题材真味锚点（`_genre_craft_cue`）与净化后的作者声口融合为单次成稿提示（`build_web_single_pass_prompt`）；成稿后由增强的本地确定性体检（`deterministic_studio_check`，覆盖内容洁净度、篇幅/章节结构、去量化检测、公文拍桌开篇模板、机械碎句换行比与滑动窗口原创度）自动把关；仅在命中具体问题时在同一会话内发第 2 轮定向修订（会话意外断开时自动回退携带原稿的独立局部修订）。单篇网页发送次数由原先 6–11 次压降至 **1–2 次**，同时完整保留 API 模式独立多阶段审稿链路。
+  - **网页端辅助环节本地化**：新增配置 `WEB_TOPIC_SCREEN_MODE = "local"`、`WEB_BATCH_SCORE_MODE = "local"`、`WEB_ORIGINALITY_MODE = "local"`，网页模式下选题池筛选、批量打分与原创性审核默认走零网页调用的本地确定性引擎（并扩展 `core/originality.py` 为覆盖全文的滑动重叠窗口，消除超长稿件中段盲区）；批量质量优先模式移除重复二次全局选题筛查。
+- **规范化网页端合规去风控底层原语**（`config/story.py`、`web_drivers/base.py`、`web_drivers/deepseek.py`、`web_drivers/doubao.py`、`web_drivers/parallel.py`）：
+  - 默认 `WEB_AUTO_DELETE_SESSION = False`、`WEB_PRIVATE_API_ENABLED = False`、`WEB_ALLOW_AUTOMATIC_RESEND = False`、`WEB_MAX_ACTIVE_PAGES = 1`、`WEB_STORY_MAX_SENDS = 2`、`WEB_MIN_SEND_INTERVAL_SECONDS = 4.0`，DeepSeek 默认 `parallel_tabs = 1`；
+  - 正常任务结束、批量切篇与 `reset_driver()` 仅关闭本地标签页、保留平台聊天历史，默认不再自动触发远端删会话或读取页面 `localStorage.userToken` 调用未公开删除接口；
+  - 单页连续发送前加入温和节拍缓冲（`_pace_before_send`），禁止同账号多标签并发压测与响应中断后的隐式自动重发；任务运行期间 `/api/mode` 禁止中途切换路由（返回 HTTP 409）。
+
+### Fixed
+
+- **彻底移除跨路由降级与半配置凭据混拼风险**（`llm_client.py`、`workflows/workflow_generation.py`、`applications/zhihu_story/author_profiler.py`）：移除 Web→API 降级与 API→Web 交互切换；`resolve_kb_llm_config()` 改为严格原子束解析，阻止 KB 独立 Key 拼接到主服务商 URL、主 Key 拼接到不同源 KB URL 及 `author_profiler` 丢失 KB `extra_body` 等跨服务商串台问题。
+- **修复回复评论 API 模式三元组解包缺陷与异常吞咽链**（`applications/zhihu_story/reply_task.py`、`applications/zhihu_story/checkin_task.py`、`applications/zhihu_story/comment_fallback.py`、`main.py`）：修复 `reply_task.ask_llm()` 在 API 模式把 `(content, elapsed, error)` 整元组转字符串导致耗时数字被误解析为候选编号的问题；打通 `checkin_task`、`comment_fallback`、`workflows/base.py` 与 CLI 批量入口对 `WebInteractionError` / `WorkflowCancelled` 的显式透传，并为 CLI 连续失败增加安全上限。
+
 ## v6.5.0 — 2026-12-23
 
 ### Added

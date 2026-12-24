@@ -129,7 +129,11 @@ class StoryModelProvenanceTests(unittest.TestCase):
             return "完整文本", 0.01, None
 
         try:
-            with patch.object(story_generation, "build_story_prompt", return_value=("prompt", "test")), \
+            from core.llm_route import RouteIsolationError, route_scope
+            with self.assertRaises(RouteIsolationError):
+                story_generation.generate_story_parallel("问题", "参考", 1, progress)
+            with route_scope("api"), \
+                 patch.object(story_generation, "build_story_prompt", return_value=("prompt", "test")), \
                  patch.object(story_generation, "_load_author_profile_or_none", return_value=None), \
                  patch.object(llm_client, "_call_llm_streaming", side_effect=fake_stream):
                 result = story_generation.generate_story_parallel(

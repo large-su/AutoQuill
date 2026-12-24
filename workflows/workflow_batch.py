@@ -257,20 +257,27 @@ class BatchGenerationMixin:
         print()
 
     def _batch_generate_web_quality(self, materials):
-        """同篇修订复用写作会话，下一篇开始前清理上一会话。"""
+        """同篇修订复用单会话，下一篇开始前仅切新上下文（零自动删会话）。"""
         from web_drivers import reset_driver
         from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
-        for index, mat in enumerate(materials):
-            if index:
-                try:
-                    reset_driver(delete_session=True)
-                except (WorkflowCancelled, WebInteractionError):
-                    raise
-                except Exception:
-                    log.warning("清理上一篇写作会话失败", exc_info=True)
-            log.info(f"  质量优先·Web 串行生成 #{mat['index']}："
-                     f"{mat['title'][:40]}...")
-            self._run_one_story_quality(mat)
+        try:
+            for index, mat in enumerate(materials):
+                if index:
+                    try:
+                        reset_driver(delete_session=False)
+                    except (WorkflowCancelled, WebInteractionError):
+                        raise
+                    except Exception:
+                        log.warning("切换上一篇写作上下文失败", exc_info=True)
+                log.info(f"  质量优先·Web 单页串行生成 #{mat['index']}："
+                         f"{mat['title'][:40]}...")
+                self._run_one_story_quality(mat)
+        finally:
+            # 无论正常完成还是中断/限流，均释放单页句柄（零自动删会话）
+            try:
+                reset_driver(delete_session=False)
+            except Exception:
+                pass
 
     @staticmethod
     def _apply_prior_to_scores(scored):
@@ -366,11 +373,13 @@ class BatchGenerationMixin:
 
             def _submit_until_capacity():
                 nonlocal next_index
+                from contextvars import copy_context
                 while (next_index < len(materials)
                        and len(future_to_mat) < current_limit):
                     mat = materials[next_index]
                     next_index += 1
                     future = pool.submit(
+                        copy_context().run,
                         generate_story_parallel,
                         mat['title'], mat['answer'], mat['index'],
                         progress, recipe=mat.get('recipe'),
@@ -435,10 +444,13 @@ class BatchGenerationMixin:
         print()
 
     def _batch_generate_web(self, materials):
-        """Web 生成入口：parallel_tabs > 1 且任务数 > 1 → 并行，否则串行。"""
+        """Web 生成入口：v6.6 默认受 WEB_MAX_ACTIVE_PAGES=1 约束，强制单页串行防多开风控。"""
         from config import WEB_DRIVER_NAME, WEB_DRIVERS
+        from config.story import WEB_MAX_ACTIVE_PAGES
         drv_cfg = WEB_DRIVERS[WEB_DRIVER_NAME]
-        if drv_cfg.get("parallel_tabs", 1) > 1 and len(materials) > 1:
+        max_tabs = min(int(drv_cfg.get("parallel_tabs", 1) or 1),
+                       max(1, int(WEB_MAX_ACTIVE_PAGES or 1)))
+        if max_tabs > 1 and len(materials) > 1:
             self._batch_generate_web_parallel(materials, drv_cfg)
         else:
             self._batch_generate_web_serial(materials)
@@ -456,7 +468,10 @@ class BatchGenerationMixin:
         from web_drivers.parallel import ParallelWebRunner
         from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
 
-        num_slots = min(drv_cfg.get("parallel_tabs", 2), len(materials))
+        from config.story import WEB_MAX_ACTIVE_PAGES
+        max_tabs = min(int(drv_cfg.get("parallel_tabs", 2) or 1),
+                       max(1, int(WEB_MAX_ACTIVE_PAGES or 1)))
+        num_slots = min(max_tabs, len(materials))
         threshold = drv_cfg.get("consecutive_fail_threshold", 2)
         scan_interval = drv_cfg.get("scan_interval", 2)
 
@@ -548,10 +563,9 @@ class BatchGenerationMixin:
                 mat['story'] = None
                 log.error(f"    ✗ 异常：{e}")
             finally:
-                # 每篇文章是一个独立的 Web 会话边界；同一篇文章内部的
-                # 追问由 _generate_web 复用会话，完成后再删除并关闭。
+                # 每篇文章独立上下文边界：关页释放，零自动远端删会话
                 from web_drivers import reset_driver
-                reset_driver(delete_session=True)
+                reset_driver(delete_session=False)
 
     def _batch_retry_api(self, non_compliant, compliant,
                          print_progress_fn, reset_progress_fn):
@@ -582,9 +596,11 @@ class BatchGenerationMixin:
         with ThreadPoolExecutor(
             max_workers=min(len(non_compliant), 5)
         ) as pool:
+            from contextvars import copy_context
             future_to_mat = {}
             for mat in non_compliant:
                 future = pool.submit(
+                    copy_context().run,
                     generate_story_parallel,
                     mat['title'], mat['answer'], mat['index'],
                     retry_progress, recipe=mat.get('recipe'),
@@ -640,14 +656,17 @@ class BatchGenerationMixin:
         return retried_ok
 
     def _batch_retry_web(self, non_compliant, compliant):
-        """Web 重试入口：parallel_tabs > 1 且任务数 > 1 → 并行，否则串行。
+        """Web 重试入口：受 WEB_MAX_ACTIVE_PAGES 约束，默认单页串行防多开风控。
 
         逻辑与 _batch_generate_web 类似，但多一步 format_score 比较：
         只有重试版本的 fmt_score 严格大于原版本才采用。
         """
         from config import WEB_DRIVER_NAME, WEB_DRIVERS
+        from config.story import WEB_MAX_ACTIVE_PAGES
         drv_cfg = WEB_DRIVERS[WEB_DRIVER_NAME]
-        if drv_cfg.get("parallel_tabs", 1) > 1 and len(non_compliant) > 1:
+        max_tabs = min(int(drv_cfg.get("parallel_tabs", 1) or 1),
+                       max(1, int(WEB_MAX_ACTIVE_PAGES or 1)))
+        if max_tabs > 1 and len(non_compliant) > 1:
             return self._batch_retry_web_parallel(
                 non_compliant, compliant, drv_cfg)
         return self._batch_retry_web_serial(non_compliant, compliant)
@@ -659,8 +678,11 @@ class BatchGenerationMixin:
         from core.story_text import clean_story_output, fix_story_format
         from web_drivers.parallel import ParallelWebRunner
         from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
+        from config.story import WEB_MAX_ACTIVE_PAGES
 
-        num_slots = min(drv_cfg.get("parallel_tabs", 2), len(non_compliant))
+        max_tabs = min(int(drv_cfg.get("parallel_tabs", 2) or 1),
+                       max(1, int(WEB_MAX_ACTIVE_PAGES or 1)))
+        num_slots = min(max_tabs, len(non_compliant))
         threshold = drv_cfg.get("consecutive_fail_threshold", 2)
         scan_interval = drv_cfg.get("scan_interval", 2)
 
@@ -761,5 +783,5 @@ class BatchGenerationMixin:
                 log.error(f"  重试异常：{e}")
             finally:
                 from web_drivers import reset_driver
-                reset_driver(delete_session=True)
+                reset_driver(delete_session=False)
         return retried_ok

@@ -288,21 +288,21 @@ def main():
 
     # CLI 命令分发
     if '--test-api' in sys.argv:
+        from core.llm_route import allow_explicit_api_probe
         from llm_client import test_api_connection
-        test_api_connection()
+        with allow_explicit_api_probe():
+            test_api_connection()
         return
 
     # API/Web 模式检查
     if LLM_MODE == "api":
-        from llm_client import test_api_connection
-        if not test_api_connection():
-            print("\n  API 连接失败，请检查 config.py 中的 LLM_API_KEY")
+        from config import LLM_API_KEY
+        if not LLM_API_KEY or str(LLM_API_KEY).startswith("sk-your-"):
+            print("\n  API Key 未配置，请检查 config/llm_providers.json")
             return
-        print()
+        print(f"  API 路由就绪（纯 API 模式，零网页模型访问）")
     else:
-        # 2026-09 官网改版：网页端不再有快速/专家/识图模式可选，
-        # 驱动一律使用账号默认状态（思考/搜索用网页端自己的默认值）
-        print(f"  Web 驱动：{WEB_DRIVER_NAME}（DOM）| 默认模式")
+        print(f"  Web 驱动：{WEB_DRIVER_NAME}（单页轻量化模式，零自动删会话、零 API 消耗）")
 
     # 素材模式
     mat_mode_names = {
@@ -349,39 +349,52 @@ def main():
             except Exception:
                 pass
 
-        while done < target and attempts < MAX_TOTAL_ATTEMPTS:
-            attempts += 1
-            log.info(f"\n{'='*60}")
-            log.info(f"第 {attempts} 次尝试"
-                     f"（已成功 {done}/{target}）")
-            log.info(f"{'='*60}")
-            try:
-                if workflow.run_single():
-                    done += 1
-                    log.info(f"  ✓ 成功！（{done}/{target}）")
-                else:
-                    log.warning(f"  ✗ 失败"
+        from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
+        from core.llm_route import route_scope
+        consecutive_fails = 0
+        with route_scope(LLM_MODE):
+            while done < target and attempts < MAX_TOTAL_ATTEMPTS:
+                attempts += 1
+                log.info(f"\n{'='*60}")
+                log.info(f"第 {attempts} 次尝试"
+                         f"（已成功 {done}/{target}）")
+                log.info(f"{'='*60}")
+                try:
+                    if workflow.run_single():
+                        done += 1
+                        consecutive_fails = 0
+                        log.info(f"  ✓ 成功！（{done}/{target}）")
+                    else:
+                        consecutive_fails += 1
+                        log.warning(f"  ✗ 失败"
+                                    f"（尝试 {attempts}/{MAX_TOTAL_ATTEMPTS}）")
+                except (KeyboardInterrupt, WorkflowCancelled):
+                    log.info("\n中断。")
+                    break
+                except WebInteractionError as e:
+                    log.error(f"网页账号/交互终止性异常，立即停止：{e}")
+                    break
+                except Exception as e:
+                    consecutive_fails += 1
+                    log.error(f"本轮失败: {e}")
+                    log.warning(f"  ✗ 异常"
                                 f"（尝试 {attempts}/{MAX_TOTAL_ATTEMPTS}）")
-            except KeyboardInterrupt:
-                log.info("\n中断。")
-                break
-            except Exception as e:
-                log.error(f"本轮失败: {e}")
-                log.warning(f"  ✗ 异常"
-                            f"（尝试 {attempts}/{MAX_TOTAL_ATTEMPTS}）")
-            finally:
-                # 每轮是一个完整业务模块；即使用户中断，也要清理本轮
-                # 所有权归属的 Web 对话，避免下次运行继承旧历史。
-                if LLM_MODE == "web":
-                    try:
-                        from web_drivers import reset_driver
-                        reset_driver(delete_session=True)
-                        log.info("  Web Driver 已重置，下次迭代将使用全新会话")
-                    except Exception:
-                        pass
+                finally:
+                    # 仅关闭本地单页句柄以隔离上下文，保留平台聊天历史（零自动删会话）
+                    if LLM_MODE == "web":
+                        try:
+                            from web_drivers import reset_driver
+                            reset_driver(delete_session=False)
+                            log.info("  Web Driver 已重置，下次迭代将使用全新上下文")
+                        except Exception:
+                            pass
 
-            if done < target and attempts < MAX_TOTAL_ATTEMPTS:
-                random_delay(WAIT_BETWEEN_CYCLES)
+                if consecutive_fails >= 5:
+                    log.error("连续失败 5 次，已自动熔断停止，避免高频重试")
+                    break
+
+                if done < target and attempts < MAX_TOTAL_ATTEMPTS:
+                    random_delay(WAIT_BETWEEN_CYCLES)
 
         time_total = time.time() - time_start
 
@@ -429,29 +442,44 @@ def main():
 
     total_published = 0
     time_batch_start = time.time()
-    for i, r in enumerate(batch_rounds):
-        if len(batch_rounds) > 1:
-            print(f"\n  ══ 批量分轮 {i+1}/{len(batch_rounds)}："
-                  f"生成 {r['gen_count']} 篇 → 发布 {r['pub_count']} 篇 ══")
-            log.info(f"\n{'='*60}")
-            log.info(f"批量分轮 {i+1}/{len(batch_rounds)}："
-                     f"生成 {r['gen_count']} 篇 → 发布 {r['pub_count']} 篇")
-            log.info(f"{'='*60}")
-
+    from core.llm_route import route_scope
+    from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
+    with route_scope(LLM_MODE) as active_route:
         try:
-            published = workflow.run_batch(
-                r["gen_count"],
-                publish_count=r["pub_count"],
-            )
-            total_published += published or 0
-        except KeyboardInterrupt:
-            print("\n  用户中断批量任务。")
-            log.info("用户中断批量任务。")
-            break
+            for i, r in enumerate(batch_rounds):
+                if len(batch_rounds) > 1:
+                    print(f"\n  ══ 批量分轮 {i+1}/{len(batch_rounds)}："
+                          f"生成 {r['gen_count']} 篇 → 发布 {r['pub_count']} 篇 ══")
+                    log.info(f"\n{'='*60}")
+                    log.info(f"批量分轮 {i+1}/{len(batch_rounds)}："
+                             f"生成 {r['gen_count']} 篇 → 发布 {r['pub_count']} 篇")
+                    log.info(f"{'='*60}")
 
-        if i < len(batch_rounds) - 1:
-            print(f"\n  本轮完成，累计发布 {total_published}/{pub_count} 篇。")
-            random_delay(WAIT_BETWEEN_CYCLES)
+                try:
+                    published = workflow.run_batch(
+                        r["gen_count"],
+                        publish_count=r["pub_count"],
+                    )
+                    total_published += published or 0
+                except KeyboardInterrupt:
+                    print("\n  用户中断批量任务。")
+                    log.info("用户中断批量任务。")
+                    break
+                except (WebInteractionError, WorkflowCancelled) as exc:
+                    print(f"\n  ⚠ 网页交互风控/中断，已安全停止批量任务：{exc}")
+                    log.warning("CLI 批量任务因网页风控/中断停止：%s", exc)
+                    break
+
+                if i < len(batch_rounds) - 1:
+                    print(f"\n  本轮完成，累计发布 {total_published}/{pub_count} 篇。")
+                    random_delay(WAIT_BETWEEN_CYCLES)
+        finally:
+            if active_route == "web":
+                try:
+                    from web_drivers import reset_driver
+                    reset_driver(delete_session=False)
+                except Exception:
+                    pass
 
     time_batch_total = time.time() - time_batch_start
     print(f"\n  ✅ 批量任务结束：累计发布 {total_published}/{pub_count} 篇，"

@@ -371,12 +371,12 @@ class BaseWorkflowV61Test(unittest.TestCase):
             return list(reversed(rows))
 
         with mock.patch.object(config, "LLM_MODE", "api"), \
-                mock.patch("config.story.BATCH_QUALITY_FIRST", True), \
-                mock.patch.object(wf, "_collect_materials_single_style",
+                mock.patch("config.story.BATCH_QUALITY_FIRST", False), \
+                mock.patch.object(wf, "collect_materials_batch",
                                   return_value=mats), \
                 mock.patch.object(wf, "_ai_screen_questions",
                                   side_effect=fake_screen), \
-                mock.patch.object(wf, "_batch_generate_api_quality"):
+                mock.patch.object(wf, "_batch_generate_api"):
             self.assertEqual(wf.run_batch(2, 1), 0)
         self.assertEqual(screen_inputs, [[1, 2]])
         self.assertEqual([m["index"] for m in mats], [2, 1])

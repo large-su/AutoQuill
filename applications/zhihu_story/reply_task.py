@@ -152,11 +152,19 @@ def pick_from_candidates(candidates, raw):
 
 
 def ask_llm(prompt, driver=None, reuse_session=True):
-    '''按当前生成通道提问：Web 网页版（默认）或 API 通道。'''
-    from config import LLM_MODE
-    if LLM_MODE == 'api':
+    '''按当前冻结路由提问：Web 网页版 或 API 通道（统一返回 str）。'''
+    from core.llm_route import current_route
+    if current_route() == 'api':
         from llm_client import call_llm_non_streaming
-        return call_llm_non_streaming(prompt, max_tokens=800)
+        result = call_llm_non_streaming(prompt, max_tokens=800)
+        # call_llm_non_streaming 返回 (content, elapsed, error) 三元组；兼容单测直接返回 str
+        if isinstance(result, tuple):
+            content, _elapsed, error = (result + (None, None, None))[:3]
+            if error or not isinstance(content, str):
+                log.warning('评论 API 请求未返回有效文本：%s', error or '空内容')
+                return ''
+            return content.strip()
+        return str(result or '').strip()
     if driver is None:
         from web_drivers import get_driver
         driver = get_driver()
@@ -289,8 +297,8 @@ def run_reply_job(browser, count=1, dry_run=True, progress=None, now=None,
     pick_failed = False
     model_no_candidate = False
     try:
-        from config import LLM_MODE
-        if LLM_MODE != 'api':
+        from core.llm_route import current_route
+        if current_route() != 'api':
             from web_drivers import create_driver
             driver = create_driver()
         for _i in range(count):
@@ -312,6 +320,9 @@ def run_reply_job(browser, count=1, dry_run=True, progress=None, now=None,
                     details.append(detail)
                     break
             except Exception as exc:             # noqa: BLE001
+                from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
+                if isinstance(exc, (WebInteractionError, WorkflowCancelled)):
+                    raise
                 log.warning('挑选评论失败：%s', exc)
                 details.append('挑选评论失败：%s' % exc)
                 pick_failed = True
@@ -425,11 +436,7 @@ def run_reply_job(browser, count=1, dry_run=True, progress=None, now=None,
     finally:
         if driver is not None:
             try:
-                driver.delete_current_session()   # 用完删会话（会话纪律）
-            except Exception:                     # noqa: BLE001
-                pass
-            try:
-                driver.close_session()             # 仅关闭本作业独立页
+                driver.close_session()             # 仅关闭本作业独立页，保留平台历史（零自动删会话）
             except Exception:                     # noqa: BLE001
                 pass
     units = len(done)

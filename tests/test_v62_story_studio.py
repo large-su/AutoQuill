@@ -335,21 +335,23 @@ class StudioExecution(unittest.TestCase):
             self.assertEqual(result["studio_meta"]["total"], 32)
 
     def test_pure_web_four_sends_isolated_review_and_no_score_transfer(self):
+        # v6.6 轻量化单会话网页模式：初稿有硬伤时同会话定向修订（≤2 次发送，零独立复核页，零 API）
         config.LLM_MODE = "web"
-        self.aux.return_value = (" ", "", "", {})
-        self.writer.generate.side_effect = [SPINE, "短稿", STORY]
-        self.isolated.return_value = review()
+        settings.STORY_STUDIO_MAX_WEB_SENDS = 2
+        self.writer.generate.side_effect = ["短稿", STORY]
         result = studio.run_story_studio("题目")
         self.assertTrue(result["ok"])
         self.assertEqual(result["story"], STORY)
-        self.assertEqual(result["studio_meta"]["web_sends"], 4)
+        self.assertEqual(result["studio_meta"]["web_sends"], 2)
+        self.assertTrue(result["studio_meta"]["polished"])
+        self.assertTrue(result["studio_meta"]["local_verified"])
+        self.assertEqual(result["studio_meta"]["execution_mode"], "web_light_single_session")
         self.assertFalse(result["studio_meta"]["review_available"])
         self.assertIsNone(result["studio_meta"]["total"])
         self.assertEqual(result["model_chain"]["model"], "网页模型")
         self.assertEqual([c.kwargs["reuse_session"] for c in self.writer.generate.call_args_list],
-                         [False, True, True])
-        self.isolated.assert_called_once()
-        self.assertIn("短稿", self.isolated.call_args.args[0])
+                         [False, True])
+        self.isolated.assert_not_called()
         self.api.assert_not_called()
 
     def test_web_disabling_hybrid_and_lower_send_budget(self):
@@ -368,25 +370,30 @@ class StudioExecution(unittest.TestCase):
         self.writer.generate.assert_called_once()
 
     def test_web_hybrid_aux_only_draft_and_polish_use_writer(self):
+        # v6.6 严格双路由隔离：网页路由即使历史 hybrid 开关为 True 也绝不调用 API
         config.LLM_MODE = "web"
-        self.writer.generate.side_effect = [STORY, REVISION]
-        result = self.run_api(SPINE, review(7), review(9))
+        settings.STORY_STUDIO_HYBRID_API_AUX = True
+        settings.STORY_STUDIO_MAX_WEB_SENDS = 2
+        self.writer.generate.side_effect = ["短稿", REVISION]
+        result = studio.run_story_studio("题目")
+        self.assertTrue(result["ok"])
         self.assertEqual(result["story"], REVISION)
         self.assertEqual(result["model_chain"]["channel"], "web")
         self.assertEqual(result["studio_meta"]["web_sends"], 2)
-        self.assertTrue(all(req.kwargs["api_key"] == "aux-key" for req in self.api.call_args_list))
+        self.api.assert_not_called()
         self.isolated.assert_not_called()
         self.assertEqual(self.writer.generate.call_count, 2)
 
     def test_web_keeps_winning_writer_snapshot(self):
         config.LLM_MODE = "web"
+        settings.STORY_STUDIO_MAX_WEB_SENDS = 2
         def generate(prompt, **_kwargs):
-            if "局部修订" in prompt:
+            if "精准修订" in prompt:
                 self.writer.observed_model_selection = {"model": "另一模型"}
                 return "极短"
             return STORY
         self.writer.generate.side_effect = generate
-        result = self.run_api(SPINE, review(need_polish=True), review())
+        result = studio.run_story_studio("题目")
         self.assertEqual(result["story"], STORY)
         self.assertEqual(result["model_chain"]["model"], "网页模型")
 
@@ -420,24 +427,29 @@ class StudioExecution(unittest.TestCase):
         self.writer.generate.assert_called_once()
 
     def test_web_expiry_during_isolated_review_keeps_the_draft(self):
+        # v6.6 单会话网页模式：若第 2 次修订阶段超时，保留已达标初稿且不触发第 3 次发送
         config.LLM_MODE = "web"
-        settings.STORY_STUDIO_HYBRID_API_AUX = False
+        settings.STORY_STUDIO_MAX_WEB_SENDS = 2
         now = [100.]
-        self.writer.generate.side_effect = [SPINE, STORY]
         finished = Mock()
 
-        def review_too_late(*_args):
-            now[0] += 481
-            browser_pool._check_cancel()
-            finished()
+        def gen_with_timeout(prompt, **_kwargs):
+            if "精准修订" in prompt:
+                now[0] += 481
+                browser_pool._check_cancel()
+                finished()
+                return REVISION
+            return "短稿" + STORY
 
-        self.isolated.side_effect = review_too_late
-        with patch.object(studio.time, "monotonic", side_effect=lambda: now[0]):
+        self.writer.generate.side_effect = gen_with_timeout
+        with patch.object(studio.time, "monotonic", side_effect=lambda: now[0]), \
+                patch.object(studio, "check_summary_opening", return_value={"flagged": True}):
             result = studio.run_story_studio("题目")
         self.assertTrue(result["ok"])
         finished.assert_not_called()
         self.assertFalse(result["studio_meta"]["review_available"])
-        self.assertEqual(result["studio_meta"]["web_sends"], 3)
+        self.assertEqual(result["studio_meta"]["web_sends"], 2)
+        self.isolated.assert_not_called()
 
     def test_cancellation_login_and_interaction_failures_are_never_swallowed(self):
         for error in (browser_pool.WorkflowCancelled, browser_pool.WebLoginRequired,
@@ -446,9 +458,7 @@ class StudioExecution(unittest.TestCase):
                 with self.subTest(error=error, stage=len(prefix)), self.assertRaises(error):
                     self.run_api(*prefix, error("停止"))
         config.LLM_MODE = "web"
-        settings.STORY_STUDIO_HYBRID_API_AUX = False
-        self.writer.generate.side_effect = [SPINE, STORY]
-        self.isolated.side_effect = browser_pool.WebLoginRequired("登录")
+        self.writer.generate.side_effect = browser_pool.WebLoginRequired("登录")
         with self.assertRaises(browser_pool.WebLoginRequired):
             studio.run_story_studio("题目")
 
@@ -531,10 +541,10 @@ class WorkflowBoundaries(unittest.TestCase):
         rows = [{"title": "题", "index": i} for i in range(3)]
         with self.assertLogs("workflows.workflow_batch", level="WARNING"), \
                 patch.object(self.workflow, "_run_one_story_quality") as run, \
-                patch("web_drivers.reset_driver", side_effect=[OSError(), None]) as reset:
+                patch("web_drivers.reset_driver", side_effect=[OSError(), None, None]) as reset:
             self.workflow._batch_generate_web_quality(rows)
         self.assertEqual(run.call_count, 3)
-        self.assertEqual(reset.call_args_list, [call(delete_session=True)] * 2)
+        self.assertEqual(reset.call_args_list, [call(delete_session=False)] * 3)
 
     def test_batch_rejections_never_enter_scoring_or_backup(self):
         rows = [dict(title=t, answer="参考", url=t) for t in ("拒稿", "主稿", "候补")]
@@ -573,54 +583,52 @@ class PostAuditHardeningV62Test(unittest.TestCase):
             self.assertIsNone(aux_w)
 
     def test_hybrid_first_web_draft_opens_fresh_session_and_aux_error_falls_back_to_web(self):
+        # v6.6 严格双路由隔离：网页模式绝不触发辅助 API 或并发审稿页，首次发送即开新会话
         with patch.multiple(config, LLM_MODE="web", LLM_API_KEY="main",
                             LLM_API_BASE_URL="https://api.deepseek.com",
                             LLM_API_MODEL="deepseek-v4-flash", LLM_API_EXTRA_BODY={}), \
                 patch.multiple(settings, STORY_DIVERSITY_LEDGER_ENABLE=False,
                                RECENT_NAMES_AVOID_ENABLE=False, STORY_QUALITY_GATE_ENABLE=True,
                                STORY_QUALITY_GATE_MODE="polish_and_shadow",
-                               STORY_STUDIO_MAX_POLISH_ROUNDS=0, STORY_STUDIO_MAX_WEB_SENDS=4,
+                               STORY_STUDIO_MAX_POLISH_ROUNDS=0, STORY_STUDIO_MAX_WEB_SENDS=2,
                                STORY_STUDIO_HYBRID_API_AUX=True), \
-                patch("llm_client.resolve_kb_llm_config", return_value=AUX), \
+                patch("llm_client.resolve_kb_llm_config",
+                      side_effect=AssertionError("网页路由绝不解析 API 配置")), \
                 patch("llm_client.call_llm_non_streaming",
-                      side_effect=[(SPINE, 0.1, None), (None, 0.1, "502 Bad Gateway")]) as api_mock, \
+                      side_effect=AssertionError("网页路由绝不调用 API")) as api_mock, \
                 patch("web_drivers.get_driver") as web_mock, \
-                patch("web_drivers.generate_isolated", return_value=review(9, 9, 9, 9)) as iso_mock:
+                patch("web_drivers.generate_isolated",
+                      side_effect=AssertionError("网页轻量化模式不开独立复核页")) as iso_mock:
             writer = web_mock.return_value
             writer.provider_name = "网页作者"
             writer.observed_model_selection = {"model": "网页模型"}
             writer.generate.return_value = STORY
             result = studio.run_story_studio("题目")
         self.assertTrue(result["ok"])
-        # P1 #3: First Web writer call in hybrid mode MUST start fresh (reuse_session=False)
         self.assertEqual(writer.generate.call_args_list[0].kwargs["reuse_session"], False)
-        # P1 #4: Broken hybrid aux API review falls back to isolated Web review
-        self.assertEqual(api_mock.call_count, 2)
-        iso_mock.assert_called_once()
-        self.assertEqual(result["studio_meta"]["total"], 36)
+        api_mock.assert_not_called()
+        iso_mock.assert_not_called()
+        self.assertEqual(result["studio_meta"]["web_sends"], 1)
 
     def test_web_ui_break_fails_over_to_primary_api_when_enabled(self):
+        # v6.6 严格双路由隔离：网页故障即使历史 WEB_FAILOVER_TO_API=True 也绝不偷走 API
         with patch.multiple(config, LLM_MODE="web", LLM_API_KEY="sk-primary",
                             LLM_API_BASE_URL="https://api.openai.com/v1",
                             LLM_API_MODEL="gpt-4o", LLM_API_MAX_TOKENS=8192,
                             LLM_API_EXTRA_BODY={}), \
                 patch.multiple(settings, STORY_DIVERSITY_LEDGER_ENABLE=False,
                                RECENT_NAMES_AVOID_ENABLE=False, STORY_QUALITY_GATE_ENABLE=False,
-                               STORY_STUDIO_MAX_POLISH_ROUNDS=0, STORY_STUDIO_MAX_WEB_SENDS=4,
+                               STORY_STUDIO_MAX_POLISH_ROUNDS=0, STORY_STUDIO_MAX_WEB_SENDS=2,
                                STORY_STUDIO_HYBRID_API_AUX=False, WEB_FAILOVER_TO_API=True), \
                 patch("llm_client.call_llm_non_streaming",
-                      return_value=(STORY, 0.1, None)) as api_mock, \
+                      side_effect=AssertionError("网页路由绝不回退 API")) as api_mock, \
                 patch("web_drivers.get_driver") as web_mock:
             writer = web_mock.return_value
             writer.provider_name = "网页作者"
-            writer.generate.side_effect = [SPINE, RuntimeError("找不到输入框，前端可能改版")]
+            writer.generate.side_effect = RuntimeError("找不到输入框，前端可能改版")
             result = studio.run_story_studio("题目")
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["story"], STORY)
-        api_mock.assert_called_once()
-        # Non-deepseek-v4 model respects LLM_API_MAX_TOKENS=8192 cap (P1 #9)
-        self.assertEqual(api_mock.call_args.kwargs["max_tokens"], 8192)
-        self.assertEqual(api_mock.call_args.kwargs["api_key"], "sk-primary")
+        self.assertFalse(result["ok"])
+        api_mock.assert_not_called()
 
     def test_studio_review_json_and_spine_headers_rejected_by_content_guard(self):
         from core.story_text import story_content_issues

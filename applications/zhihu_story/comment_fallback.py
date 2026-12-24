@@ -139,6 +139,9 @@ def compose(ask, story_title, story_text, avoid_texts=(), max_retry=2,
         except TypeError:               # 测试里的简单替身只接受一个参数
             raw = ask(prompt)
         except Exception as exc:        # noqa: BLE001 提问失败不该抛给调用方
+            from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
+            if isinstance(exc, (WebInteractionError, WorkflowCancelled)):
+                raise
             return {"ok": False, "comment": "", "issues": ["提问失败：%s" % exc]}
         first = False
         comment = extract_comment(raw)

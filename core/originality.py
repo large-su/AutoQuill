@@ -72,20 +72,57 @@ def _bigram_dice(a, b):
     return 2.0 * inter / (len(A) + len(B))
 
 
+def _squeeze_full(text):
+    """去标题语法与空白，返回完整字符流（供多窗口重合检测用）。"""
+    text = re.sub(r"^#{1,6}\s*.*$", "", text or "", flags=re.M)
+    return re.sub(r"\s+", "", text or "")
+
+
+def _window_slices(flat, cap=_CAP_CHARS):
+    """滑动重叠窗口覆盖全文（步长 cap//2），彻底消除超长稿件中段盲区。"""
+    n = len(flat)
+    if n <= cap:
+        return [flat]
+    step = max(cap // 2, 1)
+    starts = list(range(0, max(1, n - cap + 1), step))
+    last = n - cap
+    if starts[-1] != last:
+        starts.append(last)
+    return [flat[s:s + cap] for s in starts]
+
+
 def local_signals(new_text, ref_text):
-    """本地相似度信号（不依赖 LLM，可离线判定）。"""
-    new_flat = _squeeze(new_text)
-    ref_flat = _squeeze(ref_text)
+    """本地相似度信号（不依赖 LLM，覆盖开头/中段/末段多窗口）。"""
+    new_full = _squeeze_full(new_text)
+    ref_full = _squeeze_full(ref_text)
+    new_flat = new_full[:_CAP_CHARS]
+    ref_flat = ref_full[:_CAP_CHARS]
+
     lcs_len = _longest_common_substring_len(new_flat, ref_flat)
-    # 占比按「较短者」计：短回答整段照搬长参考时也应收紧拦截
     lcs_ratio = lcs_len / max(min(len(new_flat), len(ref_flat)), 1)
     dice = _bigram_dice(new_flat, ref_flat)
+
+    # 长篇补扫中段与末段窗口，取各窗口重合最严值，防止中段/尾部整段复用漏检
+    if len(new_full) > _CAP_CHARS or len(ref_full) > _CAP_CHARS:
+        for nw in _window_slices(new_full):
+            for rw in _window_slices(ref_full):
+                if nw == new_flat and rw == ref_flat:
+                    continue
+                w_lcs = _longest_common_substring_len(nw, rw)
+                w_ratio = w_lcs / max(min(len(nw), len(rw)), 1)
+                w_dice = _bigram_dice(nw, rw)
+                if w_lcs > lcs_len:
+                    lcs_len = w_lcs
+                if w_ratio > lcs_ratio:
+                    lcs_ratio = w_ratio
+                if w_dice > dice:
+                    dice = w_dice
 
     ref_sents = _sentences(ref_text)
     sent_dup = 0
     if ref_sents:
         for s in ref_sents:
-            if s in new_text or s in new_flat:
+            if s in new_text or s in new_full:
                 sent_dup += 1
         sent_dup_ratio = sent_dup / len(ref_sents)
     else:
@@ -96,8 +133,8 @@ def local_signals(new_text, ref_text):
         "lcs_ratio": round(lcs_ratio, 4),
         "bigram_dice": round(dice, 4),
         "sent_dup_ratio": round(sent_dup_ratio, 4),
-        "new_chars": len(new_flat),
-        "ref_chars": len(ref_flat),
+        "new_chars": len(new_full),
+        "ref_chars": len(ref_full),
     }
 
 
@@ -227,7 +264,8 @@ def _llm_audit(question_title, new_text, ref_text):
     失败/不可用返回 None，调用方回退本地信号（不阻断流程）。
     """
     from applications.zhihu_story.prompts import ORIGINALITY_AUDIT_PROMPT
-    from config import LLM_MODE
+    from core.llm_route import current_route
+    route = current_route()
 
     prompt = (ORIGINALITY_AUDIT_PROMPT
               + f"\n\n### 知乎问题\n{(question_title or '')[:200]}\n"
@@ -235,7 +273,7 @@ def _llm_audit(question_title, new_text, ref_text):
               + f"\n### 参考高赞回答\n{(ref_text or '')[:3000]}\n")
 
     reply = None
-    if LLM_MODE == "api":
+    if route == "api":
         from llm_client import call_llm_non_streaming, resolve_kb_llm_config
         api_key, base_url, model, extra_body = resolve_kb_llm_config()
         if not api_key:
@@ -302,7 +340,18 @@ def audit_originality(question_title, new_text, ref_text, enable_llm=True):
 
     llm_detail = None
     llm_verdict = None
-    if enable_llm:
+    effective_enable_llm = bool(enable_llm)
+    if effective_enable_llm:
+        try:
+            from core.llm_route import current_route
+            from config.story import WEB_ORIGINALITY_MODE
+            if (current_route() == "web"
+                    and str(WEB_ORIGINALITY_MODE or "local").strip().lower() == "local"):
+                effective_enable_llm = False
+                log.info("原创审核（Web 模式纯本地多窗口检测，0 次额外网页调用）")
+        except Exception:
+            pass
+    if effective_enable_llm and not local_reasons:
         llm_detail = _llm_audit(question_title, new_text, ref_text)
         if llm_detail:
             llm_verdict = str(llm_detail.get("verdict") or "").strip().lower()

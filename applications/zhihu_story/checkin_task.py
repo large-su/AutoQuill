@@ -115,6 +115,9 @@ def run_interaction(browser, question_url, ctx=None, state=None, now=None,
                     '当天已评论' if not checkin.needs(checkin.load_state(now=now), 'comment')
                     else '评论仍未达成，尝试已读到的参考故事'))
         except Exception as exc:                      # noqa: BLE001
+            from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
+            if isinstance(exc, (WebInteractionError, WorkflowCancelled)):
+                raise
             _say(progress, '自有故事评论检查失败（稍后可重试）：%s' % exc)
         state = checkin.load_state(now=now)
         # 评论管理页/打卡页导航会离开参考故事。成功回复也必须回到原页再做互动。
@@ -316,10 +319,6 @@ def _default_ask(browser):
         if driver is None:
             return
         try:
-            driver.delete_current_session()
-        except Exception:                           # noqa: BLE001
-            pass
-        try:
             driver.close_session()
         except Exception:                           # noqa: BLE001
             pass
@@ -327,8 +326,8 @@ def _default_ask(browser):
 
     def ask(prompt, reuse_session=True):
         from applications.zhihu_story import reply_task
-        from config import LLM_MODE
-        if LLM_MODE != 'api' and holder['driver'] is None:
+        from core.llm_route import current_route
+        if current_route() != 'api' and holder['driver'] is None:
             from web_drivers import create_driver
             holder['driver'] = create_driver()
         return reply_task.ask_llm(prompt, driver=holder['driver'],

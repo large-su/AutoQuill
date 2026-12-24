@@ -105,14 +105,21 @@ def _web_llm_logged_in_cached(driver=None):
         try:
             ok = _web_llm_logged_in_for(key)
         except Exception as exc:
-            from web_drivers.browser_pool import WebAccountRestricted
+            from web_drivers.browser_pool import (
+                WebAccountRestricted, WebLoginCheckError, WebRateLimited,
+            )
             if isinstance(exc, WebAccountRestricted):
                 from web_drivers import account_status
                 account_status.remember_status(key, "restricted", str(exc))
                 _web_llm_cache[key] = {"ts": time.time(), "ok": False}
                 _web_llm_check_errors.pop(key, None)
                 return False
-            from web_drivers.browser_pool import WebLoginCheckError
+            if isinstance(exc, WebRateLimited):
+                from web_drivers import account_status
+                account_status.remember_status(key, "rate_limited", str(exc))
+                _web_llm_cache[key] = {"ts": time.time(), "ok": False}
+                _web_llm_check_errors.pop(key, None)
+                return False
             if not isinstance(exc, WebLoginCheckError):
                 raise
             _web_llm_check_errors[key] = {"ts": time.time()}
@@ -136,10 +143,10 @@ def _web_llm_logged_in_for(driver):
         return bool(mod.web_llm_logged_in())
     except Exception as exc:
         from web_drivers.browser_pool import (
-            WebLoginCheckError, WebAccountRestricted, WorkflowCancelled,
+            WebLoginCheckError, WebAccountRestricted, WebRateLimited, WorkflowCancelled,
         )
         if isinstance(exc, (WebLoginCheckError, WebAccountRestricted,
-                            WorkflowCancelled)):
+                            WebRateLimited, WorkflowCancelled)):
             raise
         raise WebLoginCheckError("网页登录状态暂时无法检测，请稍后重试。") from exc
 
@@ -179,12 +186,19 @@ def api_setup_status():
     """
     from applications.zhihu_story.browser_adapter import (
         EDGE_PATH, STORAGE_STATE_PATH)
-    from config import WEB_DRIVER_NAME
+    from config import LLM_MODE, WEB_DRIVER_NAME
     llm_configured = _llm_configured()
     edge_ok = bool(EDGE_PATH)
     zhihu_logged_in = os.path.exists(STORAGE_STATE_PATH)
-    web_ok = _web_llm_logged_in_cached() if edge_ok else False
-    web_check_error = _web_llm_check_error() if edge_ok else None
+    # v6.6 双路由隔离：API 模式下不触发网页版大模型浏览器探活，仅读取已有内存缓存
+    if LLM_MODE == "api":
+        with _web_llm_cache_lock:
+            cached = _web_llm_cache.get(WEB_DRIVER_NAME)
+        web_ok = bool(cached.get("ok")) if cached else False
+        web_check_error = None
+    else:
+        web_ok = _web_llm_logged_in_cached() if edge_ok else False
+        web_check_error = _web_llm_check_error() if edge_ok else None
     account_status = _web_account_status_for(WEB_DRIVER_NAME)
     from config import WEB_DRIVERS
     web_accounts = [_web_account_status_for(name) for name in sorted(WEB_DRIVERS)]
@@ -255,10 +269,12 @@ def api_setup_test_api():
     from config import LLM_API_BASE_URL
     if not LLM_API_BASE_URL:
         raise HTTPException(400, "缺少 baseUrl（服务商配置不完整）")
+    from core.llm_route import allow_explicit_api_probe
     from llm_client import call_llm_non_streaming
-    content, _elapsed, error = call_llm_non_streaming(
-        "请回复：连接成功", max_tokens=100, timeout=30,
-        report_usage=False)
+    with allow_explicit_api_probe():
+        content, _elapsed, error = call_llm_non_streaming(
+            "请回复：连接成功", max_tokens=100, timeout=30,
+            report_usage=False)
     if error:
         return {"ok": False, "detail": error}
     return {"ok": True, "detail": f"连接成功：{content[:60]}"}

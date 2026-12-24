@@ -469,7 +469,8 @@ def _call_profile_llm(prompt, max_tokens=20000):
     注意：DeepSeek v4 系列是推理模型，思维链（reasoning_content）会先
     消耗输出预算，故 max_tokens 需远大于产出文本量，否则 content 为空。
     """
-    from config import LLM_MODE
+    from core.llm_route import current_route
+    route = current_route()
     try:
         for attempt in (1, 2):
             reply = _call_profile_llm_once(prompt, max_tokens)
@@ -484,37 +485,35 @@ def _call_profile_llm(prompt, max_tokens=20000):
             time.sleep(2)
         return None
     finally:
-        if LLM_MODE == "web":
+        if route == "web":
             try:
                 from web_drivers import reset_driver
-                reset_driver(delete_session=True)
+                reset_driver(delete_session=False)
             except Exception as exc:
-                log.warning("author_profiler: 清理网页会话失败：%s", exc)
+                log.warning("author_profiler: 关闭网页会话失败：%s", exc)
 
 
 def _call_profile_llm_once(prompt, max_tokens):
     """单次剖析：API 通道流式 / Web 通道网页版驱动。返回原始文本或 None。"""
-    from config import LLM_MODE
-    if LLM_MODE == "web":
+    from core.llm_route import current_route
+    if current_route() == "web":
         return _call_profile_llm_web(prompt)
     return _call_profile_llm_api(prompt, max_tokens)
 
 
 def _resolve_profile_llm_config():
-    """剖析用 LLM 配置：KB 专属配置优先，回退根 config（与 kb_manager 同语义）。"""
-    from config import LLM_API_KEY, LLM_API_BASE_URL, LLM_API_MODEL
-    from config import KB_LLM_API_KEY as _kb_key
-    from config import KB_LLM_BASE_URL as _kb_url
-    from config import KB_LLM_MODEL as _kb_model
-    return (_kb_key or LLM_API_KEY, _kb_url or LLM_API_BASE_URL,
-            _kb_model or LLM_API_MODEL)
+    """剖析用 LLM 配置：复用原子化 KB 配置解析，绝不跨服务商混拼凭据。"""
+    from llm_client import resolve_kb_llm_config
+    return resolve_kb_llm_config()
 
 
 def _call_profile_llm_api(prompt, max_tokens):
     """API 通道剖析（流式）：思维链心跳由 llm_client 统一输出，正文输出
     按累计 2000 字符打心跳，前端进度条全程可见（不再静默数分钟）。"""
     from llm_client import _call_llm_streaming
-    api_key, base_url, model = _resolve_profile_llm_config()
+    cfg = _resolve_profile_llm_config()
+    api_key, base_url, model = cfg[:3]
+    extra_body = cfg[3] if len(cfg) > 3 else None
     if not api_key or api_key == "密":
         log.error("author_profiler: API Key 未配置（剖析依赖生成通道配置）")
         return None
@@ -532,6 +531,7 @@ def _call_profile_llm_api(prompt, max_tokens):
     full_content, _elapsed, error = _call_llm_streaming(
         prompt, max_tokens=max_tokens, temperature=0.3,
         api_key=api_key, base_url=base_url, model=model,
+        extra_body=extra_body,
         on_chunk=_on_chunk, label="剖析",
     )
     if error:

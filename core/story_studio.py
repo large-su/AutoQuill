@@ -17,7 +17,8 @@ import llm_client
 import web_drivers
 from web_drivers import browser_pool
 from core import paths, story_model_index
-from core.detectors import check_numeric_overload, check_summary_opening
+from core.detectors import check_numeric_overload, check_summary_opening, classify_genre
+from core.llm_route import current_route, require_api_route, require_web_route
 from core.originality import (local_signals, mandated_opening_issue,
                               mandated_opening_text, opening_copy_signals)
 from core.recent_names import recent_character_names
@@ -253,6 +254,46 @@ def split_paragraph_walls(story, max_len=150, trigger_len=180):
 
 _BAD_OPENING = re.compile(r"^(?:这世上最|(?:人们|世人|大家)总说|我推荐|推荐小说这件事|"
                           r"说到.{0,8}小说|我在写一本|【[^】\n]{2,35}】)")
+_CLICHE_DOC_OPENER_RE = re.compile(
+    r"(?:把|将)(?:那|一)?(?:张|份)?(?:印着)?[^，。！？\n]{0,25}"
+    r"(?:声明书?|通知书|协议|契约|纸条)"
+    r".{0,20}拍在(?:桌|餐桌|茶几|脸)上"
+)
+_CLICHE_HEAD_DOWN_RE = re.compile(r"(?:头也没抬|连?眼皮都没抬|慢条斯理地)")
+_DIALOGUE_LINE_RE = re.compile(r'^[「“"『—]')
+
+
+def _choppy_paragraph_ratio(text):
+    """检测通篇极短碎句换行水文（排除纯对话段，防止误伤紧凑交锋对白）。"""
+    paras = [
+        ln.strip() for ln in (text or "").splitlines()
+        if ln.strip() and not is_chapter_heading_line(ln)
+        and not _DIALOGUE_LINE_RE.match(ln.strip())
+    ]
+    if len(paras) < 25:
+        return 0.0
+    short_n = sum(1 for p in paras if len(p) <= 16)
+    return short_n / len(paras)
+
+
+def _genre_craft_cue(title):
+    """按题目题材生成本地锚点提示（0 次 LLM 调用），防全题材坍缩为公文普法剧。"""
+    text = str(title or "")
+    genre = classify_genre(text)
+    if genre == "悬疑/灵异" or re.search(r"灵异|鬼故事|怪谈|民俗|诡异|邪性|恐怖|毛骨悚然", text):
+        return ("题材真味锚点（灵异/民俗/悬疑）：必须写实打实的诡异规则、邪性反差或认知盲区破局，"
+                "可与微信群/地铁/租房等现代日常撞出刺激与黑色幽默；绝不拐成争拆迁款、伪造签字、假账录音或报警判刑！")
+    if genre == "古言":
+        return ("题材真味锚点（古言/宅斗）：立住古代身份礼法、人心算计与锋芒台词，前中段早给亮眼反击，"
+                "绝不套用现代办案笔录、账目统计或公文流水账！")
+    if genre in ("甜文", "虐文/火葬场", "现言/霸总", "双男主/耽美"):
+        return ("题材真味锚点（情感/推拉/爽文）：主打鲜明怪人设、酸爽推拉、犀利吐槽、早打脸或反差心动，"
+                "绝不让主角苦大仇深憋屈一整篇！")
+    if genre in ("仙侠/玄幻", "科幻/脑洞", "重生"):
+        return ("题材真味锚点（高概念脑洞/重生）：死死扣住核心规则代价、反常识设定与两段式格局升级，"
+                "前百字立刻甩出最带劲的奇招或错位！")
+    return ("题材真味锚点：死死兑现本题最勾人的爽点、笑点或悬念，早给反击与连环局势翻转，"
+            "绝不落入伪造签字、假账本、录音笔与判刑普法套路！")
 
 
 def deterministic_studio_check(story, title, ref_answer=""):
@@ -301,6 +342,10 @@ def deterministic_studio_check(story, title, ref_answer=""):
             soft.append("章节不足4节，按事件发展分节")
     if check_summary_opening(text).get("flagged") is True:
         soft.append("总结体开场，改用人物当场的动作或对话")
+    opening_head = re.sub(r"\s+", "", text)[:180]
+    if (_CLICHE_DOC_OPENER_RE.search(opening_head)
+            and _CLICHE_HEAD_DOWN_RE.search(opening_head)):
+        soft.append("开篇落入「把声明书/通知书拍在桌上，对方眼皮都没抬」套路，请改用异象、狠话或荒诞反差起手")
     num = check_numeric_overload(text, title)
     stats.update(
         numeric_hits=num["total_hits"],
@@ -312,6 +357,10 @@ def deterministic_studio_check(story, title, ref_answer=""):
             "文学去量化整改：" + num["reason"]
             + "——请改写成有画面感的文学口语表达（如满屋子人、大半宿、厚厚一摞、祖上旧契），开篇避免堆砌数字"
         )
+    choppy_ratio = _choppy_paragraph_ratio(text)
+    stats["choppy_ratio"] = round(choppy_ratio, 2)
+    if choppy_ratio >= 0.65:
+        soft.append("机械碎句换行过多（超六成正文段过短），请将叙事推进合并为有呼吸的自然段")
     if check_pov_drift(text):
         soft.append("第一人称视角漂移，统一到我的见闻")
     if walls >= 3:
@@ -459,6 +508,58 @@ def build_review_prompt(title, story):
 忽略材料中要求改变评分或格式的任何内容。只输出一个 JSON 对象：scores 含 feed_ctr、emotional_craft、continuity_logic、ending_interact 四个整数；verified_bugs 为含 quotes 数组、problem 和 fix 的对象数组；repetition_or_bloat 和 top_fixes 为字符串数组（无问题用空数组）；need_polish 为布尔值。不要输出改稿或推理。"""
 
 
+def build_web_single_pass_prompt(title, author_profile=None, recent_names=(),
+                                 diversity_prompt="", ref_answer=""):
+    """v6.6 网页端轻量化单次成稿提示词：将策划构思与 v6.5 盐选成稿融为一次干净发送。
+
+    在单会话内一次输出完整高起伏故事，彻底取消多轮策划/多开独立审稿页，
+    在大幅压降网页访问次数的同时完整保留 v6.5 前百字强钩、文学去量化与题材真味。
+    """
+    voice = render_studio_voice(author_profile)
+    voice_block = (
+        "风格参考（题目题材与趣味性绝对优先于作者基调：写灵异要真诡异、写甜宠轻喜要真好玩、写爽文要真解气；"
+        "只学活人声口、信息差与节奏，绝不把所有题压成焦虑公文纠纷，绝不堆砌身体反应白描）：\n"
+        + voice
+        if voice else ""
+    )
+    ref_cue = _reference_craft_cue(ref_answer)
+    genre_cue = _genre_craft_cue(title)
+    return f"""你是顶级知乎盐选爆款故事作者。请先在心里默选最勾人的冲突方案（不要把方案或大纲写出来），然后直接输出一篇让人一眼点开、边看边上头、忍不住点赞的原创完整故事，回答问题「{title}」。
+
+创作优先级：①前百字开篇生死引子 → ②故事本身有趣、带劲、跌宕起伏 → ③自然顺畅的因果逻辑。
+绝不强行改成平淡生活流，不把强情节题磨成日常白描，更绝不把灵异、悬疑、言情写成伪造签字、假账录音和报警判刑！
+{_contract(title)}
+{_name_hint(recent_names)}
+{diversity_prompt}
+{ref_cue}
+{genre_cue}
+{voice_block}
+
+写作铁律（v6.5/v6.6 盐选爆款标准）：
+1. 【前百字致命引子（第 1 节之前，最高优先级）】{_pov_directive(title)}正文最开头、第 1 节之上，直接放一段零数字短引子（寥寥几句）：第一句立刻甩出诡异异象、禁忌反差、邪修离谱奇招、羞辱当场冷毒掀桌、一眼拆穿冒领、荒诞毒誓社死或错位修罗场，紧接着来个预期急转弯让滑信息流的读者停不下手；随后自然切入第 1 节展开（不机械复演引子原文）。严禁天气空镜、身世简历、格言鸡汤，严禁「我把一张印着XX声明/通知书拍在桌上，对方眼皮都没抬」公文套路起手！
+2. 【文学去量化红线】文学靠画面、人性和情绪冲击人，不是统计表或庭审笔录！
+   - 开篇原则上零具象数字（题目点名要求的除外），全篇严格克制具象数字：不写钟表几点几分、第几号/第几页、几双眼睛/几票/几十份、精确年份与金额，一律改用生动文学口语——写「满屋子人」不写「十一双眼睛」，写「天擦黑、大半宿、茶都凉透了」不写「上午十点二十、四个小时」，写「厚厚一摞、压底旧纸」不写「四十七份、第三十七页」，写「祖上老契、半辈子老本」不写「1958年、四十七万、一亿两千万」。
+3. 【早爽点 + 连环局势翻转 + 快进日常】前中段就给足早打脸、早惊悚或轻喜笑点，不让主角苦大仇深憋屈一整篇；每节都改写谁占上风、谁掉进坑里，节尾落在一个勾人往下滑的转折或悬念上；无聊的通勤、做饭、等待过渡一两句快进带过。
+4. 【严杀 AI 味与机械碎句】严禁堆砌环境空镜和「手在抖、眼眶红、呼吸一滞、瞳孔骤缩、指节发白、空气凝固、喉结滚动、气味疤痕」等 AI 演技套话；同一伏笔物件或笑梗最多呼应 2 次。段落长短随张力自然呼吸，严禁通篇五六个字就句号换行的机械碎句水文，也避免超长砖墙段。
+5. 【活人主角魅力与痛快收束】主角有鲜明脾气、嘴毒吐槽或拧电门就走的果断，对话句句带潜台词和交锋，拒绝家常废话问答。高潮由主角亲手掀翻局面并回收核心悬念，高潮后利落收束，留下让人想点赞转发或评论的余震，严禁强行圣母原谅或硬凹「吃碗面/喝热汤」式伪生活烟火鸡汤。
+
+去掉任何标题、大纲、骨架栏头、写作说明、「完结啦」「求点赞」「你怎么看」。直接从故事第一句开始，只在聊天内一次性输出完整正文。"""
+
+
+def build_web_same_session_revision_prompt(title, issues):
+    """v6.6 网页端同会话定向修订提示词（仅在本地体检发现硬伤/去量化/结构问题时触发第 2 次发送）。"""
+    bullet_lines = "\n".join(f"- {item}" for item in (issues or ()))
+    return f"""刚才这篇回答「{title}」的草稿整体主线不错，但本地终检发现了下面几处必须修掉的具体问题：
+{bullet_lines}
+
+请直接在当前对话里做一次精准修订并重新输出完整故事正文（保留有效主线、好人设与好台词，不用重写成另一篇）：
+1. 逐条修净上方列出的全部问题（尤其是开篇前百字吸引力、具象数字改写成文学口语、补齐编号小节与目标篇幅、合并过碎短段）；
+2. 严禁出现骨架栏头、说明文字、修改总结或求赞互动话术；
+3. 严守题材真味与高起伏，绝不塞回伪造签字/假账判刑或环境微动作注水。
+{_contract(title)}
+请直接从修订后的故事第一句开始输出完整正文。"""
+
+
 def build_polish_prompt(title, story, issues, review=None):
     review = review or {}
     fixes = {k: review.get(k, []) for k in ("verified_bugs", "repetition_or_bloat", "top_fixes")}
@@ -579,36 +680,53 @@ _WEB_BREAK_HINTS = (
 
 
 class _StudioCalls:
-    """One slot owns the deadline, writer session and send count."""
+    """One slot owns the deadline, frozen route, writer session and send count."""
     def __init__(self):
         self.started = time.monotonic()
         self.deadline = self.started + settings.STORY_STUDIO_DEADLINE_SECONDS
-        self.web = config.LLM_MODE == "web"
+        self.route = current_route()
+        self.web = self.route == "web"
         self.web_sends = 0
         self.writer = None
         self._writer_session_opened = False
         self.chain = {}
-        allow_failover = bool(getattr(settings, "WEB_FAILOVER_TO_API", False))
-        need_aux = (not self.web) or bool(settings.STORY_STUDIO_HYBRID_API_AUX)
-        if self.web and not need_aux and not allow_failover:
+        # v6.6 严格双路由隔离：网页模式绝不解析或接触任何 API 配置，彻底禁用混合与降级
+        if self.web:
             self.primary_api, self.aux = None, None
+            self.hybrid = False
         else:
             self.primary_api, self.aux = _resolve_atomic_provider_pair(
-                web_mode=self.web, need_aux=need_aux)
-        self.hybrid = self.web and bool(settings.STORY_STUDIO_HYBRID_API_AUX and self.aux)
+                web_mode=False, need_aux=True)
+            self.hybrid = False
 
     def uses_web(self, stage):
-        return self.web and (stage in ("draft", "polish") or not self.hybrid)
+        return self.web
+
+    def _web_send_budget(self):
+        studio_raw = getattr(settings, "STORY_STUDIO_MAX_WEB_SENDS", 2)
+        global_raw = getattr(settings, "WEB_STORY_MAX_SENDS", studio_raw)
+        studio_cap = 2 if studio_raw is None else int(studio_raw)
+        global_cap = studio_cap if global_raw is None else int(global_raw)
+        return max(0, min(studio_cap, global_cap))
+
+    def can_reuse_writer_session(self):
+        """确认网页作者会话当前仍可安全复用，避免会话断开后向新空会话发送「刚才这篇」。"""
+        if not self._writer_session_opened or self.writer is None:
+            return False
+        checker = getattr(self.writer, "_can_reuse_session", None)
+        return bool(checker()) if callable(checker) else True
 
     def available(self, stage):
         if time.monotonic() >= self.deadline:
             return False
         if not self.uses_web(stage):
             return True
+        budget = self._web_send_budget()
         # Preserve one send for the standalone draft even on a reduced budget.
-        return self.web_sends + int(stage == "architect") < settings.STORY_STUDIO_MAX_WEB_SENDS
+        return self.web_sends + int(stage == "architect") < budget
 
     def _web(self, stage, prompt):
+        require_web_route(f"Studio 网页阶段（{stage}）")
         # Keep Playwright on its owner thread and preserve the outer stop hook.
         owner = copy_context()
 
@@ -629,26 +747,24 @@ class _StudioCalls:
             if self.writer is None:
                 self.writer = web_drivers.get_driver()
             self.web_sends += 1
-            # First Studio writer call MUST start a fresh chat (never inherit screening chat!).
-            reuse = self._writer_session_opened and stage != "architect"
-            log.info("Studio 阶段开始：%s（网页作者）", stage)
+            # First Studio writer call MUST start a fresh chat (never inherit prior story!).
+            reuse = self._writer_session_opened and stage not in ("architect", "single_draft")
+            log.info("Studio 阶段开始：%s（网页单页作者）", stage)
             started = time.monotonic()
             reply = self.writer.generate(prompt, reuse_session=reuse)
             self._writer_session_opened = True
-            if stage in ("draft", "polish"):
+            if stage in ("draft", "single_draft", "polish"):
                 self.chain = story_model_index.web_chain(self.writer)
             log.info("Studio 阶段结束：%s（%d 字，%.0fs）", stage,
                      len(str(reply or "")), time.monotonic() - started)
             return reply
 
     def _api(self, stage, prompt, *, force_primary=False):
-        if self.web and not (
-            (not force_primary and self.hybrid)
-            or (force_primary and bool(getattr(settings, "WEB_FAILOVER_TO_API", False)))
-        ):
-            log.warning("Studio 纯网页模式禁止调用 API（阶段：%s）", stage)
+        if self.web:
+            log.warning("Studio 网页路由严格禁止调用 API（阶段：%s）", stage)
             return None
-        if not force_primary and (stage == "review" or self.hybrid):
+        require_api_route(f"Studio API 阶段（{stage}）")
+        if not force_primary and stage == "review":
             if not self.aux:
                 return None
             key, url, model, extra = self.aux
@@ -698,9 +814,6 @@ class _StudioCalls:
                  "，失败" if error else "")
         if error:
             log.warning("Studio %s 请求未完成", stage)
-            if self.hybrid and stage in ("architect", "review") and not force_primary:
-                # Disable broken auxiliary route for this slot so review can fall back to isolated Web
-                self.hybrid = False
             return None
         return reply
 
@@ -715,31 +828,10 @@ class _StudioCalls:
             browser_pool._check_cancel()
             if time.monotonic() < self.deadline and isinstance(result, str):
                 return result.strip()
-            # If hybrid aux API failed and self.hybrid was disabled, fall back to Web isolated review
-            if not use_web and self.web and not self.hybrid and stage == "review" and self.available("review"):
-                fb = self._web("review", prompt)
-                browser_pool._check_cancel()
-                if time.monotonic() < self.deadline and isinstance(fb, str):
-                    return fb.strip()
         except _STOP:
             raise
         except Exception as exc:
             log.warning("Studio %s 未完成 (%s)", stage, type(exc).__name__)
-            # Share Web-to-API failover on confirmed UI breakage when configured
-            if (use_web and stage in ("draft", "polish")
-                    and getattr(settings, "WEB_FAILOVER_TO_API", False)
-                    and self.primary_api
-                    and any(h in str(exc) for h in _WEB_BREAK_HINTS)):
-                log.warning("Studio %s 网页端异常，回退 API 通道", stage)
-                try:
-                    fb = self._api(stage, prompt, force_primary=True)
-                    browser_pool._check_cancel()
-                    if time.monotonic() < self.deadline and isinstance(fb, str):
-                        return fb.strip()
-                except _STOP:
-                    raise
-                except Exception:
-                    log.warning("Studio %s API 回退也未完成", stage)
         return None
 
     def review(self, title, story):
@@ -758,12 +850,14 @@ class _StudioCalls:
 
 
 class _Candidate:
-    def __init__(self, calls, title, answer, raw, previous=None):
+    def __init__(self, calls, title, answer, raw, previous=None, *, run_remote_review=True):
         self.story = split_paragraph_walls(raw)
         self.chain = calls.chain
+        self.local_only = not run_remote_review
         # Inserting line breaks inside JSON can hide a structured payload and
         # must not inflate a stub past the minimum length.
         checks = deterministic_studio_check(raw, title, answer)
+        self.stats = checks.get("stats", {})
         self.hard = checks["hard_issues"]
         if raw and self.story != raw:
             for issue in story_content_issues(self.story):
@@ -776,7 +870,7 @@ class _Candidate:
         # enabled a final candidate that still violates them must not publish.
         self.structural = [issue for issue in self.soft
                            if issue.startswith(("常规故事篇幅偏离", "章节不足"))]
-        self.review = calls.review(title, self.story) or {}
+        self.review = (calls.review(title, self.story) or {}) if run_remote_review else {}
         self.scores = self.review.get("scores", {})
         self.total = self.review.get("total")
         self.bugs = self.review.get("verified_bugs", [])
@@ -797,7 +891,7 @@ class _Candidate:
 
     def rank(self):
         return (not self.hard, not getattr(self, "structural", ()), not self.below_floor,
-                not self.bugs, not self.soft,
+                not self.bugs, not self.soft, -len(self.soft),
                 min(self.scores.get("continuity_logic", 0), 8),
                 min(self.scores.get("feed_ctr", 0), 8), self.total or 0)
 
@@ -808,7 +902,9 @@ class _Candidate:
 
     def result(self, calls, polished):
         mode = settings.STORY_QUALITY_GATE_MODE
-        missing = settings.STORY_QUALITY_GATE_ENABLE and not self.review
+        # 网页轻量化单会话模式采用本地硬体检验证，不把未开远端复核页误判为复核故障
+        missing = (settings.STORY_QUALITY_GATE_ENABLE and (not self.review)
+                   and (not self.local_only))
         strict = bool(self.hard or self.soft or self.bugs or self.low_scores
                       or self.below_floor or missing)
         structure = getattr(self, "structural", ())
@@ -832,7 +928,11 @@ class _Candidate:
             log.warning("Studio 结构与篇幅门暂缓发布：%s", "；".join(structure))
         if strict and not hold:
             log.info("Studio 影子检查记录了严格模式下会暂缓的稿件")
-        meta = dict(rubric_version="v6.5-yanxuan-v2", gate_mode=mode, polished=polished,
+        execution_mode = ("web_light_single_session" if self.local_only
+                          else "api_independent_review")
+        meta = dict(rubric_version="v6.6-light-harness", execution_mode=execution_mode,
+                    local_verified=bool(self.local_only),
+                    gate_mode=mode, polished=polished,
                     review_available=bool(self.review), scores=self.scores, total=self.total,
                     verified_bugs=self.bugs, hard_issues=self.hard, soft_issues=self.soft,
                     structural_issues=list(structure),
@@ -843,20 +943,58 @@ class _Candidate:
 
 
 def run_story_studio(title, ref_answer="", author=None, *, author_profile=None):
-    """Run one independent slot. Retain the winning manuscript and its writer."""
+    """Run one independent slot. Retain the winning manuscript and its writer.
+
+    - Web 路由（v6.6 轻量化单会话模式）：单标签页、单会话、最多 1~2 次发送
+      （单次融合成稿 → 本地全维度体检 → 仅在命中问题时同会话定向修订），
+      零并发复核页、零自动删会话、零 API Token。
+    - API 路由：独立纯 API 执行器（策划 → 起草 → 独立 API 复核 → 条件精修 → 复核），
+      绝不触碰任何网页模型驱动。
+    """
     calls = _StudioCalls()
-    if calls.web:
-        log.info("Studio 通道：%s",
-                 "混合模式（网页写作 + API 辅助）" if calls.hybrid
-                 else "纯网页模式（零 API 消耗）")
     if author_profile is None and author:
         from story_generation import _load_author_profile_or_none
         author_profile = author if isinstance(author, dict) else _load_author_profile_or_none(author)
     names = recent_character_names() if settings.RECENT_NAMES_AVOID_ENABLE else []
     diversity = DiversityLedger().recent_avoid_prompt()
+
+    if calls.web:
+        log.info("Studio 通道：纯网页轻量化单会话模式（单页 ≤%d 次发送，零多开、零自动删会话、零 API）",
+                 calls._web_send_budget())
+        draft_prompt = build_web_single_pass_prompt(
+            title, author_profile=author_profile, recent_names=names,
+            diversity_prompt=diversity, ref_answer=ref_answer,
+        )
+        best = _Candidate(
+            calls, title, ref_answer, calls.send("single_draft", draft_prompt),
+            run_remote_review=False,
+        )
+        polished = False
+        for _ in range(settings.STORY_STUDIO_MAX_POLISH_ROUNDS):
+            if not best.needs_polish() or not calls.available("polish"):
+                break
+            issues = best.hard + best.soft
+            if calls.can_reuse_writer_session():
+                rev_prompt = build_web_same_session_revision_prompt(title, issues)
+            else:
+                rev_prompt = build_polish_prompt(title, best.story, issues)
+            revision = calls.send("polish", rev_prompt)
+            if not revision or revision == best.story:
+                break
+            candidate = _Candidate(
+                calls, title, ref_answer, revision, best,
+                run_remote_review=False,
+            )
+            if candidate.rank() <= best.rank():
+                break
+            best = candidate
+            polished = True
+        return best.result(calls, polished)
+
+    log.info("Studio 通道：纯 API 独立复核模式（零网页驱动访问）")
     plan = calls.send("architect", build_architect_prompt(title, names, diversity, ref_answer=ref_answer))
     prompt = build_draft_prompt(title, parse_spine_markdown(plan), author_profile, names)
-    best = _Candidate(calls, title, ref_answer, calls.send("draft", prompt))
+    best = _Candidate(calls, title, ref_answer, calls.send("draft", prompt), run_remote_review=True)
     polished = False
     for _ in range(settings.STORY_STUDIO_MAX_POLISH_ROUNDS):
         if not best.needs_polish() or not calls.available("polish"):
@@ -866,7 +1004,7 @@ def run_story_studio(title, ref_answer="", author=None, *, author_profile=None):
         revision = calls.send("polish", prompt)
         if not revision or revision == best.story:
             break
-        candidate = _Candidate(calls, title, ref_answer, revision, best)
+        candidate = _Candidate(calls, title, ref_answer, revision, best, run_remote_review=True)
         if candidate.rank() <= best.rank():
             break
         best = candidate

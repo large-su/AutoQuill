@@ -250,6 +250,12 @@ class DeepSeekDriver(WebLLMDriver):
             return self
         except Exception as exc:
             log.warning("web_drivers: Enter 发送失败：%s", exc)
+            if not self._auto_resend_enabled():
+                from web_drivers.browser_pool import WebPromptNotConfirmed
+                self._mark_session_broken()
+                raise WebPromptNotConfirmed(
+                    "DeepSeek Enter 发送状态未确认，已停止二次点击发送以防重复提交"
+                ) from exc
         sel, _ = self._probe_selectors(_SEND_SELECTORS, attr="tagName")
         if sel:
             try:
@@ -427,14 +433,19 @@ class DeepSeekDriver(WebLLMDriver):
         return None
 
     def _delete_current_session_impl(self):
-        """先走站点接口（快、无 UI 依赖），失败再走侧栏 DOM 兜底。"""
+        """仅在人工显式删除时走可见侧栏 UI；默认禁用读取 userToken 直调私有删除 API。"""
         sid = self._session_id
         if not sid and not self._deleting_pending:
             sid = self._detect_session_id()
             self._session_id = sid
         if not sid:
             return False
-        if sid and self._delete_session_via_api(sid):
+        try:
+            from config.story import WEB_PRIVATE_API_ENABLED
+            allow_private_api = bool(WEB_PRIVATE_API_ENABLED)
+        except Exception:
+            allow_private_api = False
+        if allow_private_api and sid and self._delete_session_via_api(sid):
             return True
         if self._delete_session_via_dom():
             return True
@@ -642,7 +653,8 @@ def web_llm_logged_in():
     """
     from web_drivers.browser_pool import (
         _browser_lock, create_browser, live_browsers, profile_in_use,
-        WebLoginCheckError, WebLoginRequired, WebAccountRestricted, WorkflowCancelled,
+        WebLoginCheckError, WebLoginRequired, WebAccountRestricted,
+        WebRateLimited, WorkflowCancelled,
     )
     from web_drivers.account_status import remember_status
     if profile_in_use() or live_browsers() > 0:
@@ -665,7 +677,7 @@ def web_llm_logged_in():
                     while time.monotonic() < deadline:
                         try:
                             auth.raise_if_rejected()
-                        except WebAccountRestricted:
+                        except (WebAccountRestricted, WebRateLimited):
                             raise
                         except WebLoginRequired:
                             remember_status("DeepSeek", "logged_out")
@@ -686,7 +698,7 @@ def web_llm_logged_in():
                         page.close()
                     except Exception:
                         pass
-    except (WebLoginCheckError, WebAccountRestricted, WorkflowCancelled):
+    except (WebLoginCheckError, WebAccountRestricted, WebRateLimited, WorkflowCancelled):
         raise
     except Exception as exc:
         log.warning("DeepSeek 登录检查暂不可用：%s", type(exc).__name__)

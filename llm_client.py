@@ -22,7 +22,8 @@ log = logging.getLogger(__name__)
 
 def _call_llm_streaming(user_message, max_tokens, temperature=None,
                          on_chunk=None, label="LLM",
-                         api_key=None, base_url=None, model=None):
+                         api_key=None, base_url=None, model=None,
+                         extra_body=None):
     """
     通用的流式 chat.completions 调用。
 
@@ -34,11 +35,13 @@ def _call_llm_streaming(user_message, max_tokens, temperature=None,
                       若为 None：不打印不回调（静默累积）；
                       若为 sys.stdout.write：实时打印到终端。
         label:        日志标签
-        api_key/base_url/model: 显式覆盖（None → config 根配置）。
+        api_key/base_url/model/extra_body: 显式覆盖（None → config 根配置）。
                       供文风剖析等复用 KB 专属配置（kb_manager 语义）。
 
     返回：(full_content: str, elapsed: float, error: str or None)
     """
+    from core.llm_route import require_api_route
+    require_api_route(f"流式 API 调用（{label}）")
     from config import (
         LLM_API_KEY, LLM_API_BASE_URL, LLM_API_MODEL,
         LLM_API_TEMPERATURE, LLM_API_TIMEOUT,
@@ -51,6 +54,8 @@ def _call_llm_streaming(user_message, max_tokens, temperature=None,
         LLM_API_BASE_URL = base_url
     if model is not None:
         LLM_API_MODEL = model
+    if extra_body is None:
+        extra_body = LLM_API_EXTRA_BODY
     from config import (
         LLM_API_CONNECT_TIMEOUT, LLM_API_STREAM_READ_TIMEOUT,
         LLM_API_STREAM_FIRST_TOKEN_TIMEOUT,
@@ -75,8 +80,8 @@ def _call_llm_streaming(user_message, max_tokens, temperature=None,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
-    if isinstance(LLM_API_EXTRA_BODY, dict):
-        payload.update(LLM_API_EXTRA_BODY)
+    if isinstance(extra_body, dict):
+        payload.update(extra_body)
 
     start = time.time()
     full_content = ""
@@ -233,23 +238,54 @@ def _call_llm_streaming(user_message, max_tokens, temperature=None,
                 pass
 
 
-def resolve_kb_llm_config():
-    """知识库任务 LLM 配置：KB 专属优先，缺失回退根配置。
+def _valid_api_key(val):
+    key = str(val or "").strip()
+    return bool(key and key != "密" and not key.startswith("sk-your-"))
 
-    统一 kb_manager / story_scoring 的非流式 KB 配置解析
-    （author_profiler 的流式剖析配置是另一模式，各自保留）。
+
+def resolve_kb_llm_config():
+    """知识库任务 LLM 配置：原子化解析，绝不跨服务商混拼 Key/URL/extra_body。
+
     返回 (api_key, base_url, model, extra_body)。
+    规则：
+      1. KB 同时配置了独立有效 api_key 且有非空 base_url：返回完整 KB 束；
+      2. KB 未配置独立有效 api_key，且（KB 未设 base_url 或与主服务商同源）：
+         复用主服务商 api_key/base_url，允许同源指定 KB model/extra_body；
+      3. 任何半配置或跨服务商混拼（如 KB 有 key 缺 url、主 url 为空但 KB 有独立 url、
+         或 KB 指向不同服务商但缺独立 key）：原子回退完整主服务商配置。
     """
-    from config import LLM_API_KEY, LLM_API_BASE_URL, LLM_API_MODEL
+    from config import LLM_API_KEY, LLM_API_BASE_URL, LLM_API_MODEL, LLM_API_EXTRA_BODY
     from config import KB_LLM_API_KEY as _kb_key
     from config import KB_LLM_BASE_URL as _kb_url
     from config import KB_LLM_MODEL as _kb_model
     from config import KB_LLM_EXTRA_BODY as _kb_extra_body
+    kb_key = str(_kb_key or "").strip()
+    kb_url = str(_kb_url or "").strip()
+    kb_model = str(_kb_model or "").strip()
+    p_url = str(LLM_API_BASE_URL or "").strip()
+    kb_has_key = _valid_api_key(kb_key)
+    if kb_has_key and kb_url:
+        return (
+            kb_key,
+            kb_url,
+            kb_model or LLM_API_MODEL,
+            dict(_kb_extra_body or {}),
+        )
+    if (not kb_has_key) and ((not kb_url) or (p_url and kb_url.rstrip("/") == p_url.rstrip("/"))):
+        extra = (dict(_kb_extra_body) if _kb_extra_body
+                 else dict(LLM_API_EXTRA_BODY or {}))
+        return (
+            LLM_API_KEY,
+            p_url or LLM_API_BASE_URL,
+            kb_model or LLM_API_MODEL,
+            extra,
+        )
+    log.warning("KB 辅助配置不完整或指向不同服务商（缺独立 Key 或独立 Base URL），原子回退主服务商配置")
     return (
-        _kb_key or LLM_API_KEY,
-        _kb_url or LLM_API_BASE_URL,
-        _kb_model or LLM_API_MODEL,
-        dict(_kb_extra_body or {}),
+        LLM_API_KEY,
+        LLM_API_BASE_URL,
+        LLM_API_MODEL,
+        dict(LLM_API_EXTRA_BODY or {}),
     )
 
 
@@ -273,6 +309,8 @@ def call_llm_non_streaming(user_message, max_tokens, temperature=None,
     返回：(content: str or None, elapsed: float, error: str or None)
     content 为 None 时 error 为失败描述。
     """
+    from core.llm_route import require_api_route
+    require_api_route("非流式 API 调用")
     from config import (
         LLM_API_KEY, LLM_API_BASE_URL, LLM_API_MODEL,
         LLM_API_EXTRA_BODY, LLM_API_TEMPERATURE,
@@ -334,6 +372,8 @@ def call_llm_non_streaming(user_message, max_tokens, temperature=None,
 
 def test_api_connection():
     """测试 API 连接"""
+    from core.llm_route import require_api_route
+    require_api_route("API 连通性测试")
     from config import (
         LLM_API_KEY,
         LLM_API_BASE_URL,

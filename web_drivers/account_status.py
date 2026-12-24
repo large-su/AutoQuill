@@ -20,6 +20,7 @@ _MESSAGES = {
     "ready": "已登录，聊天界面可用",
     "logged_out": "尚未登录，请打开网页登录",
     "restricted": "平台提示账号受限，请到官网查看说明或申诉，或手动选择其他模型",
+    "rate_limited": "平台提示访问过于频繁，已自动暂停发送以保护账号，请稍后再试",
     "challenge": "网页需要人工验证，请打开网页完成验证后再次检查",
     "unknown": "暂无法确认账号状态，请稍后重试；这不表示已退出登录",
     "busy": "浏览器正在使用中，请在当前任务或登录结束后检查",
@@ -53,6 +54,7 @@ _STATE_JS = r"""(name) => {
         .filter(visible).map(e => (e.innerText || '').slice(0, 1200)).join('\n');
     const restricted = (name === 'ChatGLM' && any('.ban-container')) ||
         /(?:账号|账户|帐号).{0,18}(?:封禁|封停|封号|禁用|限制使用|禁止使用|暂停服务)|(?:account).{0,30}(?:banned|suspended|disabled)/i.test(notices);
+    const rateLimited = /(?:操作|请求|发送|提问|访问).{0,8}(?:过于频繁|太频繁|太快|上限)|too many requests|rate limit/i.test(notices);
     const challenge = any('iframe[src*="captcha"],iframe[src*="challenge"],#challenge-running,.tcaptcha-popup,.secsdk-captcha-drag-wrapper') ||
         /^(Just a moment|安全验证|人机验证|滑动验证|滑块验证|访问验证)/i.test(document.title);
     let credential = false;
@@ -78,7 +80,7 @@ _STATE_JS = r"""(name) => {
     if (name === 'Aizex') {
         account = account || any('[data-testid="accounts-profile-button"]');
     }
-    return {composer, login, account, restricted, challenge, credential};
+    return {composer, login, account, restricted, rateLimited, challenge, credential};
 }"""
 
 
@@ -147,6 +149,8 @@ def inspect_account(name, context, page):
     if observer:
         try:
             observer.raise_if_rejected()
+        except pool.WebRateLimited as exc:
+            return remember_status(name, "rate_limited", str(exc))
         except pool.WebAccountRestricted as exc:
             return remember_status(name, "restricted", str(exc))
         except pool.WebLoginRequired:
@@ -160,6 +164,8 @@ def inspect_account(name, context, page):
         return remember_status(name, "unknown")
     if facts.get("restricted"):
         return remember_status(name, "restricted")
+    if facts.get("rateLimited"):
+        return remember_status(name, "rate_limited")
     if facts.get("challenge"):
         return remember_status(name, "challenge")
     if facts.get("login"):
@@ -200,7 +206,7 @@ def _visit(name, login, timeout, discover=False):
                 while time.monotonic() < deadline:
                     pool._check_cancel()
                     result = inspect_account(name, browser.context, page)
-                    if result["status"] in ("ready", "restricted"):
+                    if result["status"] in ("ready", "restricted", "rate_limited"):
                         if login and result["status"] == "ready":
                             browser.save_storage_state()
                         if discover and result["status"] == "ready":
@@ -245,6 +251,8 @@ def logged_in(name):
         return False
     if result["status"] == "restricted":
         raise pool.WebAccountRestricted(result["message"])
+    if result["status"] == "rate_limited":
+        raise pool.WebRateLimited(result["message"])
     if result["status"] == "challenge":
         raise pool.WebVerificationRequired(result["message"])
     raise pool.WebLoginCheckError(result["message"])

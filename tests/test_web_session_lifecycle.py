@@ -150,10 +150,16 @@ class TestResetDriverDeletes(unittest.TestCase):
         fake = FakeSingleton()
         web_drivers._driver_instance = fake
         try:
+            # v6.6 默认零自动删会话；仅显式 delete_session=True 才执行删除
             web_drivers.reset_driver()
-            self.assertEqual(fake.deleted, 1)
+            self.assertEqual(fake.deleted, 0)
             self.assertEqual(fake.closed, 1)
             self.assertIsNone(web_drivers._driver_instance)
+            fake2 = FakeSingleton()
+            web_drivers._driver_instance = fake2
+            web_drivers.reset_driver(delete_session=True)
+            self.assertEqual(fake2.deleted, 1)
+            self.assertEqual(fake2.closed, 1)
         finally:
             web_drivers._driver_instance = orig
 
@@ -251,7 +257,8 @@ class TestReplacedSessionCleanup(unittest.TestCase):
         drv._delete_result = True
         delete = mock.Mock(wraps=drv._delete_current_session_impl)
         drv._delete_current_session_impl = delete
-        drv.close_session()
+        with mock.patch("config.story.WEB_AUTO_DELETE_SESSION", True):
+            drv.close_session()
         delete.assert_called_once_with()
         self.assertFalse(drv._session_owned)
         self.assertEqual(drv._pending_sessions, [])
@@ -261,7 +268,8 @@ class TestReplacedSessionCleanup(unittest.TestCase):
         old = RecordDriver()
         old.generate("旧任务")
         old._session_id = "old-owned-id"
-        old.close_session()
+        with mock.patch("config.story.WEB_AUTO_DELETE_SESSION", True):
+            old.close_session()
         new = RecordDriver()
         new._delete_result = True
         new._adopt_pending_sessions(old)
@@ -306,11 +314,21 @@ class TestReplacedSessionCleanup(unittest.TestCase):
     def test_parallel_reset_deletes_before_closing_page(self):
         from web_drivers.parallel import ParallelWebRunner, SlotState
         drv = mock.Mock()
+        drv._auto_delete_enabled.return_value = True
         slot = SlotState(0, drv)
         runner = ParallelWebRunner(num_slots=1)
-        runner._do_reset(slot)
-        self.assertEqual([call[0] for call in drv.method_calls][:4],
+        with mock.patch("config.story.WEB_AUTO_DELETE_SESSION", True):
+            runner._do_reset(slot)
+        calls = [call[0] for call in drv.method_calls if call[0] != "_auto_delete_enabled"]
+        self.assertEqual(calls[:4],
                          ["delete_current_session", "close_session", "new_chat", "setup"])
+
+        drv_default = mock.Mock()
+        slot_default = SlotState(0, drv_default)
+        with mock.patch("config.story.WEB_AUTO_DELETE_SESSION", False):
+            runner._do_reset(slot_default)
+        self.assertNotIn("delete_current_session",
+                         [call[0] for call in drv_default.method_calls])
 
     def test_replacement_retains_failed_old_id_for_final_retry(self):
         drv = RecordDriver()
@@ -323,8 +341,9 @@ class TestReplacedSessionCleanup(unittest.TestCase):
             return len(deleted) > 1
 
         drv._delete_current_session_impl = delete
-        drv.generate("旧任务")
-        drv.generate("新任务", reuse_session=False)
+        with mock.patch("config.story.WEB_AUTO_DELETE_SESSION", True):
+            drv.generate("旧任务")
+            drv.generate("新任务", reuse_session=False)
         self.assertEqual(drv._pending_sessions, [("old-id", "旧任务")])
         self.assertTrue(drv.delete_current_session())
         self.assertEqual(deleted, ["old-id", "old-id", "new-id"])
@@ -337,7 +356,9 @@ class TestReplacedSessionCleanup(unittest.TestCase):
         writer._delete_result = reviewer._delete_result = True
         writer.generate("创作初稿")
 
-        with mock.patch("web_drivers.get_driver", return_value=writer), \
+        with mock.patch("config.LLM_MODE", "web"), \
+             mock.patch("config.story.WEB_AUTO_DELETE_SESSION", True), \
+             mock.patch("web_drivers.get_driver", return_value=writer), \
              mock.patch("web_drivers.create_driver", return_value=reviewer):
             self.assertEqual(web_drivers.generate_isolated("全文编辑复核"), "故事正文")
 
@@ -354,7 +375,9 @@ class TestReplacedSessionCleanup(unittest.TestCase):
         reviewer._delete_result = True
         reviewer.send = mock.Mock(side_effect=WorkflowCancelled("停止"))
 
-        with mock.patch("web_drivers.get_driver", return_value=writer), \
+        with mock.patch("config.LLM_MODE", "web"), \
+             mock.patch("config.story.WEB_AUTO_DELETE_SESSION", True), \
+             mock.patch("web_drivers.get_driver", return_value=writer), \
              mock.patch("web_drivers.create_driver", return_value=reviewer), \
              self.assertRaises(WorkflowCancelled):
             web_drivers.generate_isolated("全文编辑复核")
@@ -371,7 +394,9 @@ class TestReplacedSessionCleanup(unittest.TestCase):
         reviewer._detect_session_id = lambda: "review-id"
         writer.generate("创作初稿")
 
-        with mock.patch("web_drivers.get_driver", return_value=writer), \
+        with mock.patch("config.LLM_MODE", "web"), \
+             mock.patch("config.story.WEB_AUTO_DELETE_SESSION", True), \
+             mock.patch("web_drivers.get_driver", return_value=writer), \
              mock.patch("web_drivers.create_driver", return_value=reviewer):
             web_drivers.generate_isolated("全文编辑复核")
 
@@ -433,7 +458,8 @@ class TestReplacedSessionCleanup(unittest.TestCase):
                 return True
 
         for broken in (False, True):
-            with self.subTest(broken=broken):
+            with self.subTest(broken=broken), \
+                 mock.patch("config.story.WEB_AUTO_DELETE_SESSION", True):
                 drv = SiteDriver()
                 drv.generate("筛选本次回复对象", reuse_session=False)
                 if broken:
@@ -946,13 +972,14 @@ class TestParallelTeardownDeletes(unittest.TestCase):
     """并行调度 teardown 时逐个删除会话。"""
 
     def test_teardown_deletes_each_slot(self):
+        # v6.6 去风控默认：teardown 仅关闭各 slot 页面，保留平台历史、零自动删除
         from web_drivers.parallel import ParallelWebRunner, SlotState
         runner = ParallelWebRunner(num_slots=2)
         d0, d1 = FakeSlotDriver(), FakeSlotDriver()
         runner.slots = [SlotState(0, d0), SlotState(1, d1)]
         runner.teardown()
-        self.assertEqual(d0.deleted, 1)
-        self.assertEqual(d1.deleted, 1)
+        self.assertEqual(d0.deleted, 0)
+        self.assertEqual(d1.deleted, 0)
         self.assertEqual(d0.closed, 1)
         self.assertEqual(d1.closed, 1)
 

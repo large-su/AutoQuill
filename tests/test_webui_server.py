@@ -961,9 +961,10 @@ class TestSetupEndpoints(unittest.TestCase):
         self.assertFalse(r.json()["llm_configured"])
 
     def test_setup_needed_relaxed_by_web_login(self):
-        # Edge + 知乎就绪的前提下：API 未配置但 Web 已登录 → 引导放行
+        # Edge + 知乎就绪的前提下：Web 模式下 API 未配置但 Web 已登录 → 引导放行
         import applications.zhihu_story.browser_adapter as ba
-        with mock.patch.object(ba, "EDGE_PATH", "C:/fake/msedge.exe"):
+        with mock.patch("config.LLM_MODE", "web"), \
+             mock.patch.object(ba, "EDGE_PATH", "C:/fake/msedge.exe"):
             with mock.patch.object(server.os.path, "exists",
                                    return_value=True):
                 with mock.patch.object(

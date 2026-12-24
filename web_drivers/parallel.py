@@ -113,17 +113,8 @@ class ParallelWebRunner:
         return self
 
     def teardown(self):
-        """删除各 slot 产生的网页会话并关闭页面（不关共享浏览器）。
-
-        批量任务完成后逐个删除会话（仅删本 runner 创建/使用过的），
-        避免网页端聊天记录堆积触发平台风控；删除失败只记日志。
-        """
+        """关闭各 slot 独立页面（不关共享浏览器，默认保留平台历史、零自动删会话）。"""
         for slot in self.slots:
-            try:
-                if hasattr(slot.driver, "delete_current_session"):
-                    slot.driver.delete_current_session()
-            except Exception:
-                pass
             try:
                 slot.driver.close_session()
             except Exception:
@@ -315,6 +306,14 @@ class ParallelWebRunner:
         else:
             self._release(slot)
 
+    @staticmethod
+    def _should_auto_delete(drv):
+        from config.story import WEB_AUTO_DELETE_SESSION
+        if not WEB_AUTO_DELETE_SESSION:
+            return False
+        fn = getattr(drv, "_auto_delete_enabled", None)
+        return bool(fn()) if callable(fn) else True
+
     def _replace_slot(self, slot):
         """损坏的 slot 用新窗口（新标签页）补位，继续服务队列任务。"""
         from web_drivers import create_driver
@@ -334,10 +333,11 @@ class ParallelWebRunner:
         except Exception as exc:
             log.error("[Slot %d] 补位窗口初始化失败：%s", slot.slot_id, exc)
             return
-        try:
-            slot.driver.delete_current_session()
-        except Exception:
-            pass
+        if self._should_auto_delete(slot.driver):
+            try:
+                slot.driver.delete_current_session()
+            except Exception:
+                pass
         try:
             slot.driver.close_session()
         except Exception:
@@ -355,10 +355,11 @@ class ParallelWebRunner:
         """重建 slot 会话（对应旧版「关 tab 重建」）。"""
         from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
         drv = slot.driver
-        try:
-            drv.delete_current_session()
-        except Exception:
-            pass
+        if self._should_auto_delete(drv):
+            try:
+                drv.delete_current_session()
+            except Exception:
+                pass
         try:
             drv.close_session()   # 关页（不关共享浏览器）
         except Exception:

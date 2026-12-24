@@ -303,6 +303,9 @@ def api_set_mode(spec: _ModeSpec):
         from config import LLM_MODE
         if spec.mode == LLM_MODE:
             return {"ok": True, "effective": {"mode": spec.mode}}
+        status = runner.status()
+        if status.get("worker_alive") or status.get("state") in ("running", "stopping"):
+            raise HTTPException(409, "任务正在运行，完成后再切换生成通道")
         if spec.mode == "web":
             # 走 15s 缓存：登录成功回调会立即清缓存（ts=0），登录刚完成
             # 时此处必定真实检测，不会误拦；重复切换/轮询则命中缓存秒回

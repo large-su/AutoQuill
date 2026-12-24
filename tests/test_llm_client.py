@@ -40,7 +40,8 @@ def _sse(payload):
 class TestCallLlmStreaming(unittest.TestCase):
     def _call(self, lines, **kw):
         resp = _FakeResponse(lines)
-        with mock.patch("llm_client.requests.post",
+        with mock.patch("config.LLM_MODE", "api"), \
+             mock.patch("llm_client.requests.post",
                         return_value=resp), \
              mock.patch("config.LLM_API_KEY", "test-key"):
             return _call_llm_streaming("hello", max_tokens=100, **kw)
@@ -84,7 +85,8 @@ class TestCallLlmStreaming(unittest.TestCase):
 
     def test_key_url_model_overrides_used_in_payload(self):
         resp = _FakeResponse(["data: [DONE]"])
-        with mock.patch("llm_client.requests.post",
+        with mock.patch("config.LLM_MODE", "api"), \
+             mock.patch("llm_client.requests.post",
                         return_value=resp) as post:
             _call_llm_streaming("hello", max_tokens=100,
                                 api_key="k2", base_url="u2", model="m2")
@@ -97,7 +99,8 @@ class TestCallLlmStreaming(unittest.TestCase):
         # include_usage 尾包（无 choices）不崩、不计入正文
         resp = _FakeResponse([_sse({"usage": {"total_tokens": 10}}),
                               "data: [DONE]"])
-        with mock.patch("llm_client.requests.post", return_value=resp), \
+        with mock.patch("config.LLM_MODE", "api"), \
+             mock.patch("llm_client.requests.post", return_value=resp), \
              mock.patch("config.LLM_API_KEY", "test-key"):
             full, _elapsed, err = _call_llm_streaming("hello", max_tokens=100)
         self.assertEqual(full, "")
@@ -106,13 +109,22 @@ class TestCallLlmStreaming(unittest.TestCase):
     def test_stalled_stream_watchdog_returns_timeout_error(self):
         # 流挂起（无任何 token）：watchdog 在 first-token 超时后强制关流
         resp = _FakeResponse([], hold=True)
-        with mock.patch("llm_client.requests.post", return_value=resp), \
+        with mock.patch("config.LLM_MODE", "api"), \
+             mock.patch("llm_client.requests.post", return_value=resp), \
              mock.patch("config.LLM_API_KEY", "test-key"), \
              mock.patch("config.LLM_API_STREAM_FIRST_TOKEN_TIMEOUT", 0.2):
             full, _elapsed, err = _call_llm_streaming("hello", max_tokens=100)
         self.assertEqual(full, "")
         self.assertIn("首个内容 token", err or "")
         self.assertTrue(resp.closed)
+
+    def test_web_route_blocks_streaming_api_egress(self):
+        from core.llm_route import RouteIsolationError
+        with mock.patch("config.LLM_MODE", "web"), \
+             mock.patch("llm_client.requests.post") as post:
+            with self.assertRaises(RouteIsolationError):
+                _call_llm_streaming("hello", max_tokens=100, api_key="k", base_url="u", model="m")
+        post.assert_not_called()
 
 
 if __name__ == "__main__":

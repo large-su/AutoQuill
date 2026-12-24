@@ -126,6 +126,9 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
             log.info("打卡互动：%s", (result or {}).get("detail") or "完成")
             return result
         except Exception as exc:
+            from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
+            if isinstance(exc, (WebInteractionError, WorkflowCancelled)):
+                raise
             log.warning("打卡互动失败（不影响撰写）：%s", exc)
             return None
 
@@ -378,6 +381,9 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
                 title, answer, footer, url = _call_optional_kwarg(
                     self.extract_content, "extra_avoid", seen_urls)
             except Exception as exc:
+                from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
+                if isinstance(exc, (WebInteractionError, WorkflowCancelled)):
+                    raise
                 empty_rounds += 1
                 log.warning(f"  第 {rounds} 轮精选未获素材：{exc}")
                 continue
@@ -421,12 +427,11 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
                 - publish_count >= target → 全部发布，跳过评分
         """
         from concurrent.futures import ThreadPoolExecutor, as_completed
-        from config import (
-            LLM_MODE,
-            WAIT_BETWEEN_CYCLES,
-        )
-        from config.story import DEFAULT_BATCH_PUBLISH_COUNT
+        from config import WAIT_BETWEEN_CYCLES
+        from config.story import DEFAULT_BATCH_PUBLISH_COUNT, WEB_MAX_ACTIVE_PAGES
         from config import random_delay
+        from core.llm_route import current_route
+        active_route = current_route()
         from story_generation import generate_story_parallel
         from story_scoring import score_stories
         from core.story_text import (
@@ -441,11 +446,13 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
 
         need_scoring = publish_count < target
 
-        # 生成通道的实际并行标签（Web 模式 parallel_tabs>1 且任务>1 时并行）
+        # 生成通道的实际并行标签（Web 模式受 WEB_MAX_ACTIVE_PAGES 约束）
         from config import WEB_DRIVER_NAME, WEB_DRIVERS
         _drv_cfg = WEB_DRIVERS.get(WEB_DRIVER_NAME, {})
-        gen_parallel = (LLM_MODE == "api"
-                        or (_drv_cfg.get("parallel_tabs", 1) > 1 and target > 1))
+        _web_tabs = min(int(_drv_cfg.get("parallel_tabs", 1) or 1),
+                        max(1, int(WEB_MAX_ACTIVE_PAGES or 1)))
+        gen_parallel = (active_route == "api"
+                        or (_web_tabs > 1 and target > 1))
         gen_mode_label = "并行" if gen_parallel else "串行"
 
         log.info(f"\n{'='*60}")
@@ -481,15 +488,14 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
             log.error("没有收集到任何素材！")
             return 0
 
-        # 大模型问题池筛选：先补齐连续 index（质量优先路径的素材来自
-        # _collect_materials_single_style，原本没有 index，会让全局筛选
-        # 直接 KeyError 白花一次模型调用），筛选后再按返回顺序重排。
+        # 质量优先模式每份素材在精选阶段已完成筛选，不再做重复全局二次筛选；
+        # 仅非质量优先（整页粗采）模式做一次问题池筛选。
         for i, m in enumerate(materials):
             m['index'] = i + 1
-        materials = self._ai_screen_questions(materials, target)
-
-        for i, m in enumerate(materials):
-            m['index'] = i + 1
+        if not BATCH_QUALITY_FIRST:
+            materials = self._ai_screen_questions(materials, target)
+            for i, m in enumerate(materials):
+                m['index'] = i + 1
 
         if len(materials) < target:
             pct = len(materials) / target * 100
@@ -514,7 +520,7 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
 
         # ===== 阶段2：生成故事 =====
         log.info(f"\n{'─'*50}")
-        if LLM_MODE == "api":
+        if active_route == "api":
             log.info(f"阶段2：并行生成 {len(materials)} 篇故事")
         else:
             log.info(f"阶段2：批量生成 {len(materials)} 篇故事（Web 模式）")
@@ -524,7 +530,7 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
 
         from config.story import BATCH_QUALITY_FIRST, STORY_EDITOR_ENABLE
         quality_first = BATCH_QUALITY_FIRST or STORY_EDITOR_ENABLE
-        if LLM_MODE == "api":
+        if active_route == "api":
             if quality_first:
                 self._batch_generate_api_quality(materials, print_progress,
                                                  reset_progress)
@@ -594,7 +600,7 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
                          f"或生成尝试预算为1，跳过 {len(non_compliant)} 篇不合规文章的重试")
             else:
                 log.info(f"\n  重试 {len(non_compliant)} 篇不合规文章...")
-                if LLM_MODE == "api":
+                if active_route == "api":
                     retried_ok = self._batch_retry_api(
                         non_compliant, compliant,
                         print_progress, reset_progress
@@ -637,7 +643,7 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
             scored = [m for m in (score_stories(generated) or []) if m.get('ok') is not False]
             scored = self._apply_prior_to_scores(scored)
             if scored and not any("score" in it for it in scored):
-                if LLM_MODE == "web":
+                if active_route == "web":
                     log.warning("⚠ 评分未生效（DeepSeek 网页版不可用），"
                                 "将按生成顺序择优发布；请确认网页版大模型已登录")
                 else:

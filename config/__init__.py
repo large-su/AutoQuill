@@ -135,10 +135,10 @@ WEB_DRIVERS = {
         "poll_interval": 4,        # 轮询间隔（秒）
         "stable_count": 2,         # 文本长度连续 N 轮不变 → 完成
         "max_wait": 600,           # 单次生成最长等待（秒）
-        # 并行模式参数（parallel_tabs > 1 且任务数 > 1 → 走 DOM 并行调度器）
-        "parallel_tabs": 2,                  # 并行页面数；DeepSeek 网页版同账号并发上限实测为 2
-        "consecutive_fail_threshold": 2,     # 连续失败 N 次后重置该 slot 的会话
-        "scan_interval": 2,                  # 主循环每轮扫描间隔（秒）
+        # 单页低风控纪律（v6.6）：网页端全提供商强制单页串行，禁止同账号多开标签并发
+        "parallel_tabs": 1,
+        "consecutive_fail_threshold": 2,
+        "scan_interval": 2,
     },
     # 豆包网页版：模型与模式由能力检查发现，按网站分别保存用户选择。
     "Doubao": {
