@@ -26,6 +26,7 @@ from core.story_length import (budget_instruction, explicit_range_issue,
                                resolve_studio_length_policy)
 from core.story_text import (_quoted_mask, count_chapter_headings,
                              is_chapter_heading_line, story_content_issues)
+from core.zhihu_format import format_zhihu_story, zhihu_format_audit
 
 log = logging.getLogger(__name__)
 # WebLoginRequired and WebAccountRestricted both derive from WebInteractionError.
@@ -264,7 +265,7 @@ _DIALOGUE_LINE_RE = re.compile(r'^[「“"『—]')
 
 
 def _choppy_paragraph_ratio(text):
-    """检测通篇极短碎句换行水文（排除纯对话段，防止误伤紧凑交锋对白）。"""
+    """检测通篇极端五字碎句换行水文（排除对话行，保护知乎体 15–50 字标准短段）。"""
     paras = [
         ln.strip() for ln in (text or "").splitlines()
         if ln.strip() and not is_chapter_heading_line(ln)
@@ -272,7 +273,7 @@ def _choppy_paragraph_ratio(text):
     ]
     if len(paras) < 25:
         return 0.0
-    short_n = sum(1 for p in paras if len(p) <= 16)
+    short_n = sum(1 for p in paras if len(p) <= 10)
     return short_n / len(paras)
 
 
@@ -299,9 +300,17 @@ def _genre_craft_cue(title):
 def deterministic_studio_check(story, title, ref_answer=""):
     text = (story or "").strip()
     policy = resolve_studio_length_policy(title)
-    chapters = count_chapter_headings(text)
-    walls = sum(len(line.strip()) > 180 for line in split_paragraph_walls(text).splitlines())
-    stats = dict(chars=len(text), chapters=chapters, long_paragraphs=walls)
+    formatted = format_zhihu_story(text) if text else ""
+    zh_audit = zhihu_format_audit(formatted, title=title)
+    chapters = count_chapter_headings(formatted)
+    walls = zh_audit["long_paragraphs"]
+    stats = dict(
+        chars=len(text),
+        chapters=chapters,
+        long_paragraphs=walls,
+        lead_chars=zh_audit["lead_chars"],
+        avg_para_chars=zh_audit["avg_para_chars"],
+    )
     hard = [issue["message"] for issue in story_content_issues(text)]
     soft = []
     if opening_copy_signals(text, ref_answer, question_title=title).get("risky"):
@@ -337,9 +346,13 @@ def deterministic_studio_check(story, title, ref_answer=""):
         if len(text) < policy["hard_floor"]:
             hard.append("常规故事不足2600字，补全主角选择与结局")
         if not policy["floor"] <= len(text) <= policy["ceiling"]:
-            soft.append("常规故事篇幅偏离3400～6400字")
+            soft.append(f"常规故事篇幅偏离{policy['floor']}～{policy['ceiling']}字")
         if chapters < policy["min_chapters"]:
             soft.append("章节不足4节，按事件发展分节")
+        if chapters >= 3 and zh_audit["lead_chars"] > 280:
+            soft.append(
+                f"第1节前导语偏长（{zh_audit['lead_chars']}字），知乎体宜精炼在100–160字内直抛核心冲突与悬念，把背景留进第1节"
+            )
     if check_summary_opening(text).get("flagged") is True:
         soft.append("总结体开场，改用人物当场的动作或对话")
     opening_head = re.sub(r"\s+", "", text)[:180]
@@ -364,7 +377,7 @@ def deterministic_studio_check(story, title, ref_answer=""):
     if check_pov_drift(text):
         soft.append("第一人称视角漂移，统一到我的见闻")
     if walls >= 3:
-        soft.append("仍有三处以上超过180字的长段，拆成自然短段")
+        soft.append("仍有三处以上超过130字的长段砖墙，请按每段1–3句拆分便于手机阅读")
     return dict(hard_issues=hard, soft_issues=soft, stats=stats)
 
 
@@ -372,13 +385,19 @@ def _contract(title):
     policy = resolve_studio_length_policy(title)
     if policy["explicit"]:
         sections = ("短篇可不分章，开场与尾声按比例压缩。" if policy["short_form"]
-                    else "按题目篇幅自然分节，不强加章节数量。")
+                    else "按题目篇幅自然分节，纯数字独占一行（如 1、2、3），不加前导零或小标题。")
         length = budget_instruction(title) + "\n" + sections
     else:
         low, high = policy["target"]
-        length = (f"目标 {low}–{high} 字，全篇不少于 {policy['floor']} 字、"
-                  f"不超过 {policy['ceiling']} 字；开场后分 5 节，独占一行依次写 "
-                  "1、2、3、4、5，不加小标题。")
+        length = (
+            f"目标 {low}–{high} 字（全篇不少于 {policy['floor']} 字、不超过 {policy['ceiling']} 字）；"
+            "正文第 1 节前先写 100–160 字精炼导语（起→承→转→钩子，前 30–50 字最关键，分 2–4 个短段）；"
+            "随后分 6–8 节，纯数字独占一行依次写 1、2、3…（不写 01、不加顿号/点/小标题），每节约 550–850 字，每节至少包含一个情节点与节尾钩子。"
+        )
+    length += (
+        "\n知乎体排版硬规范：对话一律用直角引号「」（引号内嵌套用『』，系统/群公告提示可用【】），禁用双引号“”；"
+        "顶格写、每段 1–3 句（理想 20–70 字，手机不晕字）、段落之间空行、人物对话单独成段，不用复杂装饰符号。"
+    )
     required = mandated_opening_text(title)
     if required:
         length += f"\n首句必须原样以「{required}」起笔，优先于其他开场建议。"
@@ -470,19 +489,18 @@ def build_draft_prompt(title, spine=None, author_profile=None, recent_names=()):
 {_SPINE_HEADER}
 {plan or '构思一个开篇炸场、全程高能、人设带劲的爆款故事：前百字无数字直接抛入反常识引子，中段连环翻转并早给爽点，高潮亲手掀翻局面并痛快收束。'}
 
-写作铁律（盐选爆款标准）：
-1. 【前百字致命引子（第 1 节之前）】{_pov_directive(title)}正文最开头、第 1 节之上，直接放一段极度勾人的短引子：第一句立刻抛入打破常理的异象、荒诞反差、邪修骚操作、狠话或致命秘密，紧接着给出乎意料的转折或狠招，让人前几十字就移不开眼；随后自然切入第 1 节展开故事（不机械复演引子原文）。严禁天气空镜、身世简历、格言鸡汤，严禁「我把一张印着XX声明/通知书拍在桌上，对方眼皮都没抬」的套路起手！
+写作铁律（v6.6.6 知乎体盐选爆款标准）：
+1. 【第 1 节前 100–160 字高能导语（最高优先级）】{_pov_directive(title)}正文最开头、第 1 节之上，放一段 100–160 字精炼导语（按「起→承→转→钩子」分 2–4 个短段，绝不塞成 150 字一整块砖墙，也绝不写成 300 字身世简历）：前 30–50 字立刻抛入打破常理的异象、荒诞反差、邪修骚操作、狠话或致命秘密，前 300 字亮明「谁在说话」并起冲突，前 500 字明确主角动机；随后切入第 1 节展开（不机械复演导语原文）。严禁天气空镜、身世简历、格言鸡汤，严禁「我把声明书/通知书拍在桌上，对方眼皮都没抬」公文套路起手！
 2. 【文学去量化红线（核心戒律）】文学靠画面、人性和情绪冲击人，不是统计表、审计报告或庭审笔录！
    - **开篇原则上零具象数字**（题目点名要求的除外）：绝不在开头堆砌阿拉伯数字、钟表几点几分、第几号/第几页、几双眼睛、几票、几十份、几百位、几小时几分钟、具体年份或精确金额！
    - **全篇严格克制具象数字**：凡是时间、人数、份数、钱数、页码、年头，一律优先写成有画面感的文学口语——
      写「满屋子人齐刷刷盯过来」不写「十一双眼睛」；写「天擦黑、耗了大半宿、茶都凉透了」不写「上午十点二十、下午两点四十、四个小时」；写「厚厚一摞、压在最底下的旧纸」不写「四十七份、第三十七页」；写「祖上留下的老契、半辈子的老本」不写「1958年、四十七万、一亿两千万」。
 3. 【有趣、好玩、跌宕起伏、绝不走公文套路】把全部笔墨花在好玩的反差、高能交锋、早打脸/早惊悚和连环局势翻转上，每节都改写主动权并在节尾甩出钩子；无聊的通勤、做饭、等待过渡一两句快进带过。
    - **题材忠实**：灵异/鬼故事/民俗就写实打实的诡异怪谈、禁忌代价和现代日常撞邪的刺激与黑色幽默，绝不中途转弯成争拆迁款或假账普法；悬疑/爽文/古言/甜宠靠鲜活奇招、认知落差和关系张力取胜，绝不拿「伪造签字 + 假账本 + 录音笔/U盘 + 报警判刑」搪塞结局！
-4. 【严杀 AI 味与无效细节注水】严禁靠环境空镜和身体微动作凑字——不许反复写「手在抖、眼眶红、呼吸一滞、瞳孔骤缩、指节发白、空气凝固、喉结滚动、疤痕纹理、身上味道」这类 AI 演技套话！只留推动情节、制造笑点/惊悚点或埋伏笔的有效细节；同一伏笔物件或笑梗最多呼应 2 次。
-5. 【写出活人魅力与锋芒对白】主角必须有讨喜或带劲的活人性格——敢说大实话、会犀利吐槽、不内耗不圣母、遇事反应够绝够机灵，像一个极会讲故事的亲历者在现场抖包袱或掀桌子。对话要有交锋、挖坑、反讽、反差萌或毛骨悚然的潜台词，严禁无信息量的家常流水账废话！
-6. 【有呼吸的自然段落与痛快收束】段落长短随张力呼吸，推进叙事和内心吐槽用连贯自然段，狠话、包袱和反转重击再用干脆短段砸节奏，不写超长砖墙，更严禁通篇五六个字就句号换行的机械碎句水文。高潮由主角亲手破局并回收核心悬念，高潮后利落收束，留下让人想点赞或评论的痛快余震，严禁强行圣母原谅或硬凹「吃碗面/喝热汤」式伪生活烟火鸡汤。
+4. 【严杀 AI 味与无效细节注水、禁用“形容词解释情绪”】全篇不用形容词替读者解释情绪（不写「她非常愤怒/极其悲伤/十分委屈/内心崩溃」），改用台词交锋、狠辣选择和动作后果直接呈现！严禁靠环境空镜和「手在抖、眼眶红、呼吸一滞、瞳孔骤缩、指节发白、空气凝固、喉结滚动、气味疤痕」等 AI 演技套话凑字；只留推动情节、制造笑点/惊悚点或埋伏笔的有效细节，同一伏笔物件或笑梗最多呼应 2 次。
+5. 【活人魅力、直角引号与知乎体短段排版】主角必须有讨喜或带劲的活人脾气——敢说大实话、会犀利吐槽、不内耗不圣母。对话一律使用直角引号「」（引号内嵌套用『』，系统/群公告提示可用【】），禁用双引号“”与复杂装饰符号；顶格写、每段 1–3 句（理想 20–70 字，手机阅读不晕字）、段落之间空行、人物对话单独成段，同时避免通篇五字一句的无意义机械碎句水文。高潮由主角亲手掀翻局面并回收核心悬念，高潮后利落收束，留下让人想点赞或评论的余震，严禁强行圣母原谅或硬凹「吃碗面/喝热汤」式伪生活烟火鸡汤。
 
-去掉任何标题、标签、写作说明、「完结啦」「求点赞」「你怎么看」。从故事第一句开始，只在聊天内输出完整正文。"""
+去掉任何标题、开头【题材标签】、写作说明、「完结啦」「求点赞」「你怎么看」。从导语第一句开始，只在聊天内输出完整正文。"""
 
 
 _DIMENSIONS = ("feed_ctr", "emotional_craft", "continuity_logic", "ending_interact")
@@ -535,15 +553,18 @@ def build_web_single_pass_prompt(title, author_profile=None, recent_names=(),
 {genre_cue}
 {voice_block}
 
-写作铁律（v6.5/v6.6 盐选爆款标准）：
-1. 【前百字致命引子（第 1 节之前，最高优先级）】{_pov_directive(title)}正文最开头、第 1 节之上，直接放一段零数字短引子（寥寥几句）：第一句立刻甩出诡异异象、禁忌反差、邪修离谱奇招、羞辱当场冷毒掀桌、一眼拆穿冒领、荒诞毒誓社死或错位修罗场，紧接着来个预期急转弯让滑信息流的读者停不下手；随后自然切入第 1 节展开（不机械复演引子原文）。严禁天气空镜、身世简历、格言鸡汤，严禁「我把一张印着XX声明/通知书拍在桌上，对方眼皮都没抬」公文套路起手！
-2. 【文学去量化红线】文学靠画面、人性和情绪冲击人，不是统计表或庭审笔录！
+写作铁律（v6.6.6 知乎体盐选爆款标准）：
+1. 【第 1 节前 100–160 字高能导语（最高优先级）】{_pov_directive(title)}正文最开头、第 1 节之上，放一段 100–160 字精炼导语（按「起→承→转→钩子」分 2–4 个短段，绝不塞成 150 字一整块砖墙，也绝不把身世背景堆成 300 字导语）：前 30–50 字立刻甩出诡异异象、禁忌反差、邪修离谱奇招、羞辱当场冷毒掀桌、一眼拆穿冒领或错位修罗场，前 300 字亮明「谁在说话」并起冲突，前 500 字明确主角动机；随后切入第 1 节展开（不机械复演导语原文）。严禁天气空镜、身世简历、格言鸡汤，严禁「我把声明书/通知书拍在桌上，对方眼皮都没抬」公文套路起手！
+2. 【知乎体标点、分节与移动端短段排版】
+   - 对话一律使用直角引号「」（引号内嵌套用『』，系统/群公告/机械提示可用【】），禁用双引号“”，不用复杂装饰符号；
+   - 正文用纯数字 1、2、3… 独占一行分 6–8 节（不写 01、不加顿号/点/小标题），每节 550–850 字，每 600–900 字必有小高潮或反转钩子；
+   - 顶格写、每段 1–3 句（理想 20–70 字，手机阅读不晕字）、段落之间空行、人物对话单独成段，不写超长砖墙段，也避免通篇五字一句的无意义机械换行水文。
+3. 【文学去量化红线】文学靠画面、人性和情绪冲击人，不是统计表或庭审笔录！
    - 开篇原则上零具象数字（题目点名要求的除外），全篇严格克制具象数字：不写钟表几点几分、第几号/第几页、几双眼睛/几票/几十份、精确年份与金额，一律改用生动文学口语——写「满屋子人」不写「十一双眼睛」，写「天擦黑、大半宿、茶都凉透了」不写「上午十点二十、四个小时」，写「厚厚一摞、压底旧纸」不写「四十七份、第三十七页」，写「祖上老契、半辈子老本」不写「1958年、四十七万、一亿两千万」。
-3. 【早爽点 + 连环局势翻转 + 快进日常】前中段就给足早打脸、早惊悚或轻喜笑点，不让主角苦大仇深憋屈一整篇；每节都改写谁占上风、谁掉进坑里，节尾落在一个勾人往下滑的转折或悬念上；无聊的通勤、做饭、等待过渡一两句快进带过。
-4. 【严杀 AI 味与机械碎句】严禁堆砌环境空镜和「手在抖、眼眶红、呼吸一滞、瞳孔骤缩、指节发白、空气凝固、喉结滚动、气味疤痕」等 AI 演技套话；同一伏笔物件或笑梗最多呼应 2 次。段落长短随张力自然呼吸，严禁通篇五六个字就句号换行的机械碎句水文，也避免超长砖墙段。
+4. 【早爽点 + 连环翻转 + 严杀“形容词解释情绪”与 AI 味】前中段就给足早打脸、早惊悚或轻喜笑点，无聊日常过渡一两句快进带过；绝不用「她非常愤怒/极其悲伤/十分委屈」等形容词替读者解释情绪，改用台词交锋、选择与后果直接呈现；严禁堆砌环境空镜和「手在抖、眼眶红、呼吸一滞、瞳孔骤缩、指节发白、空气凝固、喉结滚动、气味疤痕」等 AI 演技套话；同一伏笔物件或笑梗最多呼应 2 次。
 5. 【活人主角魅力与痛快收束】主角有鲜明脾气、嘴毒吐槽或拧电门就走的果断，对话句句带潜台词和交锋，拒绝家常废话问答。高潮由主角亲手掀翻局面并回收核心悬念，高潮后利落收束，留下让人想点赞转发或评论的余震，严禁强行圣母原谅或硬凹「吃碗面/喝热汤」式伪生活烟火鸡汤。
 
-去掉任何标题、大纲、骨架栏头、写作说明、「完结啦」「求点赞」「你怎么看」。直接从故事第一句开始，只在聊天内一次性输出完整正文。"""
+去掉任何标题、开头【题材标签】、大纲、骨架栏头、写作说明、「完结啦」「求点赞」「你怎么看」。直接从导语第一句开始，只在聊天内一次性输出完整正文。"""
 
 
 def build_web_same_session_revision_prompt(title, issues):
@@ -553,8 +574,8 @@ def build_web_same_session_revision_prompt(title, issues):
 {bullet_lines}
 
 请直接在当前对话里做一次精准修订并重新输出完整故事正文（保留有效主线、好人设与好台词，不用重写成另一篇）：
-1. 逐条修净上方列出的全部问题（尤其是开篇前百字吸引力、具象数字改写成文学口语、补齐编号小节与目标篇幅、合并过碎短段）；
-2. 严禁出现骨架栏头、说明文字、修改总结或求赞互动话术；
+1. 逐条修净上方列出的全部问题（包括把第 1 节前导语收紧至 100–160 字短段钩子、具象数字改写成文学口语、补齐纯数字分节与目标篇幅、拆开超长砖墙段）；
+2. 严守知乎体排版：对话一律用直角引号「」（嵌套用『』），顶格短段（每段 1–3 句）、段落空行、对话独立成段，不用形容词解释情绪，严禁出现开头【题材标签】、骨架栏头、说明文字或求赞话术；
 3. 严守题材真味与高起伏，绝不塞回伪造签字/假账判刑或环境微动作注水。
 {_contract(title)}
 请直接从修订后的故事第一句开始输出完整正文。"""
@@ -568,7 +589,7 @@ def build_polish_prompt(title, story, issues, review=None):
 1. 重锤救开头：确保正文最前面（第 1 节之前）的前几十字到前百字立刻抛入强反差、异象、离谱邪修招或狠话，零数字、零拍声明书/通知书套路，让人一眼就想往下滑。
 2. 彻底去量化：凡是本地检查或原稿里出现的钟表几点几分、第几号/第几页、几双眼睛/几票/几十份、精确年份与金额（除题目点名要求外），全部改写成有画面感的文学口语（如「满屋子人」「大半宿」「厚厚一摞」「祖上老契」），绝不留公文笔录味。
 3. 提纯趣味与起伏、严杀 AI 注水：删掉拖沓环境空镜、手抖/眼红/呼吸一滞/气味疤痕套话、无聊家常对白与通篇五字碎句换行；把笔墨用在强化早爽点、拉大局势翻转、补足鲜活吐槽与题材真味上（灵异要真诡异，爽文要真解气，绝不硬拗伪造签字或假账判刑）。
-4. 守住结构与痛快收束：原文已有的编号小节不得删除，缺少时补回 1–5 节编号（每节有局势翻转与节尾钩子）；高潮由主角亲手兑现并利落收尾，不硬凹生活烟火鸡汤，控制单段篇幅便于手机阅读。
+4. 守住知乎体结构与痛快收束：第 1 节前导语精炼在 100–160 字（分 2–4 短段），正文保留或补齐纯数字编号小节 1、2、3…（6–8 节，不写 01/顿号/小标题）；对话一律用直角引号「」（嵌套用『』），顶格写、每段 1–3 句、段落空行、对话独立成段，不用形容词解释情绪；高潮由主角亲手兑现并利落收尾，不硬凹生活烟火鸡汤。
 {_contract(title)}
 本地检查及评分提示
 {json.dumps(issues, ensure_ascii=False)}
@@ -851,7 +872,8 @@ class _StudioCalls:
 
 class _Candidate:
     def __init__(self, calls, title, answer, raw, previous=None, *, run_remote_review=True):
-        self.story = split_paragraph_walls(raw)
+        # 含明确元内容/JSON 泄漏的原样保真以便硬门禁拦截；正常故事执行知乎体确定性标准化排版
+        self.story = format_zhihu_story(raw) if raw else split_paragraph_walls(raw)
         self.chain = calls.chain
         self.local_only = not run_remote_review
         # Inserting line breaks inside JSON can hide a structured payload and
@@ -930,7 +952,7 @@ class _Candidate:
             log.info("Studio 影子检查记录了严格模式下会暂缓的稿件")
         execution_mode = ("web_light_single_session" if self.local_only
                           else "api_independent_review")
-        meta = dict(rubric_version="v6.6-light-harness", execution_mode=execution_mode,
+        meta = dict(rubric_version="v6.6.6-zhihu-spec", execution_mode=execution_mode,
                     local_verified=bool(self.local_only),
                     gate_mode=mode, polished=polished,
                     review_available=bool(self.review), scores=self.scores, total=self.total,

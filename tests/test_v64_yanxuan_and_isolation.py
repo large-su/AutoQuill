@@ -94,7 +94,7 @@ class WebModeZeroApiIsolationTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["model_chain"]["channel"], "web")
         self.assertEqual(result["studio_meta"]["web_sends"], 1)
-        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.6-light-harness")
+        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.6.6-zhihu-spec")
         self.assertEqual(result["studio_meta"]["execution_mode"], "web_light_single_session")
         self.assertTrue(result["studio_meta"]["local_verified"])
         iso.assert_not_called()

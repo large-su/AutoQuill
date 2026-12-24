@@ -89,7 +89,7 @@ class StudioStructureGateTest(unittest.TestCase):
         self.assertIn("不把强情节题", draft)
         self.assertIn("不强行改成生活流", architect)
         self.assertIn("全篇不少于 3400 字", draft)
-        self.assertIn("不超过 6400 字", draft)
+        self.assertIn("不超过 7800 字", draft)
         self.assertIn("编号小节", studio.build_polish_prompt("题目", make_story(), []))
 
 

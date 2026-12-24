@@ -132,14 +132,33 @@ def clean_story_markdown(text):
     return "\n\n".join(paras)
 
 
+def _sequential_numeric_heading_indices(paras):
+    """识别独占一行的连续纯数字分节号（1, 2, 3… 至少 3 节），用于富文本加粗渲染。"""
+    nums = [(i, int(p)) for i, p in enumerate(paras) if re.fullmatch(r"[1-9]\d?", p)]
+    start = next((pos for pos, (_, val) in enumerate(nums) if val == 1), None)
+    if start is None:
+        return set()
+    run = [nums[start]]
+    for item in nums[start + 1:]:
+        if item[1] == run[-1][1] + 1:
+            run.append(item)
+        else:
+            break
+    return {idx for idx, _ in run} if len(run) >= 3 else set()
+
+
 def story_markdown_to_html(text):
-    """故事 md → 粘贴 HTML：`## **N**` → `<p><b>N</b></p>`，`**x**` → `<b>x</b>`。
+    """故事 md → 粘贴 HTML：`## **N**` 或连续纯数字分节 `1`/`2`/`3` → `<p><b>N</b></p>`，`**x**` → `<b>x</b>`。
 
     知乎编辑器是 Draft.js，粘贴富文本时按块解析并落盘（<p>/<b> 真实
     保存）；fill 纯文本做不到格式。空段丢弃，段落转 <p> 块。"""
     paras = [p.strip() for p in re.split(r"\n\s*\n+", text or "") if p.strip()]
+    bold_headings = _sequential_numeric_heading_indices(paras)
     blocks = []
-    for p in paras:
+    for idx, p in enumerate(paras):
+        if idx in bold_headings:
+            blocks.append(f"<p><b>{p}</b></p>")
+            continue
         m = re.match(r"^#{1,6}\s*(.+)$", p)
         inner = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", m.group(1) if m else p)
         blocks.append(f"<p>{inner}</p>")

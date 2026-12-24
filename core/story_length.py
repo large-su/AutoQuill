@@ -69,9 +69,9 @@ def resolve_studio_length_policy(title):
         return dict(explicit=True, short_form=high is not None and high <= 1200,
                     target=bounds, floor=low, hard_floor=low, ceiling=high,
                     min_chapters=0, target_chapters=None)
-    return dict(explicit=False, short_form=False, target=(4000, 5200),
-                floor=3400, hard_floor=2600, ceiling=6400,
-                min_chapters=4, target_chapters=5)
+    return dict(explicit=False, short_form=False, target=(4500, 6200),
+                floor=3400, hard_floor=2600, ceiling=7800,
+                min_chapters=4, target_chapters=7)
 
 
 def is_explicit_short_form(question):

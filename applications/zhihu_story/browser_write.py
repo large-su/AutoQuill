@@ -911,8 +911,10 @@ class WriteActionsMixin:
         editor = self.page.locator(
             '.AnswerForm-editor [contenteditable="true"], '
             '[contenteditable="true"]').first
-        plain = clean_story_markdown(story)
-        self._paste_rich(editor, story_markdown_to_html(story), plain)
+        from core.zhihu_format import format_zhihu_story
+        formatted = format_zhihu_story(story)
+        plain = clean_story_markdown(formatted)
+        self._paste_rich(editor, story_markdown_to_html(formatted), plain)
 
         marker = build_draft_marker(plain or "")
         if not marker:

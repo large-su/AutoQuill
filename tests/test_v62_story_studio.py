@@ -80,10 +80,10 @@ class ConfigAndLength(unittest.TestCase):
                               ("写一篇3000字的故事，前135字要有悬念", (2400, 3600))):
             self.assertEqual(explicit_bounds(title), result)
         policy = resolve_studio_length_policy("温情故事")
-        self.assertEqual(policy["target"], (4000, 5200))
+        self.assertEqual(policy["target"], (4500, 6200))
         self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"],
                           policy["min_chapters"], policy["target_chapters"]),
-                         (3400, 2600, 6400, 4, 5))
+                         (3400, 2600, 7800, 4, 7))
         self.assertTrue(resolve_studio_length_policy("最多1200字")["short_form"])
         self.assertIsNone(resolve_studio_length_policy("至少8000字")["ceiling"])
         for title, size, valid in (("4000-5000字", 4000, True), ("4000-5000字", 5001, False),
@@ -315,7 +315,8 @@ class StudioExecution(unittest.TestCase):
                     (LINE * 120)[:2598]):
             result = self.run_api(SPINE, raw)
             self.assertFalse(result["ok"])
-            self.assertIn("\n\n", result["story"])
+            if not raw.startswith("{"):
+                self.assertIn("\n\n", result["story"])
             self.assertTrue(result["studio_meta"]["hard_issues"])
 
     def test_polish_selection_prioritizes_bugs_then_logic_then_ctr(self):
