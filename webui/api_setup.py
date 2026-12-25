@@ -137,10 +137,12 @@ def _web_llm_logged_in_for(driver):
     """对指定驱动做真实登录态检测（无论当前 WEB_DRIVER_NAME 是谁）。"""
     try:
         import importlib
+        from core.llm_route import event_scope
         from web_drivers import _DRIVER_REGISTRY
         module_path, _cls = _DRIVER_REGISTRY[driver]
         mod = importlib.import_module(module_path)
-        return bool(mod.web_llm_logged_in())
+        with event_scope("setup:check"):
+            return bool(mod.web_llm_logged_in())
     except Exception as exc:
         from web_drivers.browser_pool import (
             WebLoginCheckError, WebAccountRestricted, WebRateLimited, WorkflowCancelled,
@@ -269,9 +271,9 @@ def api_setup_test_api():
     from config import LLM_API_BASE_URL
     if not LLM_API_BASE_URL:
         raise HTTPException(400, "缺少 baseUrl（服务商配置不完整）")
-    from core.llm_route import allow_explicit_api_probe
+    from core.llm_route import allow_explicit_api_probe, event_scope
     from llm_client import call_llm_non_streaming
-    with allow_explicit_api_probe():
+    with allow_explicit_api_probe(), event_scope("setup:test_api"):
         content, _elapsed, error = call_llm_non_streaming(
             "请回复：连接成功", max_tokens=100, timeout=30,
             report_usage=False)
@@ -314,6 +316,14 @@ def _start_login_thread(kind, flow_call, log_name, web_driver=None):
                 # 前端随后照旧用 zhihu-check 实测确认）
                 from webui.browser_tasks import clear_zhihu_login_stale
                 clear_zhihu_login_stale()
+            if kind == "zhihu":
+                try:
+                    from core import route_metrics
+                    route_metrics.record_login_trigger(
+                        provider="Zhihu", ok=bool(ok), event="setup:login",
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             if not ok:
                 _login_error = msg
         except Exception as exc:
@@ -357,6 +367,15 @@ def api_setup_zhihu_check():
         clear_zhihu_login_stale()
     else:
         mark_zhihu_login_stale(detail)
+    try:
+        from core import route_metrics
+        route_metrics.record_login_check(
+            provider="Zhihu",
+            status="ready" if logged_in else "logged_out",
+            event="setup:check",
+        )
+    except Exception:  # noqa: BLE001
+        pass
     log.info("知乎登录态检查：%s（%s）", "有效" if logged_in else "失效", detail)
     return {"ok": True, "logged_in": logged_in, "detail": detail}
 

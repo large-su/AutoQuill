@@ -1003,6 +1003,12 @@ class AutomationScheduler:
         except Exception as exc:       # noqa: BLE001 校核状态不该拖垮状态接口
             log.debug("站点进度状态组装失败：%s", exc)
             sp = {"ok": False, "snapshot": None, "reconcile": []}
+        try:
+            from core import route_metrics
+            route_stats = route_metrics.get_summary(days=7, day=day, now=now)
+        except Exception as exc:       # noqa: BLE001 统计状态不该拖垮自动化接口
+            log.debug("路由统计组装失败：%s", exc)
+            route_stats = {}
         return {
             "now": now.strftime("%Y-%m-%dT%H:%M:%S"),
             "plan": plan,
@@ -1024,6 +1030,8 @@ class AutomationScheduler:
             "notes": day_data.get("notes") or [],
             # 线上进度事实（校核快照）：UI 只渲染，不自己算
             "site_progress": sp,
+            # 轻量化路由/发信/登录统计（UI 展示：网页路由、事件细分、发信、登录触发）
+            "route_stats": route_stats,
             # 单次任务轴 + 两张详情卡的数据（UI 用；缺数据时返回空结构不报错）
             "single": _single_axis_payload(day, day_data, plan, now=now),
         }

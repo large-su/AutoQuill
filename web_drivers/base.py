@@ -626,7 +626,8 @@ class WebLLMDriver:
         生成超时时标记会话损坏，下次自动新开。
         """
         self._pace_before_send()
-        if reuse_session and self._can_reuse_session():
+        reused = bool(reuse_session and self._can_reuse_session())
+        if reused:
             log.info("web_drivers: 复用当前会话继续提问（单链路一会话）")
             self.setup()
             self._mark_session_used(prompt)
@@ -642,6 +643,14 @@ class WebLLMDriver:
         try:
             self._last_send_at = time.monotonic()
             send()
+            try:
+                from core import route_metrics
+                route_metrics.record_web_send(
+                    reused_session=reused,
+                    provider=getattr(self, "provider_name", None) or type(self).__name__,
+                )
+            except Exception:  # noqa: BLE001
+                pass
             self._refresh_session_id()
             completed = self.wait_complete(max_wait=self.config.get("max_wait"))
             if not completed:

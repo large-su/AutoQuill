@@ -60,6 +60,9 @@ data/state/story_diversity.json.*.tmp
 data/state/funnel_metrics.json
 data/state/funnel_metrics.tmp
 data/state/funnel_metrics.json.*.tmp
+data/state/route_metrics.json
+data/state/route_metrics.tmp
+data/state/route_metrics.json.*.tmp
 
 # Python
 __pycache__/

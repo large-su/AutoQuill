@@ -139,7 +139,7 @@ class TaskRunner:
 
     # ---------------- 启动 ----------------
 
-    def start(self, spec: _RunSpec, *, checkin_context=None):
+    def start(self, spec: _RunSpec, *, checkin_context=None, event=None):
         """Accept one run and return its handle for internal callers."""
         from core.llm_route import current_route
         with self._lock:
@@ -150,6 +150,7 @@ class TaskRunner:
             control = {
                 "id": self._run_seq,
                 "route": frozen_route,
+                "event": (event or f"manual:{spec.mode}"),
                 "stop": threading.Event(),
                 "finished": threading.Event(),
                 "watchdog_stop": threading.Event(),
@@ -229,7 +230,10 @@ class TaskRunner:
                     control["last_generation_check"] = snapshot["at"]
 
             from core.llm_route import route_scope
-            with route_scope(control.get("route")) as active_route, cancellation_scope(_run_cancel_reason), generation_activity_scope(_observe_generation):
+            is_llm_mode = spec.mode in ("generate", "single", "clean", "batch",
+                                        "profile", "general_profile")
+            run_event = control.get("event") or f"manual:{spec.mode}"
+            with route_scope(control.get("route"), event=run_event, record=is_llm_mode) as active_route, cancellation_scope(_run_cancel_reason), generation_activity_scope(_observe_generation):
                 control["route"] = active_route
                 _check_cancel()
                 # 防卡死：workflow 内部有阻塞 input()（zhihu.py:204 手动选题编号），
@@ -648,7 +652,5 @@ def _audit_log_lines(audit):
             f"平均段长比 {para['avg_ratio']:.0%}")
     # 具体判定依据由 generate_clean_with_retry 统一打日志，这里不重复
     return lines
-
-runner = TaskRunner()
 
 runner = TaskRunner()

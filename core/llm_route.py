@@ -23,6 +23,7 @@ log = logging.getLogger(__name__)
 ALLOWED_ROUTES = ("api", "web")
 
 _ACTIVE_ROUTE: ContextVar[str | None] = ContextVar("autoquill_active_llm_route", default=None)
+_ACTIVE_EVENT: ContextVar[str | None] = ContextVar("autoquill_active_llm_event", default=None)
 _EXPLICIT_API_PROBE: ContextVar[bool] = ContextVar("autoquill_explicit_api_probe", default=False)
 
 
@@ -60,8 +61,27 @@ def is_api_route() -> bool:
     return current_route() == "api"
 
 
+def current_event(default: str = "other") -> str:
+    """返回当前执行上下文关联的事件标识（自动化作业 / 手动任务 / 设置检查）。"""
+    ev = _ACTIVE_EVENT.get()
+    return ev if ev else default
+
+
 @contextmanager
-def route_scope(mode=None):
+def event_scope(event: str | None):
+    """为当前上下文绑定事件标签，便于路由、发信与登录统计准确归因。"""
+    if not event:
+        yield current_event()
+        return
+    token = _ACTIVE_EVENT.set(str(event).strip())
+    try:
+        yield str(event).strip()
+    finally:
+        _ACTIVE_EVENT.reset(token)
+
+
+@contextmanager
+def route_scope(mode=None, *, event: str | None = None, record: bool = True):
     """为整个任务或工作流冻结不可变路由快照。禁止在已冻结上下文内切换到相反路由。"""
     frozen = _ACTIVE_ROUTE.get()
     if mode is None:
@@ -73,9 +93,18 @@ def route_scope(mode=None):
                 f"当前任务路由已冻结为 {frozen}，禁止嵌套切换为 {route}"
             )
     token = _ACTIVE_ROUTE.set(route)
+    ev_token = _ACTIVE_EVENT.set(str(event).strip()) if event else None
+    if record and frozen is None:
+        try:
+            from core import route_metrics
+            route_metrics.record_route(route, event=current_event())
+        except Exception:  # noqa: BLE001
+            pass
     try:
         yield route
     finally:
+        if ev_token is not None:
+            _ACTIVE_EVENT.reset(ev_token)
         _ACTIVE_ROUTE.reset(token)
 
 

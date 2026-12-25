@@ -25,6 +25,7 @@ class DeepSeekAuthObserver:
         self.page = page
         self._rejection = None
         self._ignore_auth_errors = ignore_auth_errors
+        self._telemetry_logged = False
         page.on("requestfinished", self._request_finished)
 
     def _request_finished(self, request):
@@ -80,6 +81,13 @@ class DeepSeekAuthObserver:
                 from web_drivers.account_status import remember_status
                 message = ("DeepSeek 网页端触发频率限制（HTTP 429），已自动停止发送以保护账号，请稍后再试")
                 remember_status("DeepSeek", "rate_limited", message)
+                if not self._telemetry_logged:
+                    self._telemetry_logged = True
+                    try:
+                        from core import route_metrics
+                        route_metrics.record_rate_limited(provider="DeepSeek")
+                    except Exception:  # noqa: BLE001
+                        pass
                 raise WebRateLimited(message)
             restricted_code = next((c for c in (code, biz_code)
                                     if c in _RESTRICTED_CODES), None)
@@ -93,6 +101,13 @@ class DeepSeekAuthObserver:
             detail = f"HTTP {status}"
             if auth_code is not None:
                 detail += f"，认证码 {auth_code}"
+            if not self._telemetry_logged:
+                self._telemetry_logged = True
+                try:
+                    from core import route_metrics
+                    route_metrics.record_login_required(provider="DeepSeek")
+                except Exception:  # noqa: BLE001
+                    pass
             raise WebLoginRequired(
                 "DeepSeek 网页登录已失效"
                 f"（{detail}），"

@@ -180,11 +180,14 @@ def _visit(name, login, timeout, discover=False):
     url = _validate(name)
     if pool.profile_in_use() or pool.live_browsers() or not pool._browser_lock.acquire(blocking=False):
         return remember_status(name, "busy")
+    visited = False
+    outcome = None
     try:
         # Recheck under the launch lock; browser.start also holds the profile lease.
         if pool.profile_in_use() or pool.live_browsers():
             return remember_status(name, "busy")
         with pool.create_browser(headless=not login) as browser:
+            visited = True
             page = browser.context.new_page()
             observe_account(name, page, login=login)
             try:
@@ -214,10 +217,13 @@ def _visit(name, login, timeout, discover=False):
                             result["capabilities"] = refresh_capabilities(name, page)
                             with _lock:
                                 _states[name] = dict(result)
+                        outcome = result
                         return result
                     if not login and result["status"] in ("logged_out", "challenge"):
+                        outcome = result
                         return result
                     page.wait_for_timeout(500)
+                outcome = result
                 return result
             finally:
                 page.close()
@@ -226,11 +232,27 @@ def _visit(name, login, timeout, discover=False):
     except pool.ProfileBusy:
         return remember_status(name, "busy")
     except pool.WebLoginRequired as exc:
-        return remember_status(name, "logged_out", str(exc))
+        outcome = remember_status(name, "logged_out", str(exc))
+        return outcome
     except Exception:
         # Browser errors can include page content/URLs. Keep status messages static.
-        return remember_status(name, "unknown")
+        outcome = remember_status(name, "unknown")
+        return outcome
     finally:
+        if visited:
+            try:
+                from core import route_metrics
+                st = (outcome or {}).get("status") or "unknown"
+                if login:
+                    route_metrics.record_login_trigger(
+                        provider=name, ok=(st == "ready"), event="setup:login",
+                    )
+                else:
+                    route_metrics.record_login_check(provider=name, status=st)
+                if st == "rate_limited":
+                    route_metrics.record_rate_limited(provider=name)
+            except Exception:  # noqa: BLE001
+                pass
         pool._browser_lock.release()
 
 

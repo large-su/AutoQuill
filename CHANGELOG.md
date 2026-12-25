@@ -5,6 +5,24 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.6.8 — 2026-12-25
+
+### Added
+
+- **轻量化路由、网页发信与登录统计（`core/route_metrics.py`、`core/llm_route.py`、`automation/scheduler.py`、`webui/automation_api.py`）**：
+  - 新增纯本地、零网络、线程安全的原子计数与 14 天滚动持久化模块 `core/route_metrics.py`（落盘至 `data/state/route_metrics.json`，已纳入 `.gitignore` 排除，严格不记录任何提示词、正文或账号凭证）；
+  - 在 `route_scope()` 新增上下文事件标签 `event_scope()` / `current_event()`，接入 `automation/executor.py`、`webui/run_manager.py`、`web_drivers/base.py`、`llm_client.py`、`web_drivers/deepseek.py`、`web_drivers/deepseek_auth.py`、`web_drivers/account_status.py` 与 `webui/api_setup.py`，精准统计网页路由 vs API 路由总次数、按事件细分（全链路撰写 / 回复评论 / 打卡互动 / 发布草稿 / 手动任务 / 账号检查 / 登录引导）、网页版发消息数（区分新开对话与复用会话）、API 请求数、登录状态检测数、主动触发登录数及登录失效/HTTP 429 限流拦截数；
+  - 新增接口 `GET /api/automation/route-stats` 并在 `/api/automation` 状态快照中附带 `route_stats`，前端「自动化」界面新增**「路由与调用统计」**轻量化监控卡（支持今日 / 近 7 天切换、零 API 串台徽标、四项核心指标、按事件细分表与可折叠最近轨迹）。
+- **交互式项目演进图谱（`docs/AUTOQUILL-EVOLUTION.html`）**：梳理自 V1.0.0 至 v6.6.8 的 89 个真实演进版本，采用纯离线单文件图解化设计（六大时代互动路线图 SVG、四组前后对比跃迁卡、各月版本密度柱状图、四维能力速览表及可搜索/按时代筛选的版本档案）。
+- 新增 9 项 v6.6.8 专项回归测试（`tests/test_v668_route_metrics_and_lead_hygiene.py`），覆盖真实线上导语标签泄漏复现与剥离、括号/加粗/独立行/正文标签变体清理、正常正文名词保护、Studio 零二次发送清洗及路由/发信/登录统计聚合与接口暴露。
+
+### Fixed
+
+- **彻底消除故事开篇「导语：」等结构标签泄漏**（`core/story_text.py`、`core/zhihu_format.py`、`core/story_studio.py`、`story_prompt.py`、`applications/zhihu_story/prompts.py`）：
+  - 根因修复：针对模型偶发把提示词里的结构词「导语」「引子」「正文」照抄进正文首行（如 `导语：我嫁进侯府头一夜…`）导致发布稳定性波动的问题，在全链路提示词中显式禁止输出「导语：」「引子：」「正文：」等结构标签字样，明确导语即正文前几段自然开篇；
+  - 确定性兜底：新增纯本地零 LLM 的 `strip_structural_labels()` 并接入 `format_zhihu_story()` 与 `clean_story_output()`，确定性剥离文首 `导语：` / `【导语】` / `**导语**：` / `开篇导语：` / `引子：` / `楔子：` / 独立 `导语` 行、第 1 节前后 `正文：` / `【正文】` 以及文末独立 `（完）`/`全文完` 标签，同时严格保护「导语写得太烂…」「引子点着了…」「「导语：别信他。」」等正常正文不被误伤；Studio 体检基于清洗后首行判定 `_BAD_OPENING`，避免因模型偶发输出 `【导语】` 浪费额外网页发送。
+- **修复「自动化」页面顶栏胶囊状态空白与运行器重复实例化**（`webui/static/automation.js`、`webui/run_manager.py`）：`renderAutoState()` 补齐顶栏 `今天 / 下次 / 时段` 三个状态胶囊的实时渲染（修复此前长期停留在 `-` 的缺陷），并清理 `webui/run_manager.py` 末尾重复的 `runner = TaskRunner()` 语句。
+
 ## v6.6.6 — 2026-12-24
 
 ### Added

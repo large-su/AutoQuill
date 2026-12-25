@@ -341,6 +341,117 @@ _COMPLETION_LABEL_PREFIX_RE = re.compile(
 _MARKDOWN_TITLE_RE = re.compile(r'^#{1,6}\s+')
 _BOOK_TITLE_RE = re.compile(r'^《[^》\n]{1,30}》$')
 
+# 结构标签清洗（v6.6.8）：模型偶发把提示词里的「导语」「引子」「正文」照抄进正文。
+# 判据严格避免误伤正常正文（如「导语写得太烂…」「引子点着了…」「正文。」）：
+#   1. 独立标签行：整行仅为结构标签（可带 # / ** / 【】 / [] / 尾部冒号，不含句号/问号/叹号）；
+#   2. 行首内联前缀：必须带明确分隔符——要么有【】/[]/**包裹，要么紧跟中英文冒号「：/:」。
+_STRUCTURAL_STANDALONE_RE = re.compile(
+    r'^(?:#{1,6}\s*)?(?:\*{1,2}|_{1,2}|【|\[)?'
+    r'(?:开篇|故事)?(?:导语|引子|楔子|前言|正文(?:部分|开始|如下)?)'
+    r'(?:】|\]|\*{1,2}|_{1,2})?\s*[：:]?$'
+)
+_STRUCTURAL_INLINE_PREFIX_RE = re.compile(
+    r'^(?:'
+    r'(?:【|\[|\*{1,2}|_{1,2})(?:开篇|故事)?(?:导语|引子|楔子|前言|正文)(?:】|\]|\*{1,2}|_{1,2})\s*[：:]?\s*'
+    r'|(?:开篇|故事)?(?:导语|引子|楔子|前言|正文)\s*[：:]\s*'
+    r')'
+)
+_STRUCTURAL_BODY_ONLY_STANDALONE_RE = re.compile(
+    r'^(?:#{1,6}\s*)?(?:\*{1,2}|_{1,2}|【|\[)?'
+    r'正文(?:部分|开始|如下)?'
+    r'(?:】|\]|\*{1,2}|_{1,2})?\s*[：:]?$'
+)
+_STRUCTURAL_BODY_INLINE_PREFIX_RE = re.compile(
+    r'^(?:(?:【|\[|\*{1,2}|_{1,2})正文(?:】|\]|\*{1,2}|_{1,2})\s*[：:]?\s*|正文\s*[：:]\s*)'
+)
+_TRAILING_END_MARKER_RE = re.compile(
+    r'^(?:[（(【\[]\s*(?:全文)?完结?\s*[）)】\]]|[—\-·\s]{1,4}完[—\-·\s]{1,4}|全文完[。！!]?)$'
+)
+
+
+def has_leading_structural_label(text):
+    """检测文首是否仍残留「导语：」「【导语】」「引子：」「正文：」等结构标签。"""
+    if not text or not str(text).strip():
+        return False
+    for raw_line in str(text).replace('\r\n', '\n').replace('\r', '\n').split('\n'):
+        stripped = raw_line.strip(' \t\u3000\u200b\ufeff')
+        if not stripped:
+            continue
+        return bool(
+            _STRUCTURAL_STANDALONE_RE.fullmatch(stripped)
+            or _STRUCTURAL_INLINE_PREFIX_RE.match(stripped)
+        )
+    return False
+
+
+def strip_structural_labels(text):
+    """确定性剥离模型误输出的结构标签（「导语：」「【导语】」「引子：」「正文：」及文末「（完）」）。
+
+    纯本地零 LLM 调用、严格幂等，且只剥离显式结构标记，绝不误伤正常正文
+    （如「导语写得太烂…」「引子点着了…」「正文。」「「导语：别信他。」」）。
+    """
+    if not text or not str(text).strip():
+        return text
+    raw = str(text).replace('\r\n', '\n').replace('\r', '\n')
+    lines = raw.split('\n')
+
+    # 1) 文首：剥离独立标签行或显式带冒号/括号/加粗前缀的「导语：」「引子：」「正文：」
+    idx = 0
+    n = len(lines)
+    while idx < n:
+        stripped = lines[idx].strip(' \t\u3000\u200b\ufeff')
+        if not stripped:
+            idx += 1
+            continue
+        remaining_nonempty = sum(1 for ln in lines[idx + 1:] if ln.strip())
+        if _STRUCTURAL_STANDALONE_RE.fullmatch(stripped) and remaining_nonempty >= 1:
+            lines[idx] = ''
+            idx += 1
+            continue
+        m = _STRUCTURAL_INLINE_PREFIX_RE.match(stripped)
+        if m:
+            rest = stripped[m.end():].lstrip()
+            if rest:
+                lines[idx] = rest
+                continue
+            if remaining_nonempty >= 1:
+                lines[idx] = ''
+                idx += 1
+                continue
+        break
+
+    # 2) 第 1 节标题前后：清理插在导语与第 1 节之间的独立「正文 / 正文：/【正文】」行，
+    #    以及紧跟第 1 节首行前的「正文：」前缀。
+    nonempty_idx = [i for i, ln in enumerate(lines) if ln.strip()]
+    for pos, line_i in enumerate(nonempty_idx):
+        s = lines[line_i].strip(' \t\u3000\u200b\ufeff')
+        if is_chapter_heading_line(s):
+            # 第 1 节之前紧邻的一行若是独立「正文」标签，删除
+            if pos > 0:
+                prev_i = nonempty_idx[pos - 1]
+                prev_s = lines[prev_i].strip(' \t\u3000\u200b\ufeff')
+                if _STRUCTURAL_BODY_ONLY_STANDALONE_RE.fullmatch(prev_s):
+                    lines[prev_i] = ''
+            # 第 1 节之后第一行若有「正文：」前缀，剥离前缀
+            if pos + 1 < len(nonempty_idx):
+                next_i = nonempty_idx[pos + 1]
+                next_s = lines[next_i].strip(' \t\u3000\u200b\ufeff')
+                bm = _STRUCTURAL_BODY_INLINE_PREFIX_RE.match(next_s)
+                if bm and next_s[bm.end():].lstrip():
+                    lines[next_i] = next_s[bm.end():].lstrip()
+            break
+
+    # 3) 文末独立「（完）」「【全文完】」「全文完」标签（仅在正文至少 3 个非空行时）
+    nonempty_idx = [i for i, ln in enumerate(lines) if ln.strip()]
+    if len(nonempty_idx) >= 3:
+        last_i = nonempty_idx[-1]
+        last_s = lines[last_i].strip(' \t\u3000\u200b\ufeff')
+        if _TRAILING_END_MARKER_RE.fullmatch(last_s):
+            lines[last_i] = ''
+
+    cleaned = '\n'.join(lines).strip()
+    return cleaned if cleaned else text.strip()
+
 
 def clean_story_output(text):
     """
@@ -443,6 +554,21 @@ def clean_story_output(text):
         if _BOOK_TITLE_RE.fullmatch(stripped) and body_lines_after >= 2:
             start_idx = first + 1
             continue
+
+        # 4) 结构标签（「导语：」「【导语】」「引子：」「正文：」等，保守仅文首）
+        if _STRUCTURAL_STANDALONE_RE.fullmatch(stripped) and body_lines_after >= 1:
+            start_idx = first + 1
+            continue
+        sm = _STRUCTURAL_INLINE_PREFIX_RE.match(stripped)
+        if sm:
+            rest = stripped[sm.end():].lstrip()
+            if rest:
+                lines[first] = rest
+                start_idx = first
+                continue
+            if body_lines_after >= 1:
+                start_idx = first + 1
+                continue
         break
 
     cleaned = '\n'.join(lines[start_idx:end_idx]).strip()

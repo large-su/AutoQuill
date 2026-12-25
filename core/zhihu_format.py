@@ -18,7 +18,12 @@ from __future__ import annotations
 
 import re
 
-from core.story_text import is_chapter_heading_line, story_content_issues
+from core.story_text import (
+    has_leading_structural_label,
+    is_chapter_heading_line,
+    story_content_issues,
+    strip_structural_labels,
+)
 
 # 可归一化的非标准章节行（仅在构成 1,2,3... 连续序列且 ≥3 节时转换）
 _CN_DIGITS = {
@@ -342,7 +347,8 @@ def format_zhihu_story(text, *, max_para_len=72, trigger_para_len=85):
     # 含明确模型元内容/JSON 泄漏的原样交回上游门禁拦截，绝不静默修饰掩盖
     if story_content_issues(raw):
         return raw
-    formatted = normalize_chapter_headings(raw)
+    formatted = strip_structural_labels(raw)
+    formatted = normalize_chapter_headings(formatted)
     formatted = convert_to_corner_quotes(formatted)
     formatted = trim_excess_em_dashes(formatted, max_outside=3)
     formatted = split_zhihu_paragraphs(
@@ -359,6 +365,7 @@ def zhihu_format_audit(text, title=""):
             "lead_chars": 0, "chapters": 0, "paragraphs": 0,
             "avg_para_chars": 0.0, "long_paragraphs": 0,
             "curly_quotes": 0, "corner_quotes": 0, "has_indent": False,
+            "has_structural_label": False,
         }
     lines = [ln for ln in raw.splitlines() if ln.strip()]
     has_indent = any(ln[0] in (" ", "\t", "\u3000") for ln in lines)
@@ -386,4 +393,5 @@ def zhihu_format_audit(text, title=""):
         "curly_quotes": raw.count("“") + raw.count("”"),
         "corner_quotes": raw.count("「"),
         "has_indent": has_indent,
+        "has_structural_label": has_leading_structural_label(raw),
     }

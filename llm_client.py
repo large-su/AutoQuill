@@ -100,6 +100,11 @@ def _call_llm_streaming(user_message, max_tokens, temperature=None,
     _reasoning = {"n": 0, "total": 0}
 
     try:
+        try:
+            from core import route_metrics
+            route_metrics.record_api_call(provider=LLM_API_MODEL, label=label)
+        except Exception:  # noqa: BLE001
+            pass
         response = requests.post(
             url, headers=headers, json=payload,
             timeout=(LLM_API_CONNECT_TIMEOUT, LLM_API_STREAM_READ_TIMEOUT),
@@ -347,6 +352,11 @@ def call_llm_non_streaming(user_message, max_tokens, temperature=None,
 
     start = time.time()
     try:
+        try:
+            from core import route_metrics
+            route_metrics.record_api_call(provider=LLM_API_MODEL, label="non_streaming")
+        except Exception:  # noqa: BLE001
+            pass
         resp = requests.post(url, headers=headers, json=payload,
                              timeout=timeout)
         resp.encoding = "utf-8"  # 强制 UTF-8，避免响应头无 charset 时中文乱码

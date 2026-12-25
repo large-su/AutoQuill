@@ -12,6 +12,8 @@
 let autoData = null;
 let autoTimer = null;
 let autoSaveTimer = null;
+let autoRouteRange = "today";   // "today" | "window"（4 秒轮询期间保持用户所选视角）
+let autoRouteRecentOpen = false;
 
 /* ── 表单编辑保护（2026-09-25 修：用户实测「每日 N 篇」改几遍都弹回旧值）────
    事故链：面板每 4 秒轮询一次状态并**整块重建**配置表单（box.innerHTML=…），
@@ -110,6 +112,7 @@ async function loadAutomation() {
   renderAutoState();
   renderAutoProgress();
   renderAutoProgressFact();
+  renderAutoRouteStats();
   renderAutoTimeline();
   renderAutoSingleAxis();
   renderAutoSingleCards();
@@ -186,6 +189,16 @@ function renderAutoState() {
   else if (st.summary && st.summary.in_window === false) { text = "运行中 · 时段外待机"; }
   if (el) { el.textContent = text; el.className = "auto-state " + cls; }
   if (pill) pill.textContent = text;
+  const sTop = st.summary || {};
+  const dayPill = $("autoDayPill");
+  if (dayPill) dayPill.textContent = "今天 · " + (String(st.now || "").slice(0, 10) || "-");
+  const nextPill = $("autoNextPill");
+  if (nextPill) {
+    const nxt = sTop.next_job || {};
+    nextPill.textContent = "下次 · " + (nxt.planned_at ? autoClock(nxt.planned_at) : "暂无");
+  }
+  const winPill = $("autoWindowPill");
+  if (winPill) winPill.textContent = "时段 · " + (sTop.window_label || "-");
   const on = !!st.enabled;
   if ($("autoStartBtn")) $("autoStartBtn").hidden = on;
   if ($("autoStopBtn")) $("autoStopBtn").hidden = !on;
@@ -258,6 +271,154 @@ function renderAutoProgress() {
       : "写作时段外不派活；反馈任务仍按固定时间独立采集，程序未运行不会回填过去观测")
     + "</div></div>";
   box.innerHTML = html;
+}
+
+const AR_GROUP_TAG = {
+  automation: ["自动化", "auto"],
+  manual: ["手动", "manual"],
+  setup: ["设置", "setup"],
+  other: ["其他", "other"],
+};
+const AR_KIND_TEXT = {
+  route: "进入路由",
+  web_send: "网页发消息",
+  api_call: "API 调用",
+  login_check: "登录检测",
+  login_trigger: "触发登录",
+  login_required: "登录失效",
+  rate_limited: "限流拦截",
+};
+
+function renderAutoRouteStats() {
+  const box = $("autoRouteStats");
+  if (!box) return;
+  const rs = (autoData || {}).route_stats;
+  if (!rs || (!rs.today && !rs.window)) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const isWin = autoRouteRange === "window";
+  const bucket = (isWin ? rs.window : rs.today) || {};
+  const t = bucket.totals || {};
+  const events = bucket.events || [];
+  const recent = (rs.today && rs.today.recent) || bucket.recent || [];
+  const activeRoute = rs.active_route || "web";
+  const activeDriver = rs.active_driver || "DeepSeek";
+  const winDays = (rs.window && rs.window.days) || 7;
+  const routesTotal = Number(t.routes_total || 0);
+  const webRoutes = Number(t.web_routes || 0);
+  const apiRoutes = Number(t.api_routes || 0);
+  const webSends = Number(t.web_sends || 0);
+  const webNew = Number(t.web_new_chats || 0);
+  const webReuse = Number(t.web_reused_chats || 0);
+  const apiCalls = Number(t.api_calls || 0);
+  const loginChecks = Number(t.login_checks || 0);
+  const loginTriggers = Number(t.login_triggers || 0);
+  const loginReq = Number(t.login_required || 0);
+  const rateLim = Number(t.rate_limited || 0);
+  const alerts = loginReq + rateLim;
+
+  const routeBadge = activeRoute === "web"
+    ? "<span class=\"ar-badge web\">网页路由 · " + esc(activeDriver) + "</span>"
+    : "<span class=\"ar-badge api\">API 路由</span>";
+  const guardBadge = activeRoute === "web"
+    ? ((apiCalls === 0 && apiRoutes === 0)
+        ? "<span class=\"ar-badge ok\">✓ 零 API 串台</span>"
+        : "<span class=\"ar-badge warn\">含 API 调用 " + apiCalls + " 次</span>")
+    : "";
+
+  let html = "<div class=\"ar-head\">"
+    + "<div class=\"ar-title-wrap\"><span class=\"ar-title\">⇄ 路由与调用统计</span>"
+    + routeBadge + guardBadge + "</div>"
+    + "<div class=\"ar-tabs\" role=\"tablist\">"
+    + "<button type=\"button\" class=\"ar-tab" + (!isWin ? " on" : "") + "\" data-range=\"today\">今日</button>"
+    + "<button type=\"button\" class=\"ar-tab" + (isWin ? " on" : "") + "\" data-range=\"window\">近 " + winDays + " 天</button>"
+    + "</div></div>";
+
+  html += "<div class=\"ar-kpis\">"
+    + "<div class=\"ar-kpi\"><div class=\"k\">路由总访问</div>"
+    + "<div class=\"v\">" + routesTotal + "<span class=\"u\"> 次</span></div>"
+    + "<div class=\"s\">网页版 <b>" + webRoutes + "</b> · API <b>" + apiRoutes + "</b></div></div>"
+
+    + "<div class=\"ar-kpi\"><div class=\"k\">网页版发消息</div>"
+    + "<div class=\"v\">" + webSends + "<span class=\"u\"> 条</span></div>"
+    + "<div class=\"s\">新对话 <b>" + webNew + "</b> · 复用会话 <b>" + webReuse + "</b></div></div>"
+
+    + "<div class=\"ar-kpi\"><div class=\"k\">触发登录 / 状态检测</div>"
+    + "<div class=\"v\">" + loginTriggers + "<span class=\"u\"> 次登录</span></div>"
+    + "<div class=\"s\">检测 <b>" + loginChecks + "</b> 次"
+    + (alerts > 0
+        ? " · <span class=\"ar-err\">失效 " + loginReq + " / 限流 " + rateLim + "</span>"
+        : " · <span class=\"ar-ok\">0 异常拦截</span>")
+    + "</div></div>"
+
+    + "<div class=\"ar-kpi\"><div class=\"k\">API 请求计数</div>"
+    + "<div class=\"v" + (activeRoute === "web" && apiCalls === 0 ? " ar-ok" : "") + "\">"
+    + apiCalls + "<span class=\"u\"> 次</span></div>"
+    + "<div class=\"s\">" + (activeRoute === "web" && apiCalls === 0
+        ? "<span class=\"ar-ok\">纯网页通道 · 0 Token</span>"
+        : "实际 HTTP API 发包数")
+    + "</div></div>"
+    + "</div>";
+
+  if (!events.length) {
+    html += "<div class=\"ar-empty\">" + (isWin ? "近 " + winDays + " 天" : "今天")
+      + "暂无路由、发信或登录记录（自动化或手动任务运行后实时累计）</div>";
+  } else {
+    html += "<div class=\"ar-table-wrap\"><table class=\"ar-table\"><thead><tr>"
+      + "<th>事件来源</th><th>网页路由</th><th>API 路由</th>"
+      + "<th>网页发消息</th><th>登录检测</th><th>触发登录</th><th>异常拦截</th>"
+      + "</tr></thead><tbody>";
+    events.forEach(function (ev) {
+      const grp = AR_GROUP_TAG[ev.group] || AR_GROUP_TAG.other;
+      const evAlerts = Number(ev.login_required || 0) + Number(ev.rate_limited || 0);
+      const sendCell = ev.web_sends
+        ? (ev.web_sends + "<span class=\"ar-dim\">（新" + (ev.web_new_chats || 0)
+           + "/复" + (ev.web_reused_chats || 0) + "）</span>")
+        : "<span class=\"ar-dim\">0</span>";
+      html += "<tr>"
+        + "<td><span class=\"ar-gtag " + grp[1] + "\">" + grp[0] + "</span>" + esc(ev.label || ev.event) + "</td>"
+        + "<td class=\"num" + (ev.web_routes ? " hi" : "") + "\">" + (ev.web_routes || 0) + "</td>"
+        + "<td class=\"num" + (ev.api_routes ? " warn" : " ar-dim") + "\">" + (ev.api_routes || 0) + "</td>"
+        + "<td class=\"num\">" + sendCell + "</td>"
+        + "<td class=\"num\">" + (ev.login_checks || 0) + "</td>"
+        + "<td class=\"num" + (ev.login_triggers ? " hi" : " ar-dim") + "\">" + (ev.login_triggers || 0) + "</td>"
+        + "<td class=\"num" + (evAlerts ? " ar-err" : " ar-dim") + "\">"
+        + (evAlerts ? ("失效" + (ev.login_required || 0) + "/限" + (ev.rate_limited || 0)) : "0")
+        + "</td></tr>";
+    });
+    html += "</tbody></table></div>";
+  }
+
+  if (recent.length) {
+    html += "<details class=\"ar-recent\"" + (autoRouteRecentOpen ? " open" : "") + ">"
+      + "<summary>今日最近轨迹（" + recent.length + " 条）</summary><div class=\"ar-rec-list\">";
+    recent.slice(0, 10).forEach(function (item) {
+      html += "<div class=\"ar-rec-row\">"
+        + "<span class=\"tm\">" + esc(String(item.at || "").slice(11, 19)) + "</span>"
+        + "<span class=\"ev\">" + esc(item.label || item.event || "-") + "</span>"
+        + "<span class=\"kd\">" + esc(AR_KIND_TEXT[item.kind] || item.kind || "") + "</span>"
+        + "<span class=\"dt\">" + esc(item.detail || "")
+        + (item.provider ? (" · " + esc(item.provider)) : "") + "</span>"
+        + "</div>";
+    });
+    html += "</div></details>";
+  }
+
+  box.innerHTML = html;
+  box.querySelectorAll(".ar-tab").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      autoRouteRange = btn.dataset.range === "window" ? "window" : "today";
+      renderAutoRouteStats();
+    });
+  });
+  const det = box.querySelector(".ar-recent");
+  if (det) {
+    det.addEventListener("toggle", function () {
+      autoRouteRecentOpen = det.open;
+    });
+  }
 }
 
 function renderAutoTimeline() {
@@ -738,7 +899,7 @@ async function saveAutoPlan() {
       autoData = d.status;
       autoDirty = false;           // 服务端已确认 → 解除保护
       autoSaveRetry = 0;
-      renderAutoState(); renderAutoProgress(); renderAutoTimeline();
+      renderAutoState(); renderAutoProgress(); renderAutoRouteStats(); renderAutoTimeline();
       renderAutoSingleAxis(); renderAutoSingleCards();
       setTimeout(flushAutoRender, 0);
     }
@@ -760,7 +921,7 @@ async function autoPost(path, body) {
     });
     const d = await r.json();
     if (d && d.status) autoData = d.status;
-    renderAutoState(); renderAutoProgress(); renderAutoTimeline();
+    renderAutoState(); renderAutoProgress(); renderAutoRouteStats(); renderAutoTimeline();
     renderAutoSingleAxis(); renderAutoSingleCards(); renderAutoTaskConfig();
   } catch (e) { /* 忽略 */ }
 }

@@ -97,6 +97,13 @@ def api_automation_run_now(body: _RunNowBody):
             "status": get_scheduler().status()}
 
 
+@router.get("/api/automation/route-stats")
+def api_automation_route_stats(days: int = 7):
+    """轻量化路由、网页发信与登录统计（默认今日 + 近 7 天汇总）。"""
+    from core import route_metrics
+    return route_metrics.get_summary(days=days)
+
+
 @router.get("/api/automation/history")
 def api_automation_history(days: int = 7):
     """最近 N 天的台账（默认 7 天；UI 的历史视图）。"""

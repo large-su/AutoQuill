@@ -138,6 +138,13 @@ class DeepSeekDriver(WebLLMDriver):
             raise WebAccountRestricted(state["message"])
         if parsed.scheme == "https" and parsed.netloc == "chat.deepseek.com" and parsed.path.rstrip("/") in (
                 "/sign_in", "/sign-in", "/login"):
+            if not getattr(page, "_aq_login_req_recorded", False):
+                try:
+                    page._aq_login_req_recorded = True
+                    from core import route_metrics
+                    route_metrics.record_login_required(provider="DeepSeek")
+                except Exception:  # noqa: BLE001
+                    pass
             from web_drivers.browser_pool import WebLoginRequired
             raise WebLoginRequired(
                 "DeepSeek 网页登录已失效，请在设置中重新登录后继续")
@@ -660,6 +667,7 @@ def web_llm_logged_in():
     if profile_in_use() or live_browsers() > 0:
         remember_status("DeepSeek", "busy")
         raise WebLoginCheckError("浏览器正在使用中，请在当前任务结束后检查")
+    check_status = None
     try:
         with _browser_lock:
             with create_browser(headless=True) as browser:
@@ -677,19 +685,27 @@ def web_llm_logged_in():
                     while time.monotonic() < deadline:
                         try:
                             auth.raise_if_rejected()
-                        except (WebAccountRestricted, WebRateLimited):
+                        except WebRateLimited:
+                            check_status = "rate_limited"
+                            raise
+                        except WebAccountRestricted:
+                            check_status = "restricted"
                             raise
                         except WebLoginRequired:
+                            check_status = "logged_out"
                             remember_status("DeepSeek", "logged_out")
                             return False
                         if urlsplit(page.url).path.rstrip("/") == "/banned":
+                            check_status = "restricted"
                             raise WebAccountRestricted(remember_status(
                                 "DeepSeek", "restricted")["message"])
                         state = _deepseek_login_state(page)
                         if state is not None:
-                            remember_status("DeepSeek", "ready" if state else "logged_out")
+                            check_status = "ready" if state else "logged_out"
+                            remember_status("DeepSeek", check_status)
                             return state
                         page.wait_for_timeout(250)
+                    check_status = "unknown"
                     remember_status("DeepSeek", "unknown")
                     raise WebLoginCheckError(
                         "DeepSeek 页面尚未就绪，可能正在加载或验证；请稍后重试检测")
@@ -702,10 +718,18 @@ def web_llm_logged_in():
         raise
     except Exception as exc:
         log.warning("DeepSeek 登录检查暂不可用：%s", type(exc).__name__)
+        check_status = "unknown"
         remember_status("DeepSeek", "unknown")
         raise WebLoginCheckError(
             "DeepSeek 登录检查暂不可用（浏览器或网络异常），请稍后重试；"
             "这不表示账号已退出登录") from exc
+    finally:
+        if check_status is not None:
+            try:
+                from core import route_metrics
+                route_metrics.record_login_check(provider="DeepSeek", status=check_status)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def login_deepseek_web_flow(timeout=300):
@@ -739,6 +763,7 @@ def login_deepseek_web_flow(timeout=300):
         with _browser_lock:
             with create_browser(headless=False) as browser:
                 page = browser.context.new_page()
+                ok = False
                 try:
                     from playwright.sync_api import TimeoutError as NavigationTimeout
                     try:
@@ -753,9 +778,17 @@ def login_deepseek_web_flow(timeout=300):
                         page.wait_for_timeout(500)  # 等 SPA 跳回主页
                         if _deepseek_login_state(page) is True:
                             browser.save_storage_state()
+                            ok = True
                             return True, "检测到登录成功"
                     return False, f"超时（{timeout // 60} 分钟）未检测到登录"
                 finally:
+                    try:
+                        from core import route_metrics
+                        route_metrics.record_login_trigger(
+                            provider="DeepSeek", ok=ok, event="setup:login",
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
                     page.close()
     except Exception as exc:
         from web_drivers.browser_pool import ProfileBusy

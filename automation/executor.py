@@ -97,7 +97,11 @@ def _full_chain(job, should_stop=None, progress=None):
     # 工作流那侧零行为变化）。翻转兜底只在当天最后一班（is_last_of_day）。
     checkin_ctx = _checkin_context(job)
     try:
-        run = runner.start(_RunSpec(mode=mode, rounds=rounds), checkin_context=checkin_ctx)
+        run = runner.start(
+            _RunSpec(mode=mode, rounds=rounds),
+            checkin_context=checkin_ctx,
+            event="auto:full_chain",
+        )
     except Exception as exc:  # HTTP 409 表示有任务先占用了运行器
         raise BrowserBusy("启动失败（可能已有任务在运行）：%s" % exc) from exc
     while True:
@@ -213,6 +217,11 @@ def _publish_drafts(job, should_stop=None, progress=None):
             # 租约被抢（登录引导/并发实例）：不算失败，顺延重排
             raise BrowserBusy(str(exc))
         except ZhihuLoginRequired as exc:
+            try:
+                from core import route_metrics
+                route_metrics.record_login_required(provider="Zhihu", event="auto:publish_drafts")
+            except Exception:  # noqa: BLE001
+                pass
             raise NeedHuman(str(exc))
         finally:
             try:
@@ -222,6 +231,11 @@ def _publish_drafts(job, should_stop=None, progress=None):
         if r.get("reason") == "need_login":
             # 登录失效：调度器收到 NeedHuman 会暂停全部自动化并通知人工，
             # 绝不记成「发布失败」而反复重试（也不该静默跳过）
+            try:
+                from core import route_metrics
+                route_metrics.record_login_required(provider="Zhihu", event="auto:publish_drafts")
+            except Exception:  # noqa: BLE001
+                pass
             raise NeedHuman(r.get("detail") or LOGIN_EXPIRED_MSG)
         ok = bool(r.get("ok"))
         if ok and not job.get("dry_run"):
@@ -313,9 +327,14 @@ def _checkin(job, should_stop=None, progress=None):
     b = None
     active_route = None
     try:
-        with route_scope() as active_route:
+        with route_scope(event="auto:checkin") as active_route:
             b = get_browser()
             if not b.is_logged_in():
+                try:
+                    from core import route_metrics
+                    route_metrics.record_login_required(provider="Zhihu", event="auto:checkin")
+                except Exception:  # noqa: BLE001
+                    pass
                 raise NeedHuman(LOGIN_EXPIRED_MSG)
             _sync_progress(b, note="打卡顺带校核")
 
@@ -402,9 +421,14 @@ def _reply_comment(job, should_stop=None, progress=None):
     b = None
     active_route = None
     try:
-        with route_scope() as active_route:
+        with route_scope(event="auto:reply_comment") as active_route:
             b = get_browser()          # 共享实例（懒启动，内部自己拿锁）
             if not b.is_logged_in():
+                try:
+                    from core import route_metrics
+                    route_metrics.record_login_required(provider="Zhihu", event="auto:reply_comment")
+                except Exception:  # noqa: BLE001
+                    pass
                 raise NeedHuman(LOGIN_EXPIRED_MSG)
             _sync_progress(b, note="回复评论前校核")
             r = reply_task.run_reply_job(b, count=count, dry_run=dry_run,
@@ -489,6 +513,11 @@ def _feedback_refresh(job, should_stop=None, progress=None):
     if result.get("status") == "busy":
         raise BrowserBusy(result.get("message") or "浏览器正忙")
     if result.get("need_login"):
+        try:
+            from core import route_metrics
+            route_metrics.record_login_required(provider="Zhihu", event="auto:feedback_refresh")
+        except Exception:  # noqa: BLE001
+            pass
         raise NeedHuman(result.get("message") or "反馈看板需要重新登录")
 
     count = int(result.get("count") or 0)
