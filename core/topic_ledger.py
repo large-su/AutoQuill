@@ -105,7 +105,9 @@ def record(url, title="", meta=None):
                     "chars", "chapters", "mode",
                     "q_score", "q_followers", "q_answers", "q_likes", "q_hot",
                     "q_new_pv", "q_daily_pv", "q_opportunity_score",
-                    "q_source_pool", "q_new_answers", "q_track"):
+                    "q_opportunity_s", "q_decision_mode", "q_ref_likes",
+                    "q_ref_age_days", "q_source_pool", "q_new_answers",
+                    "q_track"):
             val = meta.get(key)
             if val is not None and val != "":
                 rec[key] = str(val)

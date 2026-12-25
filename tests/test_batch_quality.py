@@ -27,7 +27,8 @@ class RunBatchQualityAnchorsTest(unittest.TestCase):
         src = inspect.getsource(WorkflowBase.run_batch)
         self.assertIn("_batch_generate_api_quality", src)
         self.assertIn("_batch_generate_web_quality", src)
-        self.assertIn("_apply_prior_to_scores(scored)", src)
+        # v6.7.0：批量成稿择优只评价成稿本身，不再叠加重复题材先验乘数
+        self.assertNotIn("_apply_prior_to_scores", src)
 
 
 class _FakeCollector:
@@ -262,40 +263,33 @@ class BatchQualityGenerationTest(unittest.TestCase):
         self.assertEqual(fake.seen, [1, 2, 3])
 
 
-class ApplyPriorToScoresTest(unittest.TestCase):
+class BatchDiversityAndMetadataTest(unittest.TestCase):
 
-    def test_sort_by_score_times_genre_prior(self):
-        scored = [
-            {"title": "量子计算书籍推荐", "score": 20},
-            {"title": "有没有甜甜的小说推荐？", "score": 10},
-        ]
+    def test_single_style_collect_passes_batch_texts_and_preserves_topic_meta(self):
+        seen_batch_args = []
 
-        def _mult(title):
-            return 3.0 if "甜" in title else 1.0
+        class _TrackingCollector:
+            def __init__(self):
+                self.last_topic_meta = {}
+                self.idx = 0
 
-        with mock.patch("core.feedback_loop.topic_genre_multiplier",
-                        side_effect=_mult):
-            out = BatchGenerationMixin._apply_prior_to_scores(scored)
-        self.assertEqual(out[0]["title"], "有没有甜甜的小说推荐？")
-        self.assertEqual(out[0]["prior_boost"], 3.0)
-        self.assertEqual(out[0]["score_weighted"], 30.0)
+            def extract_content(self, extra_avoid=None, batch_texts=None):
+                seen_batch_args.append(list(batch_texts or []))
+                self.idx += 1
+                self.last_topic_meta = {"q_decision_mode": "exploit_radar", "q_opportunity_s": 5000 + self.idx}
+                return (f"题{self.idx}", f"正文{self.idx}", {"likes": 300}, f"https://www.zhihu.com/question/{self.idx}")
 
-    def test_disabled_keeps_original_order(self):
-        scored = [
-            {"title": "量子计算书籍推荐", "score": 20},
-            {"title": "有没有甜甜的小说推荐？", "score": 10},
-        ]
-        with mock.patch("config.story.TOPIC_PRIOR_IN_SCORE", False):
-            out = BatchGenerationMixin._apply_prior_to_scores(scored)
-        self.assertEqual(out[0]["title"], "量子计算书籍推荐")
+        fake = _TrackingCollector()
+        mats = WorkflowBase._collect_materials_single_style(fake, 2)
+        self.assertEqual(len(mats), 2)
+        self.assertEqual(seen_batch_args[0], [])
+        self.assertEqual(len(seen_batch_args[1]), 1)
+        self.assertIn("题1", seen_batch_args[1][0])
+        self.assertEqual(mats[0]["topic_meta"]["q_opportunity_s"], 5001)
+        self.assertEqual(mats[1]["topic_meta"]["q_opportunity_s"], 5002)
 
-    def test_multiplier_failure_does_not_block(self):
-        scored = [{"title": "题", "score": 5}]
-        with mock.patch("core.feedback_loop.topic_genre_multiplier",
-                        side_effect=RuntimeError("no data")):
-            out = BatchGenerationMixin._apply_prior_to_scores(scored)
-        self.assertEqual(out[0]["prior_boost"], 1.0)
-        self.assertEqual(out[0]["score_weighted"], 5.0)
+    def test_batch_scoring_no_longer_has_genre_prior_distortion(self):
+        self.assertFalse(hasattr(BatchGenerationMixin, "_apply_prior_to_scores"))
 
 
 if __name__ == "__main__":

@@ -302,12 +302,12 @@ class FeedbackLoopTest(unittest.TestCase):
               "title": "有没有甜甜的恋爱故事？"}
         self.assertEqual(ZhihuWorkflow._dom_score(q2), 1000)
 
-    def test_dom_score_downweights_recommend_topics(self):
-        """求推荐类降权 ×0.6（P3）：仍可被选中，只是排在其它题后面。"""
+    def test_dom_score_does_not_downweight_recommend_topics(self):
+        """v6.7.0 起取消标题降权：推荐类与普通题按同一互动卡分进入回答实证。"""
         from workflows.zhihu import ZhihuWorkflow
         q = {"likes": 100, "comments": 4, "is_hot": True,
              "title": "有没有甜甜的小说推荐？"}
-        self.assertEqual(ZhihuWorkflow._dom_score(q), 600)
+        self.assertEqual(ZhihuWorkflow._dom_score(q), 1000)
 
     def test_classify_genre_basic(self):
         self.assertEqual(classify_genre("有没有好看的病娇双男主文？"),

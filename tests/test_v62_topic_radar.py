@@ -397,21 +397,17 @@ class BrowserUtilsV62Test(unittest.TestCase):
         from workflows.zhihu import ZhihuWorkflow
         wf = ZhihuWorkflow()
         batch_src = inspect.getsource(wf._select_batch)
-        for anchor in ('candidates[:count]', 'q["href"] not in avoid',
-                       "MAX_SELECT_SCREENS", "RuntimeError",
-                       "_apply_story_filter", "_dom_score", "is_hot",
-                       "scroll_feed", "fetch_radar_candidates",
-                       "opportunity_score", "is_micro_story_title",
-                       "MICRO_STORY_AUTO_SKIP"):
+        for anchor in ("picked[:count]", "recall_candidates",
+                       "allocate_verify_batch", "MAX_SELECT_SCREENS",
+                       "RuntimeError", "_dom_score", "is_hot",
+                       "scroll_feed", "MICRO_STORY_AUTO_SKIP"):
             self.assertIn(anchor, batch_src)
         for forbidden in ("open_question", "open_new_page", "_pick_best("):
             self.assertNotIn(forbidden, batch_src)
         auto_src = inspect.getsource(wf._extract_auto_parallel)
-        self.assertIn('key=lambda r: (r.get("footer") or {}).get("likes")',
-                      auto_src)
-        self.assertIn("reverse=True", auto_src)
-        self.assertIn("is_narrative_story_reference", auto_src)
-        self.assertIn("opportunity_score", auto_src)
+        self.assertIn("verify_question_answers", auto_src)
+        self.assertIn("select_best_verified", auto_src)
+        self.assertIn("record_topic_decision", auto_src)
 
 
 class WorkflowRadarV62Test(unittest.TestCase):
@@ -432,12 +428,13 @@ class WorkflowRadarV62Test(unittest.TestCase):
     def _call_select(self, radar_candidates, *, source="recommend",
                      micro_skip=True, avoid=None, count=2):
         browser = mock.Mock()
+        browser.get_recommend_questions.return_value = []
         with mock.patch("core.topic_radar.fetch_radar_candidates",
                         return_value=radar_candidates) as fetch, \
+                mock.patch("core.topic_selector.fetch_author_pool_candidates",
+                           return_value=[]), \
                 mock.patch("core.topic_ledger.is_published",
                            return_value=False), \
-                mock.patch("core.feedback_loop.topic_genre_multiplier",
-                           return_value=1.0), \
                 mock.patch("config.story.QUESTION_SOURCE", source), \
                 mock.patch("config.story.ENABLE_STORY_FILTER", True), \
                 mock.patch("config.story.MICRO_STORY_AUTO_SKIP", micro_skip,
@@ -445,54 +442,50 @@ class WorkflowRadarV62Test(unittest.TestCase):
                 mock.patch("config.story.TOPIC_RADAR_HOT_ENABLE", True,
                            create=True), \
                 mock.patch.object(self.wf, "_scan_recommend",
-                                  side_effect=AssertionError("不应扫描 DOM")):
+                                  return_value=([], [], [])):
             result = self.wf._select_batch(browser, avoid=avoid, count=count)
         return result, fetch
 
     def test_select_batch_radar_sorted_filtered_and_sliced(self):
         cands = [
-            self._radar_candidate(1, "有没有让人泪目的悬疑故事", 50),
-            self._radar_candidate(2, "写个微小说故事", 99),
-            self._radar_candidate(3, "被排除的故事", 98),
-            self._radar_candidate(4, "古代甜文故事", 90),
+            self._radar_candidate(1, "有没有让人泪目的悬疑故事", 50, daily_pv=6000, daily_new_answers=3),
+            self._radar_candidate(2, "写个微小说故事", 99, daily_pv=90000, daily_new_answers=0),
+            self._radar_candidate(3, "被排除的故事", 98, daily_pv=80000, daily_new_answers=0),
+            self._radar_candidate(4, "古代甜文故事", 90, daily_pv=20000, daily_new_answers=3),
         ]
         result, fetch = self._call_select(
             cands, avoid={"https://www.zhihu.com/question/3"}, count=2)
         fetch.assert_called_once()
-        # 微故事被跳过；按 opportunity_score 降序；取前 2
+        # 微故事被跳过；按机会分 S 降序；取前 2
         self.assertEqual([q["qid"] for q in result], ["4", "1"])
-        self.assertGreater(result[0]["score"], result[1]["score"])
+        self.assertGreater(result[0]["opportunity_s"], result[1]["opportunity_s"])
 
-    def test_select_batch_applies_genre_multiplier(self):
+    def test_select_batch_does_not_distort_radar_with_genre_multiplier(self):
         cands = [
-            self._radar_candidate(1, "有没有让人泪目的悬疑故事", 50),
-            self._radar_candidate(2, "古代甜文故事", 80),
+            self._radar_candidate(1, "有没有让人泪目的悬疑故事", 50, daily_pv=6000, daily_new_answers=3),
+            self._radar_candidate(2, "古代甜文故事", 80, daily_pv=18000, daily_new_answers=3),
         ]
-        with mock.patch("core.topic_radar.fetch_radar_candidates",
-                        return_value=cands), \
-                mock.patch("core.topic_ledger.is_published",
-                           return_value=False), \
-                mock.patch("core.feedback_loop.topic_genre_multiplier",
-                           side_effect=lambda t: 2.0 if "悬疑" in t else 1.0), \
-                mock.patch("config.story.QUESTION_SOURCE", "recommend"), \
-                mock.patch("config.story.ENABLE_STORY_FILTER", True):
-            result = self.wf._select_batch(mock.Mock(), count=2)
-        self.assertEqual(result[0]["qid"], "1")
-        self.assertEqual(result[0]["score"], 100.0)
+        result, _fetch = self._call_select(cands, count=2)
+        self.assertEqual(result[0]["qid"], "2")
+        self.assertEqual(result[0]["opportunity_s"], 9000.0)
 
     def test_ledger_published_filtered(self):
         cands = [self._radar_candidate(1, "有没有让人泪目的悬疑故事", 50)]
+        browser = mock.Mock()
+        browser.get_recommend_questions.return_value = []
         with mock.patch("core.topic_radar.fetch_radar_candidates",
                         return_value=cands), \
+                mock.patch("core.topic_selector.fetch_author_pool_candidates",
+                           return_value=[]), \
                 mock.patch("core.topic_ledger.is_published",
                            return_value=True), \
                 mock.patch("config.story.QUESTION_SOURCE", "recommend"), \
                 mock.patch("config.story.ENABLE_STORY_FILTER", False), \
                 mock.patch.object(self.wf, "_scan_recommend",
-                                  side_effect=AssertionError("不应回退")):
-            # 雷达候选全部过滤后回退 DOM（这里 DOM 被 mock 报错，证明走了回退）
-            with self.assertRaises(AssertionError):
-                self.wf._select_batch(mock.Mock(), count=1)
+                                  return_value=([], [], [])):
+            # 雷达与 DOM 候选均已发布 → 无可用候选抛出 RuntimeError
+            with self.assertRaises(RuntimeError):
+                self.wf._select_batch(browser, count=1)
 
     def test_custom_and_invited_never_use_radar(self):
         for source in ("custom", "invited"):
@@ -502,6 +495,8 @@ class WorkflowRadarV62Test(unittest.TestCase):
                       "followers": 10, "answers": 2}]
             with mock.patch("core.topic_radar.fetch_radar_candidates",
                             side_effect=AssertionError("不应调用雷达")) as fetch, \
+                    mock.patch("core.topic_ledger.is_published",
+                               return_value=False), \
                     mock.patch("config.story.QUESTION_SOURCE", source), \
                     mock.patch("config.story.ENABLE_STORY_FILTER", False), \
                     mock.patch.object(self.wf, "_scan_recommend",
@@ -519,6 +514,10 @@ class WorkflowRadarV62Test(unittest.TestCase):
                   "answers": 2}]
         with mock.patch("core.topic_radar.fetch_radar_candidates",
                         return_value=[]), \
+                mock.patch("core.topic_selector.fetch_author_pool_candidates",
+                           return_value=[]), \
+                mock.patch("core.topic_ledger.is_published",
+                           return_value=False), \
                 mock.patch("config.story.QUESTION_SOURCE", "recommend"), \
                 mock.patch("config.story.ENABLE_STORY_FILTER", False), \
                 mock.patch.object(self.wf, "_scan_recommend",
@@ -527,51 +526,27 @@ class WorkflowRadarV62Test(unittest.TestCase):
         scan.assert_called_once()
         self.assertEqual(result[0]["href"], cards[0]["href"])
 
-    def test_ai_pick_best_copies_radar_traffic_signals(self):
-        good = [{
-            "q": {"title": "悬疑故事", "href": "u1",
-                  "daily_pv": 5000, "answers": 80, "new_answer_num": 4,
-                  "is_hot": True, "radar_source": "hot",
-                  "opportunity_score": 88.5},
-            "answer": "参考", "footer": {"likes": 30}}]
-        captured = {}
-
-        def fake_screen(cards, **kwargs):
-            captured["cards"] = cards
-            return cards[:1]
-
-        with mock.patch("config.story.QUESTION_AI_SCREEN", True), \
-                mock.patch("story_scoring.screen_question_pool",
-                           side_effect=fake_screen):
-            best = self.wf._ai_pick_best(good)
-        self.assertIs(best, good[0])
-        card = captured["cards"][0]
-        self.assertEqual(card["daily_pv"], 5000)
-        self.assertEqual(card["answers"], 80)
-        self.assertEqual(card["new_answers"], 4)
-        self.assertTrue(card["is_hot"])
-        self.assertEqual(card["radar_source"], "hot")
-        self.assertEqual(card["opportunity_score"], 88.5)
-        self.assertIn("_raw", card)
-
-    def _run_extract(self, candidates, results, *, ai_pick=None,
-                     adaptive_length=100, adaptive_likes=0):
+    def _run_extract(self, candidates, results, *, story_filter=True,
+                     min_length=100, min_likes=0):
         browser = mock.Mock()
         attempted = set()
-        with mock.patch.object(self.wf, "_select_batch",
-                               return_value=candidates), \
-                mock.patch.object(self.wf, "_extract_batch_parallel",
-                                  return_value=results), \
-                mock.patch.object(self.wf, "_adaptive_min_length",
-                                  return_value=adaptive_length), \
-                mock.patch.object(self.wf, "_adaptive_min_likes",
-                                  return_value=adaptive_likes), \
-                mock.patch.object(self.wf, "_material_likes_pass",
-                                  return_value=(True, "")), \
-                mock.patch.object(self.wf, "_ai_pick_best",
-                                  return_value=ai_pick), \
-                mock.patch.object(self.wf, "_remember_topic"):
-            out = self.wf._extract_auto_parallel(browser, attempted)
+        with tempfile.TemporaryDirectory() as tmp:
+            decisions_fp = pathlib.Path(tmp) / "topic_decisions.jsonl"
+            authors_fp = pathlib.Path(tmp) / "story_authors.json"
+            ledger_fp = pathlib.Path(tmp) / "published_topics.jsonl"
+            with mock.patch("core.topic_selector._decisions_path", lambda: decisions_fp), \
+                    mock.patch("core.topic_selector._authors_path", lambda: authors_fp), \
+                    mock.patch("core.topic_ledger._ledger_path", lambda: ledger_fp), \
+                    mock.patch("config.story.MIN_ANSWER_LENGTH", min_length), \
+                    mock.patch("config.story.MATERIAL_MIN_LIKES", min_likes), \
+                    mock.patch("config.story.ENABLE_STORY_FILTER", story_filter), \
+                    mock.patch("config.story.ENABLE_MATERIAL_LIKES_GATE", min_likes > 0), \
+                    mock.patch.object(self.wf, "_select_batch",
+                                      return_value=candidates), \
+                    mock.patch.object(self.wf, "_extract_batch_parallel",
+                                      return_value=results), \
+                    mock.patch.object(self.wf, "_remember_topic"):
+                out = self.wf._extract_auto_parallel(browser, attempted)
         return out, attempted
 
     def test_extract_auto_parallel_radar_fail_closed_narrative_gate(self):
@@ -609,8 +584,8 @@ class WorkflowRadarV62Test(unittest.TestCase):
         self.assertGreaterEqual(out[1], 2)
 
     def test_extract_auto_parallel_dom_legacy_keeps_likes_sort(self):
-        q1 = {"title": "故事A", "href": "u1", "score": 1}
-        q2 = {"title": "故事B", "href": "u2", "score": 2}
+        q1 = {"title": "故事A", "href": "https://www.zhihu.com/question/1", "score": 1}
+        q2 = {"title": "故事B", "href": "https://www.zhihu.com/question/2", "score": 2}
         results = [
             {"q": q1, "title": "故事A", "can_answer": True,
              "answer": "短参考" * 30, "footer": {"likes": 10}},
@@ -618,7 +593,7 @@ class WorkflowRadarV62Test(unittest.TestCase):
              "answer": "短参考" * 30, "footer": {"likes": 80}},
         ]
         out, _attempted = self._run_extract(
-            [q1, q2], results, adaptive_length=10)
+            [q1, q2], results, story_filter=False, min_length=10)
         self.assertEqual(out[0], "故事B")
 
     def test_select_batch_has_empty_round_guard_anchor(self):

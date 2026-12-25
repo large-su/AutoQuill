@@ -135,71 +135,12 @@ def build_score_preview(story):
 
 def _local_screen_candidates(candidates, keep_best_only=False, *,
                              topic_preference=None):
-    """网页模式纯本地候选筛选排序（0 次网页模型调用）。
-
-    结合热点雷达机会分、互动点赞、题型受众先验与同龄读者偏好排序，
-    直接排除明显非故事清单/散文随笔题，替代高风险的多轮网页 LLM 筛选。
-    """
-    from core.detectors import order_prefer_large_audience, topic_type_multiplier
-    _BAD_TITLE_RE = re.compile(
-        r"求书单|书单推荐|写作教程|怎么写小说|如何写小说|写作变现|"
-        r"家乡值得记录|平淡日常随笔|推荐几本|推书单"
-    )
-
-    def _safe_float(val, default=0.0):
-        try:
-            n = float(val)
-            return n if math.isfinite(n) else default
-        except (TypeError, ValueError):
-            return default
-
-    from core import topic_strategy
-    recent_tracks = (topic_strategy.load_recent_published_tracks(12)
-                     if topic_strategy.strategy_enabled() else [])
-    scored = []
-    for pos, cand in enumerate(candidates):
-        title = str((cand or {}).get("title") or "").strip()
-        if _BAD_TITLE_RE.search(title):
-            continue
-        ans = str((cand or {}).get("answer") or "").strip()
-        opp = _safe_float(cand.get("opportunity_score"), 0.0)
-        likes = _safe_float(cand.get("likes") or (cand.get("footer") or {}).get("likes"), 0.0)
-        base = opp if opp > 0 else (math.log1p(max(0.0, likes)) * 12.0 + 30.0)
-        if len(ans) >= 1200:
-            base += 8.0
-        elif len(ans) < 300:
-            base -= 10.0
-        mult = topic_type_multiplier(title)
-        strat_m = _safe_float(cand.get("_strategy_multiplier"), 0.0)
-        if strat_m > 0:
-            mult *= strat_m
-        elif topic_strategy.strategy_enabled():
-            _tr, _tw, _cw, combined = topic_strategy.candidate_strategy_multiplier(
-                title, recent_tracks=recent_tracks, answer=ans)
-            mult *= combined
-        if callable(topic_preference):
-            try:
-                pref = topic_preference(title)
-                if pref is not None and math.isfinite(float(pref)):
-                    mult *= float(pref)
-            except Exception:
-                pass
-        scored.append((base * mult, -pos, cand))
-
-    if not scored:
-        # 全部命中保守排除时回退原顺序，避免空转重拉
-        kept = order_prefer_large_audience(list(candidates), title_key="title")
-    else:
-        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        kept = order_prefer_large_audience([item[2] for item in scored], title_key="title")
-
+    """网页模式纯本地候选筛选排序（0 次网页模型调用，完全委托给 core.topic_selector）。"""
+    from core import topic_selector
+    kept = topic_selector.rank_candidates_unified(candidates)
     top_title = str((kept[0] or {}).get("title") or "")[:30] if kept else ""
-    top_track = (
-        (kept[0] or {}).get("track") or topic_strategy.classify_track(top_title)
-        if kept else ""
-    )
-    log.info("问题池筛选（Web 模式纯本地排序，0 次模型调用）：保留 %d/%d 题，首选「%s」[%s]",
-             len(kept), len(candidates), top_title, top_track or "其他故事")
+    log.info("问题池筛选（Web 模式纯本地排序，0 次模型调用）：保留 %d/%d 题，首选「%s」",
+             len(kept), len(candidates or ()), top_title)
     return [kept[0]] if (keep_best_only and kept) else kept
 
 
@@ -283,14 +224,14 @@ def screen_question_pool(candidates, keep_best_only=False, *, topic_preference=N
     if not candidates:
         return []
 
-    # v6.6 网页模式轻量化：默认走纯本地确定性精选（0 次网页大模型发送，
-    # 避免写一篇故事前先消耗 1~6 次筛选请求并制造多余会话）。
+    # v6.6/v6.7 网页模式轻量化：fail-closed 强制本地排序（仅显式 "llm" 才调网页模型，
+    # 拼写错误或任意非 llm 配置均保持 0 次额外网页发送）
     if route == "web":
         try:
             from config.story import WEB_TOPIC_SCREEN_MODE
         except Exception:
             WEB_TOPIC_SCREEN_MODE = "local"
-        if str(WEB_TOPIC_SCREEN_MODE or "local").strip().lower() == "local":
+        if str(WEB_TOPIC_SCREEN_MODE or "local").strip().lower() != "llm":
             return _local_screen_candidates(
                 candidates, keep_best_only=keep_best_only,
                 topic_preference=topic_preference,
@@ -586,13 +527,13 @@ def score_stories(stories_data):
 
     is_web_mode = current_route() == "web"
 
-    # v6.6 网页模式轻量化：默认用本地质量分排序（0 次额外网页发送）
+    # v6.6/v6.7 网页模式轻量化：fail-closed 强制本地评分（仅显式 "llm" 才调网页模型）
     if is_web_mode:
         try:
             from config.story import WEB_BATCH_SCORE_MODE
         except Exception:
             WEB_BATCH_SCORE_MODE = "local"
-        if str(WEB_BATCH_SCORE_MODE or "local").strip().lower() == "local":
+        if str(WEB_BATCH_SCORE_MODE or "local").strip().lower() != "llm":
             return _local_score_stories(stories_data)
 
     log.info(f"=" * 50)

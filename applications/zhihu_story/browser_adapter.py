@@ -48,6 +48,7 @@ from .browser_utils import (   # noqa: F401
     _NAV_TIMEOUT,
     _PRIMARY_ANSWER_JS,
     _RECOMMEND_QUESTIONS_JS,
+    _VISIBLE_ANSWERS_JS,
     _ZHIHU_HOME,
     EDGE_PATH,
     build_draft_marker,

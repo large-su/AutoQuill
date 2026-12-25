@@ -346,7 +346,7 @@ def audit_originality(question_title, new_text, ref_text, enable_llm=True):
             from core.llm_route import current_route
             from config.story import WEB_ORIGINALITY_MODE
             if (current_route() == "web"
-                    and str(WEB_ORIGINALITY_MODE or "local").strip().lower() == "local"):
+                    and str(WEB_ORIGINALITY_MODE or "local").strip().lower() != "llm"):
                 effective_enable_llm = False
                 log.info("原创审核（Web 模式纯本地多窗口检测，0 次额外网页调用）")
         except Exception:

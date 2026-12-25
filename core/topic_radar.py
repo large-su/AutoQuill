@@ -27,15 +27,40 @@ _RADAR_CACHE = {}                 # domain -> {"ts": monotonic, "records": [...]
 
 _DEFAULT_DOMAIN = "1000031"
 _MICRO_TITLE_RE = re.compile(
-    r"微小说|一段话|一句话|两句话|三句话|十个字|百字|写个段子|接龙|续写|指定开头")
+    r"微小说|写个段子|接龙|续写|指定开头|"
+    r"(?:用|以)[^，。？！?\n]{0,4}(?:一段话|一句话|两句话|三句话|十个字|百字)|"
+    r"(?:一段话|一句话|两句话|三句话|十个字|百字)[^，。？！?\n]{0,4}(?:写|讲|概括|故事|小说)"
+)
 
 _BOOK_LINE_RE = re.compile(
     r"^\s*(?:[-*]\s*)?(?:\d{1,3}\s*[\.、)）:：]|[①②③④⑤⑥⑦⑧⑨⑩])\s*[《〈<]")
-_NARRATIVE_ACTION_RE = re.compile(
-    r"(?:说|问|答|道|喊|叫|笑|哭|吼|看|望|盯|走|跑|冲|站|坐|躺|"
-    r"推|拉|抓|握|扔|拿|放|转身|回头|抬头|低头|打开|关上|听|想|"
-    r"点头|摇头|沉默|皱眉|叹气)")
-_DIALOGUE_RE = re.compile(r"[“\"「][^”\"」\n]{1,120}[”\"」]")
+_FENCED_CODE_RE = re.compile(r"```[\s\S]{40,}?```")
+_MD_TABLE_LINE_RE = re.compile(r"^\s*\|.+\|\s*$")
+_MD_HEADING_LINE_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S")
+_LIST_ITEM_LINE_RE = re.compile(
+    r"^\s*(?:[-*+•]\s+|\d{1,3}\s*[\.、)）]\s+|第[一二三四五六七八九十\d]+[步点条项][：:、\s])"
+)
+_EXPOSITORY_TERM_RE = re.compile(
+    r"(?:步骤|配置|命令|参数|安装|运行|接口|模块|目录|代码|架构|脚本|环境|依赖|"
+    r"仓库|提交|分支|发布|版本号|测试|校验|文档|教程|指南|实测|评测|测评|性价比|"
+    r"优点|缺点|配置清单|选购|攻略|综上|总结来说|核心原理|使用方法|注意事项|兼容性)"
+)
+_CHARACTER_ACTOR_RE = re.compile(
+    r"(?:我|他|她|爸|妈|父亲|母亲|老公|老婆|丈夫|妻子|婆婆|公公|儿子|女儿|"
+    r"哥哥|姐姐|弟弟|妹妹|爷爷|奶奶|外婆|外公|师父|师傅|小姐|夫人|少爷|王爷|皇帝|"
+    r"老板|经理|主管|同事|领导|室友|邻居|警察|医生|护士|老师|学长|闺蜜|男友|女友|前任)"
+)
+_SPEECH_ATTR_RE = re.compile(
+    r"(?:我|他|她|爸|妈|老婆|老公|老板|领导|同事|师父|夫人|小姐|医生|警察|闺蜜|室友)"
+    r"[^，。！？\n]{0,8}(?:说|问|答|道|喊|笑|骂|吼|冷声|低声|轻声|开口|回道|哽咽|冷笑|叹道)"
+)
+_STRONG_SCENE_ACTION_RE = re.compile(
+    r"(?:转身|回头|抬头|低头|皱眉|冷笑|盯着|攥紧|推开|一把|愣住|怔住|颤声|哽咽|"
+    r"轻笑|沉默|叹了口气|红了眼|咬牙|拍桌|拉住|拽住|甩开|冲进|躲在|敲门|推门|关上|"
+    r"起身|坐下|端起|放下|目光|脸色|语气|嗓音|眼神|脚步声|呼吸|心跳|伸手|抬手|"
+    r"点头|摇头|眼眶|微笑|哭了|笑了|走过去|走过来|站起身|靠在|坐在|站在|躺在)"
+)
+_DIALOGUE_RE = re.compile(r"[“\"「][^”\"」\n]{4,160}[”\"」]")
 
 
 def clear_cache():
@@ -404,25 +429,54 @@ def _num_or_zero(val):
     return num if math.isfinite(num) and num > 0 else 0.0
 
 
+def _nonneg_float(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num) or num < 0:
+        return None
+    return num
+
+
+def _paired_daily_metrics(record):
+    """成对选择同一观测窗口的 (daily_pv, daily_new_answers, confidence, source)。
+
+    关键约束（v6.7.0 审计修复）：
+      - 严格区分显式 0 与缺失 None：当日 obs_day.new_pv == 0 时，不回退到历史周流量；
+      - daily_pv 与 daily_new_answers 必须来自同一个时间窗口并按同一倍率折算，
+        若该窗口未提供 new_answer_num 则返回 None，绝不跨窗口拼接。
+    """
+    windows = (
+        ("obs_day", 1.0, 1.0, "day", None),
+        ("obs_potential", 1.0, 0.90, "potential", None),
+        ("obs_week", 1.0 / 7.0, 0.85, "week", None),
+        ("obs_hour", 14.0, 0.90, "hour", 80000.0),
+    )
+    for slot, scale, conf, src, pv_cap in windows:
+        obs = _obs(record, slot)
+        if obs is None:
+            continue
+        raw_pv = _nonneg_float(obs.get("new_pv"))
+        if raw_pv is None:
+            continue
+        daily_pv = raw_pv * scale
+        if pv_cap is not None:
+            daily_pv = min(daily_pv, pv_cap)
+        raw_na = _nonneg_float(obs.get("new_answer_num"))
+        daily_na = (raw_na * scale) if raw_na is not None else None
+        return daily_pv, daily_na, conf, src
+    return None, None, 0.0, None
+
+
 def _normalized_daily_pv(record):
-    """返回 (daily_pv, confidence, source)；无实时 PV 时 (None, 0.0, None)。"""
-    day = _obs(record, "obs_day")
-    pot = _obs(record, "obs_potential")
-    week = _obs(record, "obs_week")
-    hour = _obs(record, "obs_hour")
-    day_pv = _positive_float(day.get("new_pv")) if day else None
-    if day_pv is not None:
-        return day_pv, 1.0, "day"
-    pot_pv = _positive_float(pot.get("new_pv")) if pot else None
-    if pot_pv is not None:
-        return pot_pv, 0.90, "potential"
-    week_pv = _positive_float(week.get("new_pv")) if week else None
-    if week_pv is not None:
-        return week_pv / 7.0, 0.85, "week"
-    hour_pv = _positive_float(hour.get("new_pv")) if hour else None
-    if hour_pv is not None:
-        return min(hour_pv * 14.0, 80000.0), 0.90, "hour"
-    return None, 0.0, None
+    """返回 (daily_pv, confidence, source)；无实时 PV 或显式 0 时仅返回正向实时 PV 语义。"""
+    daily_pv, _daily_na, conf, src = _paired_daily_metrics(record)
+    if daily_pv is None or daily_pv <= 0:
+        return None, 0.0, None
+    return daily_pv, conf, src
 
 
 def _record_is_hot(record):
@@ -442,6 +496,7 @@ def _record_is_hot(record):
 
 
 def _daily_upvotes(record):
+    """仅返回真实增量日赞同（缺失返回 None，绝不用累计赞同冒充日增赞同）。"""
     for key in ("obs_day", "obs_potential", "obs_recommend"):
         obs = _obs(record, key)
         if obs and obs.get("new_upvote_num") is not None:
@@ -452,11 +507,7 @@ def _daily_upvotes(record):
     hour = _obs(record, "obs_hour")
     if hour and hour.get("new_upvote_num") is not None:
         return float(hour["new_upvote_num"]) * 14.0
-    for key in ("obs_day", "obs_potential", "obs_recommend", "obs_week", "obs_hour"):
-        obs = _obs(record, key)
-        if obs and obs.get("upvote_num") is not None:
-            return float(obs["upvote_num"])
-    return 0.0
+    return None
 
 
 def _answer_num(record):
@@ -469,17 +520,14 @@ def _answer_num(record):
 
 
 def _daily_new_answers(record):
-    value = _pick_from_observations(
-        record, "new_answer_num",
-        order=("obs_day", "obs_potential", "obs_recommend"))
-    if value is not None:
-        return float(value)
-    week = _obs(record, "obs_week")
-    if week and week.get("new_answer_num") is not None:
-        return float(week["new_answer_num"]) / 7.0
-    hour = _obs(record, "obs_hour")
-    if hour and hour.get("new_answer_num") is not None:
-        return float(hour["new_answer_num"])
+    """返回与主流量窗口成对匹配的日新增回答数（缺失保留 None，绝不跨窗口拼接）。"""
+    _pv, daily_na, _conf, src = _paired_daily_metrics(record)
+    if src is not None:
+        return daily_na
+    # 仅在完全无实时 PV 窗口时，按单一推荐观测读取
+    rec = _obs(record, "obs_recommend")
+    if rec and rec.get("new_answer_num") is not None:
+        return _nonneg_float(rec.get("new_answer_num"))
     return None
 
 
@@ -530,7 +578,8 @@ def compute_opportunity_score(record, pool_daily_pvs=None):
         demand = 40.0 * pct
     else:
         demand = 40.0 * min(1.0, math.log1p(daily_pv) / math.log1p(100000.0))
-    upvotes = max(0.0, _daily_upvotes(record))
+    raw_upvotes = _daily_upvotes(record)
+    upvotes = max(0.0, raw_upvotes) if raw_upvotes is not None else 0.0
     demand += min(15.0, 15.0 * math.log1p(upvotes) / math.log1p(1000.0))
 
     # 加速分：小时与天同时存在才比较（小时 PV × 24 对日 PV）
@@ -624,13 +673,25 @@ def _looks_like_short_aphorism(line):
 
 
 def is_narrative_story_reference(answer_text, min_chars=1200):
-    """参考回答是否是合格的多段叙事故事（而非书单/语录堆叠）。
+    """参考回答是否是合格的多段叙事故事（而非书单/教程/文档/测评/语录堆叠）。
 
     返回 (ok, reason)。fail-closed：拿不准时宁可拒绝。
     """
     raw = str(answer_text or "")
     if not raw.strip():
         return False, "empty"
+
+    # 1. 剥离 Markdown 前先拦截明显的技术文档 / 代码块 / 表格 / 多级标题
+    raw_lines = [ln for ln in raw.splitlines() if ln.strip()]
+    if _FENCED_CODE_RE.search(raw):
+        return False, "code_block_doc"
+    table_lines = sum(1 for ln in raw_lines if _MD_TABLE_LINE_RE.match(ln))
+    if table_lines >= 3:
+        return False, "markdown_table_doc"
+    heading_lines = sum(1 for ln in raw_lines if _MD_HEADING_LINE_RE.match(ln))
+    if heading_lines >= 5:
+        return False, "structured_doc_headings"
+
     cleaned = _strip_markdown(raw)
     normalized = re.sub(r"\s+", "", cleaned)
     try:
@@ -644,7 +705,7 @@ def is_narrative_story_reference(answer_text, min_chars=1200):
     if not lines:
         return False, "empty"
 
-    # 书单/推荐列表：至少 3 条编号书名行，且书单/短语录占比 > 40%
+    # 2. 书单/推荐列表：至少 3 条编号书名行，且书单/短语录占比 > 40%
     book_lines = [ln for ln in lines if _BOOK_LINE_RE.match(ln)]
     if len(book_lines) >= 3:
         bookish = sum(
@@ -653,27 +714,62 @@ def is_narrative_story_reference(answer_text, min_chars=1200):
         if bookish / len(lines) > 0.4:
             return False, "book_recommendation_list"
 
+    # 3. 教程/清单结构与中文正文比例拦截
+    list_lines = sum(1 for ln in raw_lines if _LIST_ITEM_LINE_RE.match(ln))
+    if list_lines >= 5 and (list_lines / max(1, len(raw_lines))) > 0.35:
+        return False, "tutorial_or_list_structure"
+    zh_chars = len(re.findall(r"[\u4e00-\u9fff]", normalized))
+    if (zh_chars / max(1, len(normalized))) < 0.55:
+        return False, "non_chinese_or_code"
+
     paras = [p.strip() for p in re.split(r"\n+", cleaned) if p.strip()]
     short_lines = [ln for ln in lines if len(ln) <= 35]
     dialogue = _DIALOGUE_RE.findall(cleaned)
-    actions = _NARRATIVE_ACTION_RE.findall(cleaned)
-    narrative_density = len(dialogue) + len(actions)
+    speech_attrs = _SPEECH_ATTR_RE.findall(cleaned)
+    scene_actions = _STRONG_SCENE_ACTION_RE.findall(cleaned)
+    characters = _CHARACTER_ACTOR_RE.findall(cleaned)
+    expository_hits = len(_EXPOSITORY_TERM_RE.findall(cleaned))
 
-    # 语录/金句堆叠：行普遍很短，且缺乏叙事展开（对话密集的移动端短段故事允许通过）
+    strong_narrative = len(dialogue) + len(speech_attrs) + len(scene_actions)
+
+    # 4. 语录/金句堆叠：行普遍很短且缺乏叙事展开（对话密集或强场景推进的移动端短段故事允许通过）
+    actor_paras = sum(1 for p in paras if _CHARACTER_ACTOR_RE.search(p))
     if short_lines and (len(short_lines) / len(lines) > 0.55):
         avg_line = len(normalized) / max(1, len(lines))
-        has_rich_dialogue = len(dialogue) >= 6 and narrative_density >= 12
-        if not has_rich_dialogue and (avg_line < 80 or narrative_density < max(4, len(paras))):
+        has_rich_dialogue = len(dialogue) >= 6 and strong_narrative >= 12
+        has_rich_monologue = (
+            actor_paras >= 4 and strong_narrative >= max(10, len(paras))
+            and expository_hits <= strong_narrative * 0.35
+        )
+        if not has_rich_dialogue and not has_rich_monologue and (avg_line < 80 or strong_narrative < max(6, len(paras))):
             return False, "aphorism_dump"
 
-    if len(paras) >= 4 and narrative_density >= 4:
+    # 5. 说明文 / 教程 / 产品评测 / 观点科普拦截
+    if expository_hits >= 6 and expository_hits >= strong_narrative:
+        return False, "expository_or_tutorial"
+
+    # 6. 必须具备跨段落的人物主体与叙事推进证据
+    narrative_paras = sum(
+        1 for p in paras
+        if (_DIALOGUE_RE.search(p) or _SPEECH_ATTR_RE.search(p)
+            or _STRONG_SCENE_ACTION_RE.search(p))
+    )
+    if len(characters) < 6 or actor_paras < min(3, len(paras)):
+        return False, "not_narrative"
+
+    # 6a. 对话驱动型故事（绝大多数知乎故事）
+    if len(dialogue) >= 3 and narrative_paras >= 3 and strong_narrative >= 6:
+        if expository_hits > strong_narrative * 0.6:
+            return False, "expository_or_tutorial"
         return True, "ok"
 
-    avg_len = len(normalized) / max(1, len(paras))
-    if len(paras) >= 2 and avg_len >= 150 and narrative_density >= 4:
+    # 6b. 叙述/独白驱动型故事（少量或无直接对话，但须有密集场景动作与多段推进且非说明文）
+    min_monologue_hits = max(8, len(normalized) // 220)
+    if (len(paras) >= 3 and narrative_paras >= 3
+            and strong_narrative >= min_monologue_hits
+            and expository_hits <= strong_narrative * 0.35):
         return True, "ok"
-    if len(paras) >= 2 and avg_len >= 80 and narrative_density >= max(6, len(paras) * 2):
-        return True, "ok"
+
     return False, "not_narrative"
 
 
@@ -761,8 +857,13 @@ def _first_obs_value(record, field):
     return None
 
 
-def fetch_radar_candidates(browser, avoid=None, *, domain=None, force_refresh=False):
-    """拉取并返回热题雷达候选（兼容 _select_batch 的候选字典结构）。"""
+def fetch_radar_candidates(browser, avoid=None, *, domain=None, force_refresh=False,
+                           answered_qids_out=None):
+    """拉取并返回热题雷达候选（兼容 _select_batch 的候选字典结构）。
+
+    answered_qids_out: 可选 set，收集雷达明确标为 have_answer=True 的 qid，
+    供多源召回层做全局排除（防止已答题从 DOM 推荐页或作者池重进）。
+    """
     try:
         from config import story as story_config
     except Exception:
@@ -806,9 +907,11 @@ def fetch_radar_candidates(browser, avoid=None, *, domain=None, force_refresh=Fa
 
     candidates = []
     for record in records:
-        if record.get("have_answer") is True:
-            continue
         qid = str(record.get("qid") or "")
+        if record.get("have_answer") is True:
+            if isinstance(answered_qids_out, set) and qid:
+                answered_qids_out.add(qid)
+            continue
         title = (record.get("title") or "").strip()
         if not qid or not title:
             continue
@@ -816,6 +919,7 @@ def fetch_radar_candidates(browser, avoid=None, *, domain=None, force_refresh=Fa
         if href in avoid_set or qid in avoid_qids:
             continue
         daily_pv, confidence, pv_source = _normalized_daily_pv(record)
+        daily_new_answers = _daily_new_answers(record)
         score = compute_opportunity_score(record, pool_daily_pvs=daily_pvs)
         day_obs = _obs(record, "obs_day") or {}
         new_pv = day_obs.get("new_pv")
@@ -830,6 +934,7 @@ def fetch_radar_candidates(browser, avoid=None, *, domain=None, force_refresh=Fa
             "is_hot": bool(record.get("is_hot")),
             "radar_source": record.get("radar_source") or "",
             "daily_pv": daily_pv,
+            "daily_new_answers": daily_new_answers,
             "new_pv": new_pv,
             "new_upvote_num": _first_obs_value(record, "new_upvote_num"),
             "new_answer_num": _first_obs_value(record, "new_answer_num"),

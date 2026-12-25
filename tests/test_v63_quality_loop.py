@@ -175,38 +175,26 @@ class GrowthStudioGateReportTest(unittest.TestCase):
 
 
 class RadarPriorParityTest(unittest.TestCase):
-    def test_topic_prior_prefers_new_same_age_prior_and_keeps_penalties(self):
-        from workflows.zhihu import ZhihuWorkflow
-        with patch("core.feedback_loop.topic_like_multiplier", return_value=0.5), \
-                patch("core.feedback_loop.topic_genre_multiplier", side_effect=AssertionError("旧先验不应优先")), \
-                patch("core.detectors.topic_type_multiplier", return_value=0.4), \
-                patch("config.story.STORY_DOWNWEIGHT_KEYWORDS", ["小说推荐"]), \
-                patch("config.story.STORY_DOWNWEIGHT_FACTOR", 0.6):
-            self.assertAlmostEqual(
-                ZhihuWorkflow._topic_prior_multiplier("一个普通的故事题"), 0.5 * 0.4)
-            self.assertAlmostEqual(
-                ZhihuWorkflow._topic_prior_multiplier("小说推荐的故事题"), 0.5 * 0.4 * 0.6)
-
-    def test_radar_batch_uses_shared_prior_helper(self):
+    def test_radar_batch_ranks_by_opportunity_s_without_legacy_keyword_downweight(self):
         from workflows.zhihu import ZhihuWorkflow
         wf = ZhihuWorkflow()
         cands = [
-            {"title": "普通故事题", "href": "u1", "qid": "1", "opportunity_score": 80,
-             "radar_source": "hot"},
-            {"title": "小说推荐：求推文", "href": "u2", "qid": "2", "opportunity_score": 70,
-             "radar_source": "hot"},
+            {"title": "普通故事题", "href": "https://www.zhihu.com/question/1", "qid": "1",
+             "daily_pv": 12000, "daily_new_answers": 3, "opportunity_score": 80, "radar_source": "hot"},
+            {"title": "求推荐双男主的文！?", "href": "https://www.zhihu.com/question/2", "qid": "2",
+             "daily_pv": 20000, "daily_new_answers": 3, "opportunity_score": 70, "radar_source": "hot"},
         ]
         with patch("core.topic_radar.fetch_radar_candidates", return_value=cands), \
                 patch("core.topic_ledger.is_published", return_value=False), \
+                patch("core.topic_selector.fetch_author_pool_candidates", return_value=[]), \
                 patch("config.story.QUESTION_SOURCE", "recommend"), \
-                patch("config.story.ENABLE_STORY_FILTER", False), \
                 patch("config.story.TOPIC_RADAR_HOT_ENABLE", True), \
-                patch.object(wf, "_topic_prior_multiplier",
-                             side_effect=lambda title: 1.0 if title == "普通故事题" else 0.6):
+                patch.object(wf, "_scan_recommend", return_value=([], [], [])):
             result = wf._select_batch(mock.Mock(), count=2)
-        self.assertEqual([q["qid"] for q in result], ["1", "2"])
-        self.assertEqual(result[0]["score"], 80.0)
-        self.assertEqual(result[1]["score"], 42.0)
+        # v6.7.0：按真实机会分 S 排序，不再因「求推荐」降权
+        self.assertEqual([q["qid"] for q in result], ["2", "1"])
+        self.assertEqual(result[0]["opportunity_s"], 10000.0)
+        self.assertEqual(result[1]["opportunity_s"], 6000.0)
 
 
 class SampleSizePriorTest(unittest.TestCase):

@@ -45,6 +45,37 @@ def _call_optional_kwarg(func, name, value, *args):
         return func(*args)
 
 
+def _call_optional_kwargs(func, kwargs, *args):
+    """向后兼容传多个可选关键字参数：仅通过签名绑定筛选支持的参数，绝不吞掉函数内部 TypeError。"""
+    raw = dict(kwargs or {})
+    if not raw:
+        return func(*args)
+    target = getattr(func, "side_effect", None)
+    inspect_fn = target if callable(target) else func
+    try:
+        sig = inspect.signature(inspect_fn)
+    except (TypeError, ValueError):
+        return func(*args)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    supported = {}
+    for k, v in raw.items():
+        if has_var_kw or (
+            k in params and params[k].kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        ):
+            supported[k] = v
+    if not supported:
+        return func(*args)
+    try:
+        sig.bind_partial(*args, **supported)
+    except TypeError:
+        return func(*args)
+    return func(*args, **supported)
+
+
 
 # —— P0 拆分：单篇生成/批量调度两块行为移入 Mixin；本文件保留
 # 抽象步骤接口、素材筛选、单条流程 run_single 与批量总编排 run_batch。
@@ -153,9 +184,6 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
             # 失败时 screen_question_pool 原样返回非空 materials，不会走到这。
             log.warning("大模型筛选判定全部候选均不适合写故事，排除全部")
             return []
-        # 题型先验：把受众面更大的题型排到前面再截断（见 core/detectors 说明）
-        from core.detectors import order_prefer_large_audience
-        screened = order_prefer_large_audience(screened)
         if len(screened) > target:
             screened = screened[:target]
         for i, m in enumerate(screened):
@@ -372,14 +400,17 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
         materials = []
         seen_urls = set()
         seen_titles = set()
+        batch_texts = []
         empty_rounds = 0
         rounds = 0
         while (len(materials) < target
                and empty_rounds < BATCH_COLLECT_MAX_EMPTY_ROUNDS):
             rounds += 1
             try:
-                title, answer, footer, url = _call_optional_kwarg(
-                    self.extract_content, "extra_avoid", seen_urls)
+                title, answer, footer, url = _call_optional_kwargs(
+                    self.extract_content,
+                    {"extra_avoid": seen_urls, "batch_texts": list(batch_texts)},
+                )
             except Exception as exc:
                 from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
                 if isinstance(exc, (WebInteractionError, WorkflowCancelled)):
@@ -397,8 +428,14 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
                 continue
             seen_urls.add(url)
             seen_titles.add(title)
-            materials.append({"title": title, "answer": answer,
-                              "footer": footer or {}, "url": url})
+            batch_texts.append(f"{title} {str(answer or '')[:200]}")
+            materials.append({
+                "title": title,
+                "answer": answer,
+                "footer": footer or {},
+                "url": url,
+                "topic_meta": dict(getattr(self, "last_topic_meta", None) or {}),
+            })
             empty_rounds = 0
             log.info("  已精选 %d/%d 份：%s...",
                      len(materials), target, title[:40])
@@ -637,11 +674,10 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
             to_publish = list(generated)
             to_skip = []
         else:
-            # 评分择优
+            # 评分择优（只评价成稿本身，不再叠加重复的题材先验乘数）
             log.info(f"阶段3：质量评分 + 择优发布前 {actual_publish} 篇")
             log.info(f"{'─'*50}\n")
             scored = [m for m in (score_stories(generated) or []) if m.get('ok') is not False]
-            scored = self._apply_prior_to_scores(scored)
             if scored and not any("score" in it for it in scored):
                 if active_route == "web":
                     log.warning("⚠ 评分未生效（DeepSeek 网页版不可用），"
@@ -704,6 +740,8 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
                     meta = {"story_file": item.get('md_path')}
                     meta.update(topic_ledger.story_meta(
                         item.get('story') or "", "batch"))
+                    if isinstance(item.get("topic_meta"), dict):
+                        meta.update(item["topic_meta"])
                     feedback_loop.record_story_published(
                         item.get('url'), item.get('title'), meta)
                 except Exception:

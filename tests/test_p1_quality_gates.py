@@ -180,61 +180,24 @@ class TopicPriorTest(unittest.TestCase):
         self.assertEqual(classify_topic_type("有没有好看的虐文推荐？"), "求推荐")
         self.assertEqual(classify_topic_type("随便写点什么"), "其他")
 
-    def test_composition_topics_are_discounted(self):
-        """命题作文打折——是打折不是排除（选不到别的时仍可用）。"""
-        from core.detectors import topic_type_multiplier
-        self.assertLess(topic_type_multiplier("请以「我醒来」为开头写一篇微小说"), 0.5)
-        self.assertEqual(topic_type_multiplier("有没有好看的虐文推荐？"), 1.0)
-        self.assertEqual(topic_type_multiplier(""), 1.0)
-
-    def test_switch_off_restores_old_behavior(self):
+    def test_composition_topics_no_longer_discounted_by_default(self):
+        """v6.7.0 起退出自动选题静态题型惩罚：默认返回 1.0，显式开启仍可离线计算。"""
         import core.detectors as det
-        with mock.patch("config.story.TOPIC_TYPE_PRIOR_ENABLE", False):
-            self.assertEqual(det.topic_type_multiplier("写一篇微小说"), 1.0)
+        self.assertEqual(det.topic_type_multiplier("请以「我醒来」为开头写一篇微小说"), 1.0)
+        self.assertEqual(det.topic_type_multiplier("有没有好看的虐文推荐？"), 1.0)
+        self.assertEqual(det.topic_type_multiplier(""), 1.0)
+        with mock.patch("config.story.TOPIC_TYPE_PRIOR_ENABLE", True, create=True), \
+                mock.patch("config.story.TOPIC_TYPE_PENALTY", 0.4, create=True):
+            self.assertLess(det.topic_type_multiplier("请以「我醒来」为开头写一篇微小说"), 0.5)
 
-    def test_recommend_keywords_demoted_not_blocked(self):
-        """「小说推荐」类从硬排除改成降权：本期第一就出在这类题下。"""
-        from config.story import (STORY_DOWNWEIGHT_KEYWORDS,
-                                  STORY_EXCLUDE_KEYWORDS)
-        self.assertTrue(any(k in "有好看的先婚后爱这类型的小说推荐吗？"
-                            for k in STORY_DOWNWEIGHT_KEYWORDS))
-        self.assertFalse(any(k in "有好看的先婚后爱这类型的小说推荐吗？"
-                             for k in STORY_EXCLUDE_KEYWORDS))
-        # 纯书单需求仍然硬排除
-        self.assertTrue(any(k in "书荒了，求书单" for k in STORY_EXCLUDE_KEYWORDS))
-
-    def test_story_filter_keeps_recommend_questions(self):
-        """硬筛选不再拦下「求推荐」类（白名单命中即可通过）。"""
-        from workflows.zhihu import ZhihuWorkflow
-        wf = ZhihuWorkflow.__new__(ZhihuWorkflow)      # 不建实例（无浏览器）
-        qs = [{"href": "u1", "title": "有好看的先婚后爱这类型的小说推荐吗？"},
-              {"href": "u2", "title": "书荒了，求书单"},
-              {"href": "u3", "title": "如何评价某款手机"}]
-        kept = wf._apply_story_filter(qs)
-        ids = [q["href"] for q in kept]
-        self.assertIn("u1", ids)          # 求推荐：放宽后保留
-        self.assertNotIn("u2", ids)       # 纯书单：仍排除
-        self.assertNotIn("u3", ids)       # 非故事白名单：排除
-
-    def test_dom_score_applies_downweight(self):
-        """打分：同信号下，降权题低于普通题、命题作文最低。
-
-        关掉「题材先验」（读者数据学出来的那一项）再看，否则两条规则叠加、
-        比不出题型/降权各自的效果。
-        """
+    def test_dom_score_is_pure_card_signal_without_keyword_penalties(self):
+        """v6.7.0 起 _dom_score 仅计算卡片互动与热度，不再按标题词降权。"""
         from workflows.zhihu import ZhihuWorkflow
         q = {"followers": 100, "answers": 10}
-        with mock.patch("config.story.TOPIC_GENRE_PRIOR_ENABLE", False):
-            base = ZhihuWorkflow._dom_score(dict(q, title="你听过哪些匪夷所思的故事"))
-            down = ZhihuWorkflow._dom_score(dict(q, title="有没有好看的小说推荐"))
-            comp = ZhihuWorkflow._dom_score(dict(q, title="写一篇微小说"))
-        self.assertLess(down, base)        # 求推荐类降权 ×0.6
-        self.assertLess(comp, down)        # 命题作文再乘 ×0.4
-        with mock.patch("config.story.TOPIC_TYPE_PRIOR_ENABLE", False), \
-                mock.patch("config.story.STORY_DOWNWEIGHT_FACTOR", 1.0), \
-                mock.patch("config.story.TOPIC_GENRE_PRIOR_ENABLE", False):
-            self.assertEqual(ZhihuWorkflow._dom_score(
-                dict(q, title="写一篇微小说")), base)   # 开关关掉=恢复原打分
+        base = ZhihuWorkflow._dom_score(dict(q, title="你听过哪些匪夷所思的故事"))
+        rec = ZhihuWorkflow._dom_score(dict(q, title="有没有好看的小说推荐"))
+        self.assertEqual(rec, base)
+        self.assertEqual(base, 1100)
 
 
 class PriorObservationAgeTest(unittest.TestCase):

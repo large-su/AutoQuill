@@ -280,34 +280,6 @@ class BatchGenerationMixin:
                 pass
 
     @staticmethod
-    def _apply_prior_to_scores(scored):
-        """批量择优排序叠加账号题材先验（发布 top N 向口碑题材倾斜）。
-
-        乘数来自 feedback_loop.topic_genre_multiplier（题材先验/全局中位），
-        无数据/未知题材恒为 1.0；失败不阻断评分流程。
-        返回新排序后的列表。
-        """
-        from config.story import TOPIC_PRIOR_IN_SCORE
-        if not scored or not TOPIC_PRIOR_IN_SCORE:
-            return scored
-        try:
-            from core.feedback_loop import topic_genre_multiplier
-        except Exception:
-            return scored
-        for it in scored:
-            try:
-                boost = topic_genre_multiplier(it.get('title') or '')
-            except Exception:
-                boost = 1.0
-            it['prior_boost'] = round(boost, 3)
-            it['score_weighted'] = round(
-                (it.get('score') or 0) * boost, 2)
-        scored.sort(key=lambda it: it.get('score_weighted',
-                                       it.get('score') or 0),
-                    reverse=True)
-        return scored
-
-    @staticmethod
     def _get_gen_concurrency():
         """读取故事并行生成的并发数配置。"""
         from config.story import STORY_GENERATE_CONCURRENCY

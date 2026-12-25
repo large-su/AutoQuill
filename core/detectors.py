@@ -703,22 +703,18 @@ def order_prefer_large_audience(items, title_key="title"):
 
 
 def topic_type_multiplier(title, penalty=None):
-    """题型先验乘数（P1，2026-09-23 复盘）：命题作文类打折，其余 1.0。
-
-    与 feedback_loop.topic_genre_multiplier（按**读者数据**学出来的题材先验）
-    互补：这条是**静态规则**，不依赖反馈数据，冷启动期也生效。
-    任何异常/开关关闭一律返回 1.0（绝不改变原有打分）。
-    """
+    """题型先验乘数（保留供离线分析；v6.7.0 起退出自动选题决策）。"""
     try:
-        from config.story import (TOPIC_TYPE_PRIOR_ENABLE,
-                                  TOPIC_TYPE_PENALTY)
+        from config import story as story_config
+        enabled = bool(getattr(story_config, "TOPIC_TYPE_PRIOR_ENABLE", False))
+        cfg_penalty = getattr(story_config, "TOPIC_TYPE_PENALTY", 0.4)
     except Exception:
         return 1.0
-    if not TOPIC_TYPE_PRIOR_ENABLE:
+    if not enabled:
         return 1.0
     if classify_topic_type(title) != "命题作文":
         return 1.0
-    p = TOPIC_TYPE_PENALTY if penalty is None else penalty
+    p = cfg_penalty if penalty is None else penalty
     try:
         p = float(p)
     except (TypeError, ValueError):

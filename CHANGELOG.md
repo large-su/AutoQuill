@@ -5,6 +5,33 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.7.0 — 2026-12-25
+
+### Added
+
+- **第一性原理三阶段选题决策引擎（`core/topic_selector.py`、`config/story.py`）**：遵循奥卡姆剃刀原则，将原有 8 层标题黑白名单 / 复合正则 / 九赛道硬权重 / 四套冷却乘数 / 双重终选彻底精简并重构为单一、清晰、模块化的三阶段闭环（全程本地计算，**0 额外 Web LLM 发送、0 模型 API 调用**）：
+  - **阶段 1 · 多源召回（`recall_candidates` + `allocate_verify_batch`）**：打破单领域 `domain=1000031` 回音室，并行合并「热题雷达 + 创作中心推荐页 DOM + 优质故事作者反向召回」三条来源，按规范 `qid` 去重合并且保留实时流量；每轮 5 页预算默认按 **3 实时流量 + 2 探索来源**（推荐页与作者池交替，不足自动互补）分配；召回阶段只保留 3 条硬排除（已答/草稿/不可答与雷达 `have_answer=True` 全局同步、明确不可答、显式短篇幅微题），不再因标题词误杀或降权历史爆款题。
+  - **阶段 2 · 多回答实证（`verify_question_answers` + `browser_utils._VISIBLE_ANSWERS_JS` + `browser_dom.get_visible_answers`）**：在已打开的问题页零额外开页读取前 3 条独立可见回答（先按 `answer_id` 去重再截断、先读发布时间再展开并做有界正文稳定检测）；只要存在高互动真实叙事故事回答即通过实证并选最佳故事回答作为参考素材（即便首答是书单而第 2 答是高赞故事也不误杀）；以**年龄感知互动门槛**（近 7 天 / 近 30 天 / 成熟回答恒定标准，不把「编辑于」冒充首次发布）取代随重试次数自动降标。
+  - **阶段 3 · 统一机会排序 + 单一本地去重 + 透明探索配额（`select_best_verified` + `rank_candidates_unified`）**：实时流量候选按匹配窗口的统一公式 `S = daily_pv / sqrt(1 + daily_new_answers)` 排序（召回阶段一次定型、缺失竞争值按池中位数且不低于 2.0 保守填补，不因无关候选淘汰引发排名反转）；缺实时 PV 的探索候选独立按近期故事互动排序，每 3 轮触发一次透明探索配额（`TOPIC_EXPLORE_EVERY_N = 3`，且要求存在非重复探索候选）；以单一本地字符 3-gram Jaccard 相似度规则（同时对照近期稿件与本批 `batch_texts`）在机会分相近（top 20%）候选中优先选重复度更低的题目。
+  - **优质故事作者自举反向召回与决策遥测（`data/state/story_authors.json`、`author_topic_cache.json`、`topic_decisions.jsonl`）**：开启叙事故事实证时自动采集高赞（≥500 赞）故事回答的公开作者页作为低频反向召回种子（6 小时磁盘缓存、每次最多扫 2 位、严格要求含 `/question/<qid>` 链接且解析万单位赞同）；每轮完整记录各来源召回量、通过与被淘汰候选及淘汰原因、胜出模式与机会分至 `topic_decisions.jsonl`（自动滚动保留最近 500 条），支撑 7 日对照复盘。
+- 新增 22 项 v6.7.0 专项回归测试（`tests/test_v670_topic_selector.py`），覆盖历史真实爆款无误杀放行、多源合并与 3+2 预算分配、多回答实证与年龄感知门槛、统一公式 `S` 与排名不变性、Codex 审计反例（真实仓库文档/教程/测评拦截、跨窗口零污染、`have_answer` 全局排除、取消异常传播与页面释放、微题屏不无限刷新、Web 非法配置零额外发送、裸 `/answer/` 防错认）。
+
+### Changed
+
+- **大减法清理历史补丁层与重复评分**（`config/story.py`、`core/topic_strategy.py`、`workflows/zhihu.py`、`workflows/base.py`、`workflows/workflow_batch.py`、`story_scoring.py`、`core/detectors.py`、`applications/zhihu_story/prompts.py`）：
+  - 删除 `STORY_INCLUDE_KEYWORDS`、`STORY_EXCLUDE_KEYWORDS`、`STORY_DOWNWEIGHT_KEYWORDS`、`STORY_DOWNWEIGHT_FACTOR`、`TOPIC_TYPE_PRIOR_ENABLE`、`TOPIC_TYPE_PENALTY`、`TOPIC_TRACK_WEIGHTS`、`TOPIC_TRACK_STRATEGY_ENABLE`、`TOPIC_REALISTIC_FILTER_ENABLE`、`TOPIC_GENRE_COOLDOWN_ENABLE`、`TOPIC_BATCH_MAX_PER_TRACK`、`TOPIC_BATCH_MAX_HORROR`；`ENABLE_STORY_FILTER` 收敛为「问题页回答内容叙事故事实证」开关；
+  - `core/topic_strategy.py` 收敛为纯赛道标签分类器 `classify_track()`，仅服务于 Story Studio 写作技法锚点与复盘统计，彻底退出选题准入与排序；
+  - 移除 `ZhihuWorkflow._topic_prior_multiplier`、`_apply_track_strategy`、`_apply_story_filter`、`_ai_pick_best`、`all_horror` 特例回退及 `BatchGenerationMixin._apply_prior_to_scores`（`TOPIC_PRIOR_IN_SCORE = False`），消除单篇与批量路径的双重/三重偏好叠加；`story_scoring._local_screen_candidates()` 统一委托 `topic_selector.rank_candidates_unified()`；
+  - 批量单轮精选（`_collect_materials_single_style`）向下透传本批 `batch_texts` 并在成稿对象保留逐篇 `topic_meta`（发布落账一并写入 `q_decision_mode`、`q_opportunity_s`、`q_ref_likes`、`q_ref_age_days`）；同步将 `core/topic_selector.py` 登记入 `core/writing_sources.py` 并更新 [docs/AUTOQUILL-EVOLUTION.html](docs/AUTOQUILL-EVOLUTION.html)。
+- **强化正文叙事故事实证与 Web 零发送兜底**（`core/topic_radar.py`、`story_scoring.py`、`core/originality.py`）：
+  - 升级 `is_narrative_story_reference()`，在剥离 Markdown 前拦截代码块、表格、多级标题和教程清单，结合中文正文比例、说明文词密度、跨段落人物主体及对话/强场景推进证据，可靠拦截技术文档、操作教程、商品测评与书单（同时保留移动端短段对话与强叙事独白故事）；收敛 `_MICRO_TITLE_RE`，不再误杀「婚礼上哪一句话让你决定离开？」等自然故事问句；
+  - Web 路由下 `WEB_TOPIC_SCREEN_MODE`、`WEB_BATCH_SCORE_MODE`、`WEB_ORIGINALITY_MODE` 均改为 fail-closed（仅显式 `"llm"` 才调网页模型，任何默认/空值/拼写错误配置严格 0 次额外网页发送）。
+
+### Fixed
+
+- **修复热题雷达跨时间窗口指标拼接与零流量被周数据掩盖问题**（`core/topic_radar.py`、`core/topic_selector.py`）：新增 `_paired_daily_metrics()` 成对按同一窗口提取并折算 `daily_pv` 与 `daily_new_answers`（小时新增回答按同口径 ×14、周按 ÷7、当日显式 `new_pv=0` 不回退周流量）；`_daily_upvotes()` 缺失新增赞时返回 `None`，不再拿累计赞同冒充日增赞同；下游严格区分 `daily_new_answers=None` 与缺键，彻底杜绝跨窗口旧字段回填污染。
+- **修复取消/交互异常吞没、页面泄漏与粗采批量全微题无限刷新**（`workflows/zhihu.py`、`workflows/base.py`）：并行提取、滚动补池、串行提取与纯净模式统一优先重抛 `WorkflowCancelled` / `WebInteractionError`，并行提取外层 `finally` 关闭全部未关闭候选页；`collect_materials_batch()` 全微题屏正确记录访问并累加空轮计数，防止外层无限刷新；`_call_optional_kwargs()` 改用签名绑定筛选参数，不再捕获并重复执行内部 `TypeError`。
+
 ## v6.6.9 — 2026-12-25
 
 ### Added

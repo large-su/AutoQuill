@@ -13,10 +13,12 @@
 __all__ = [
     "TOPIC_RADAR_HOT_ENABLE", "TOPIC_RADAR_STORY_DOMAIN",
     "TOPIC_RADAR_MIN_REF_CHARS", "MICRO_STORY_AUTO_SKIP", "PUBLISH_DRAFT_ORDER",
-    # v6.6.9 赛道权重、现实向准入与防同质化轮动冷却
-    "TOPIC_TRACK_STRATEGY_ENABLE", "TOPIC_REALISTIC_FILTER_ENABLE",
-    "TOPIC_GENRE_COOLDOWN_ENABLE", "TOPIC_TRACK_WEIGHTS",
-    "TOPIC_BATCH_MAX_PER_TRACK", "TOPIC_BATCH_MAX_HORROR",
+    # v6.7.0 第一性原理选题决策层（多源召回 -> 回答实证 -> 机会排序）
+    "TOPIC_VERIFY_RADAR_SLOTS", "TOPIC_VERIFY_EXPLORE_SLOTS",
+    "TOPIC_VERIFY_MAX_ANSWERS", "TOPIC_EXPLORE_EVERY_N",
+    "TOPIC_AUTHOR_RECALL_ENABLE", "TOPIC_AUTHOR_SEEDS",
+    "TOPIC_AUTHOR_CACHE_TTL_SECONDS", "TOPIC_AUTHOR_SCAN_PER_REFRESH",
+    "TOPIC_SIMILARITY_NEAR_DUP", "TOPIC_SIMILARITY_TIE_BAND",
     "STORY_STUDIO_ENABLE", "STORY_STUDIO_HYBRID_API_AUX",
     "STORY_STUDIO_MAX_POLISH_ROUNDS", "STORY_STUDIO_DEADLINE_SECONDS",
     "STORY_STUDIO_MAX_WEB_SENDS", "STORY_QUALITY_GATE_ENABLE",
@@ -32,11 +34,8 @@ __all__ = [
     # 模式设置
     "QUESTION_SELECT_MODE", "ENABLE_STORY_FILTER", "QUESTION_SOURCE",
     "CUSTOM_QUESTION_URL",
-    # 选题规则筛选
-    "STORY_INCLUDE_KEYWORDS", "STORY_EXCLUDE_KEYWORDS", "MAX_SELECT_SCREENS",
-    # 选题先验（2026-09-23 复盘：题型/降权/题材先验观测口径）
-    "TOPIC_TYPE_PRIOR_ENABLE", "TOPIC_TYPE_PENALTY",
-    "STORY_DOWNWEIGHT_KEYWORDS", "STORY_DOWNWEIGHT_FACTOR",
+    # 选题翻屏与先验观测口径
+    "MAX_SELECT_SCREENS",
     "TOPIC_GENRE_PRIOR_MIN_AGE_DAYS",
     # 格式与素材
     "ENABLE_FORMAT_RETRY", "STORY_MATERIAL_MODE",
@@ -100,23 +99,17 @@ TOPIC_RADAR_MIN_REF_CHARS = 1200
 MICRO_STORY_AUTO_SKIP = True
 PUBLISH_DRAFT_ORDER = "newest_first"
 
-# v6.6.9 赛道战略权重、现实向爆款准入与防同质化轮动冷却
-TOPIC_TRACK_STRATEGY_ENABLE = True
-TOPIC_REALISTIC_FILTER_ENABLE = True
-TOPIC_GENRE_COOLDOWN_ENABLE = True
-TOPIC_TRACK_WEIGHTS = {
-    "清醒大女主": 1.25,
-    "现实心理悬疑": 1.22,
-    "职场爽文": 1.18,
-    "都市轻奇幻": 1.15,
-    "古言权谋": 1.08,
-    "双男主": 1.06,
-    "情感虐甜": 1.00,
-    "其他故事": 1.00,
-    "恐怖灵异": 0.45,
-}
-TOPIC_BATCH_MAX_PER_TRACK = 2
-TOPIC_BATCH_MAX_HORROR = 1
+# v6.7.0 第一性原理选题决策层（多源召回 → 回答实证 → 机会排序，0 额外 Web 发送）
+TOPIC_VERIFY_RADAR_SLOTS = 3
+TOPIC_VERIFY_EXPLORE_SLOTS = 2
+TOPIC_VERIFY_MAX_ANSWERS = 3
+TOPIC_EXPLORE_EVERY_N = 3
+TOPIC_AUTHOR_RECALL_ENABLE = True
+TOPIC_AUTHOR_SEEDS = ()
+TOPIC_AUTHOR_CACHE_TTL_SECONDS = 21600
+TOPIC_AUTHOR_SCAN_PER_REFRESH = 2
+TOPIC_SIMILARITY_NEAR_DUP = 0.45
+TOPIC_SIMILARITY_TIE_BAND = 0.20
 
 STORY_STUDIO_ENABLE = True
 # 双路由严格隔离（v6.6）：网页模式与 API 模式完全分立，禁止隐式混用或静默降级。
@@ -155,69 +148,11 @@ QUESTION_SOURCE = "recommend"
 # 自选问题模式的问题链接（Web 控制台设置里填写，运行时校验）
 CUSTOM_QUESTION_URL = ""
 
-# 故事领域筛选开关（True = 用规则筛选非故事类问题）
+# 故事实证过滤开关（True = 在问题页通过可见回答内容实证是否存在叙事故事回答；
+# v6.7.0 起不再使用标题关键词黑白名单/降权词猜题材）
 ENABLE_STORY_FILTER = True
 
-# ============================================================
-# 选题规则筛选 — 白名单模式，替代 LLM 筛选
-# ============================================================
-# 逻辑：标题命中任一关键词 → 保留
-#       标题不命中           → 排除
-# 只需要维护这个列表，想多选就加词，想排除就删词
-
-STORY_INCLUDE_KEYWORDS = [
-    # --- 故事/小说直接标识 ---
-    "小说", "故事", "爽文", "甜文", "虐文", "言情",
-    "古言", "现言", "重生", "穿书", "耽美",
-    "宫斗", "宅斗", "仙侠", "奇幻", "末世", "病娇",
-    "大女主", "追妻", "火葬场", "小甜饼", "暗恋文",
-    "救赎文", "复仇文", "悬疑文", "脑洞文", "系统文",
-    "攻略文", "女频", "男频", "短篇", "古代",
-    # --- 创作相关（「写一个故事/小说」类请求）---
-    "写小说", "写故事", "写文", "网文", "网络小说",
-    # --- 角色/情节指向 ---
-    "女主", "男主", "女主角", "男主角",
-]
-
-# 反例关键词：命中即排除（即使标题也命中了上面的白名单）。
-# 这些是「纯书单/写作教学/变现」类——答案是清单或方法论，不是故事体，
-# 曾导致「通过了硬性筛选却写不出好故事」的痛点。
-STORY_EXCLUDE_KEYWORDS = [
-    # 纯找书（答案是书单而非故事）
-    "书荒", "求文", "推文", "书单", "求书",
-    # 写作教学/变现（答案是方法论而非故事）
-    "如何写", "怎么写", "写作技巧", "写作变现", "写作入门",
-    "签约", "投稿", "稿费", "大纲", "码字", "新人写",
-]
-
-# 降权关键词（2026-09-23 复盘，从 STORY_EXCLUDE_KEYWORDS 挪出来）：
-# 「求推荐 / 小说推荐 / 好看的小说」这类题的读者确实可能想要书单，但它们的
-# **流量池大得多**，一刀切排除的代价太高——回放 46 篇有反馈的稿件，被这条
-# 黑名单拦掉的 5 篇里有本账号本期第一（3639 阅读 / 33 赞 / 14 藏，标题命中
-# 「小说推荐」）。改成命中即打分打折：仍可被选中，只是排在其它题后面；
-# 真正纯找书（书荒/书单/求书…）仍走上面的硬排除。
-STORY_DOWNWEIGHT_KEYWORDS = [
-    # 注意「文推荐」是子串陷阱：它同时命中「爽文推荐」「虐文推荐」这类正常题，
-    # 所以也放到降权而不是排除（2026-09-23 回放时发现的）。
-    "求推荐", "小说推荐", "推荐小说", "好看的小说", "文推荐", "推荐几本",
-    "有哪些推荐",
-]
-
-# 降权系数（0.6 = 打分乘 0.6）；设 1.0 等于关闭降权。
-STORY_DOWNWEIGHT_FACTOR = 0.6
-
-# ── 题型先验（2026-09-23 复盘 P1）──
-# 实测（46 篇有反馈稿件，阅读/天中位）：命题作文/微小说 **2.0**、求推荐 13.4、
-# 观点/讨论 28.5 —— 题型之间的差距比任何正文特征都大。命题作文类
-# （"以…为开头写一篇微小说""用十个字写一个故事"）流量池小，命中即打分乘
-# TOPIC_TYPE_PENALTY。**是打折不是排除**：万一某屏全是这类题，仍会被选中，
-# 不至于让选题空转报错。
-TOPIC_TYPE_PRIOR_ENABLE = True
-TOPIC_TYPE_PENALTY = 0.4
-
-# 自动选题时首屏无故事类问题的滚动扩池上限（屏数）。
-# 推荐页首屏常只有 5-10 张卡片且多数是非故事话题，滚动可加载更多；
-# 仍无命中则选题报错（不静默选非故事话题）。
+# 自动选题时推荐页滚动扩池上限（屏数）。
 MAX_SELECT_SCREENS = 3
 
 # 全自动选题的并行提取候选数：一批同时打开 N 个问题页并行提取，
@@ -382,9 +317,9 @@ BATCH_QUALITY_FIRST = True
 # 单轮式精选：连续多少轮拿不到新素材即停止（防推荐池枯竭死循环）
 BATCH_COLLECT_MAX_EMPTY_ROUNDS = 8
 
-# 批量评分排序是否乘以账号题材先验（feedback_loop 题材口碑，
-# 让发布 top N 向发过的同类题跑得赢的题材倾斜）
-TOPIC_PRIOR_IN_SCORE = True
+# 批量评分排序是否叠加旧题材先验（v6.7.0 默认关闭：成稿择优只评价成稿质量，
+# 避免重复施加题材偏好）
+TOPIC_PRIOR_IN_SCORE = False
 
 # ============================================================
 # URL

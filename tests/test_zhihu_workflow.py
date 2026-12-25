@@ -121,11 +121,10 @@ class TestMaterialLikesGate(unittest.TestCase):
         self.assertLess(src.index("_material_likes_pass"), last_return)
 
     def test_batch_collection_applies_gate(self):
-        # batch 路径（collect_materials_batch）必须走同一 helper
+        # batch 路径（collect_materials_batch）走统一的回答实证 verify_question_answers
         src = inspect.getsource(self.wf.collect_materials_batch)
-        self.assertIn("_material_likes_pass", src)
-        self.assertIn("点赞门槛未过", src)
-        self.assertNotIn("ENABLE_MATERIAL_LIKES_GATE", src)  # 判定已收敛到 helper
+        self.assertIn("verify_question_answers", src)
+        self.assertIn("回答实证未过", src)
 
     def test_degradation_log_counts_gate_rejects(self):
         # ★ 诊断性回归：重试耗尽报错时，错误信息必须带
@@ -156,10 +155,11 @@ class TestParallelExtract(unittest.TestCase):
         self.assertIn("PARALLEL_EXTRACT_LIMIT", __all__)
 
     def test_select_batch_opens_no_pages(self):
-        # 批量选题只扫描评分，不打开任何问题页（打开留给并行提取）
+        # 批量选题只召回与分配，不打开任何问题页（打开留给并行提取）
         src = inspect.getsource(self.wf._select_batch)
-        self.assertIn("candidates[:count]", src)
-        self.assertIn('q["href"] not in avoid', src)
+        self.assertIn("picked[:count]", src)
+        self.assertIn("recall_candidates", src)
+        self.assertIn("allocate_verify_batch", src)
         self.assertIn("MAX_SELECT_SCREENS", src)
         self.assertIn("RuntimeError", src)
         self.assertNotIn("open_question", src)
@@ -167,9 +167,9 @@ class TestParallelExtract(unittest.TestCase):
         self.assertNotIn("_pick_best(", src)  # 不调用 _pick_best（注释提及不算）
 
     def test_select_batch_filters_and_ranks(self):
-        # 与 _select_auto 同源：规则筛选 + 评分排序 + 飙升优先
+        # v6.7.0：三阶段多源召回 + 扩池滚动（不再使用标题关键词黑白名单）
         src = inspect.getsource(self.wf._select_batch)
-        self.assertIn("_apply_story_filter", src)
+        self.assertIn("recall_candidates", src)
         self.assertIn("_dom_score", src)
         self.assertIn("is_hot", src)
         self.assertIn("scroll_feed", src)  # 候选不足滚动扩池
@@ -193,18 +193,14 @@ class TestParallelExtract(unittest.TestCase):
         self.assertIn("results.append", src)
         self.assertIn("打开失败", src)
 
-    def test_extract_auto_parallel_picks_best_likes(self):
+    def test_extract_auto_parallel_uses_verify_and_single_select(self):
         src = inspect.getsource(self.wf._extract_auto_parallel)
         self.assertIn("_select_batch", src)
         self.assertIn("PARALLEL_EXTRACT_LIMIT", src)
         self.assertIn("attempted.update", src)
-        self.assertIn("_material_likes_pass", src)
-        # P1 自适应门槛：并行提取按 attempt 级长度门槛筛选
-        self.assertIn("_adaptive_min_length(attempt)", src)
-        # 合格候选取点赞最高者
-        self.assertIn("reverse=True", src)
-        self.assertIn('key=lambda r: (r.get("footer") or {}).get("likes")',
-                      src)
+        self.assertIn("verify_question_answers", src)
+        self.assertIn("select_best_verified", src)
+        self.assertIn("record_topic_decision", src)
         # 整批全败返回 None（调用方整批重选）
         self.assertIn("return None, gate_reject_count", src)
         self.assertIn("normalize_question_url", src)
@@ -214,7 +210,7 @@ class TestParallelExtract(unittest.TestCase):
         src = inspect.getsource(self.wf.extract_content)
         self.assertIn("parallel_enabled", src)
         self.assertIn('not fast_mode and self._parallel_selection_enabled()', src)
-        self.assertIn("_extract_auto_parallel(browser, attempted,", src)
+        self.assertIn("_extract_auto_parallel(", src)
         self.assertIn("attempt=attempt", src)
         self.assertIn("MAX_TOPIC_RETRY", src)
         self.assertIn("self.select_topic(avoid=attempted)", src)
@@ -222,14 +218,14 @@ class TestParallelExtract(unittest.TestCase):
         self.assertIn("browser.get_primary_answer", src)
 
     def test_batch_collection_uses_parallel_extract(self):
-        # 批量采集：标记全部候选后并行提取，判定与串行版一致
+        # 批量采集：标记全部候选后并行提取，统一走回答实证
         src = inspect.getsource(self.wf.collect_materials_batch)
         self.assertIn("self._extract_batch_parallel(browser, to_enter)", src)
         self.assertIn('visited_titles.add(q["title"])', src)
         self.assertIn("total_attempts += len(to_enter)", src)
         self.assertIn("materials.append", src)
         self.assertIn("MIN_ANSWER_LENGTH", src)
-        self.assertIn("点赞门槛未过", src)
+        self.assertIn("verify_question_answers", src)
 
 
 class TestZhihuWorkflowSemantics(unittest.TestCase):

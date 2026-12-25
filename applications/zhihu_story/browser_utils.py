@@ -230,12 +230,149 @@ async () => {
 }
 """
 
+# 多回答提取（问题页，零额外开页）：读取当前已打开页面前 maxAnswers 条可见回答，
+# 供 v6.7 回答实证 verify() 验证「这里到底有没有真实高互动故事回答」并顺手采集公开作者链接。
+_VISIBLE_ANSWERS_JS = r"""
+async (maxAnswers) => {
+  const limit = Math.max(1, Math.min(5, Number(maxAnswers) || 3));
+  const rawContainers = Array.from(document.querySelectorAll('.QuestionAnswer-content, .AnswerItem'));
+  // 先去重嵌套容器及重复回答 ID，再截取前 limit 个独立回答（防 [A, A, B, C] 丢掉 C）
+  const containers = [];
+  const seenIds = new Set();
+  for (const el of rawContainers) {
+    if (containers.some(parent => parent.contains(el) || el.contains(parent))) continue;
+    const linkEl = el.querySelector('a[href*="/answer/"]');
+    const aidMatch = linkEl ? (linkEl.href || '').match(/\/answer\/(\d+)/) : null;
+    const aidKey = aidMatch ? ('aid:' + aidMatch[1]) : null;
+    if (aidKey && seenIds.has(aidKey)) continue;
+    if (aidKey) seenIds.add(aidKey);
+    containers.push(el);
+    if (containers.length >= limit) break;
+  }
+  const titleEl = document.querySelector('h1.QuestionHeader-title, h1');
+  const title = titleEl ? titleEl.textContent.trim() : '';
+  if (!containers.length) {
+    return { title, answers: [] };
+  }
+  // 先读发布时间再展开，避免 DOM 重排导致时间节点丢失
+  const preTimes = containers.map(scope => {
+    const timeEl = scope.querySelector('.ContentItem-time');
+    return timeEl ? timeEl.textContent.trim().replace(/^发布于/, '').trim() : '';
+  });
+  let expandedAny = false;
+  for (const scope of containers) {
+    const btn = scope.querySelector('.RichContent-collapsedText');
+    if (btn) {
+      try { btn.click(); expandedAny = true; } catch (e) {}
+    }
+  }
+  if (expandedAny) {
+    // 有界正文稳定检测（最多 ~3s，相邻两次读取总字数不变即提前返回），兼顾慢加载与速度
+    const totalLen = () => containers.reduce((sum, scope) => {
+      const el = scope.querySelector('.RichContent-inner, .RichText');
+      return sum + (el ? (el.innerText || '').length : 0);
+    }, 0);
+    let prev = totalLen();
+    let stable = 0;
+    for (let step = 0; step < 8; step++) {
+      await new Promise(r => setTimeout(r, 350));
+      const cur = totalLen();
+      if (cur > 0 && cur === prev) {
+        stable += 1;
+        if (stable >= 2) break;
+      } else {
+        stable = 0;
+      }
+      prev = cur;
+    }
+  }
+  const clean = s => (s || '').replace(/[^\w一-龥 .\-]/g, ' ').replace(/\s+/g, ' ').trim();
+  const parseNum = s => {
+    const text = (s || '').replace(/,/g, '').replace(/\s+/g, '');
+    const mm = text.match(/(\d+(?:\.\d+)?)(万)?/);
+    if (!mm) return null;
+    const n = parseFloat(mm[1]);
+    if (isNaN(n)) return null;
+    return Math.round(n * (mm[2] ? 1e4 : 1));
+  };
+  const answers = [];
+  const seenAnswers = new Set();
+  for (let i = 0; i < containers.length; i++) {
+    const scope = containers[i];
+    const answerLink = scope.querySelector('a[href*="/answer/"]');
+    const answerUrl = answerLink ? answerLink.href : location.href;
+    const aidMatch = (answerUrl || '').match(/\/answer\/(\d+)/);
+    const dedupKey = aidMatch ? ('aid:' + aidMatch[1]) : ('idx:' + i);
+    if (seenAnswers.has(dedupKey)) continue;
+    seenAnswers.add(dedupKey);
+    const answerEl = scope.querySelector('.RichContent-inner, .RichText');
+    let answer = '';
+    if (answerEl) {
+      answer = answerEl.innerText.trim().replace(/\n{3,}/g, '\n\n').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
+    }
+    const allBtns = Array.from(scope.querySelectorAll('.ContentItem-actions button, .ContentItem-actions span'));
+    const labels = allBtns.map(el => clean(el.textContent)).filter(Boolean);
+    const likesEl = scope.querySelector('.VoteButton');
+    const likes = likesEl ? parseNum(likesEl.textContent) : null;
+    const commentsMatch = labels.find(l => l.includes('条评论'));
+    const commentsNum = commentsMatch ? parseNum(commentsMatch) : null;
+    const comments = commentsMatch ? (commentsNum === null ? 0 : commentsNum) : null;
+    const numeric = labels
+      .filter(l => /^\d[\d,.\s]*万?$/.test(l))
+      .map(l => parseNum(l))
+      .filter(n => n !== null);
+    const others = numeric.filter(n => n !== likes);
+    const collects = others.length > 0 ? others[0] : null;
+    const hearts = others.length > 1 ? others[1] : null;
+    let publishTime = preTimes[i] || '';
+    if (!publishTime) {
+      const timeEl = scope.querySelector('.ContentItem-time');
+      publishTime = timeEl ? timeEl.textContent.trim().replace(/^发布于/, '').trim() : '';
+    }
+    const authorLink = scope.querySelector('.AuthorInfo a[href*="/people/"], a.UserLink-link[href*="/people/"], a[href*="/people/"]');
+    let authorUrl = '';
+    let authorName = '';
+    if (authorLink) {
+      const rawHref = authorLink.getAttribute('href') || '';
+      const pm = rawHref.match(/(?:https?:\/\/[^/]+)?(\/people\/[^/?#]+)/);
+      if (pm) authorUrl = 'https://www.zhihu.com' + pm[1] + '/answers';
+      authorName = (authorLink.textContent || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim().slice(0, 40);
+    }
+    answers.push({
+      answer,
+      footer: {
+        likes, comments, collects, hearts,
+        publish_time: publishTime,
+        answer_url: answerUrl,
+        author_url: authorUrl,
+        author_name: authorName,
+      },
+    });
+  }
+  return { title, answers };
+}
+"""
+
 # 作者页答案链接列表：标题 + URL + 互动摘要
 _AUTHOR_LINKS_JS = r"""
 () => {
   const items = Array.from(document.querySelectorAll('.List-item, .AnswerItem, .ContentItem'));
   const out = [];
   const seen = new Set();
+  const parseNum = s => {
+    const text = (s || '').replace(/,/g, '').replace(/\s+/g, '');
+    const mm = text.match(/(\d+(?:\.\d+)?)(万)?/);
+    if (!mm) return null;
+    const n = parseFloat(mm[1]);
+    if (isNaN(n)) return null;
+    return Math.round(n * (mm[2] ? 1e4 : 1));
+  };
+  const normHref = raw => {
+    if (!raw) return '';
+    if (raw.startsWith('//')) return 'https:' + raw;
+    if (raw.startsWith('/')) return 'https://www.zhihu.com' + raw;
+    return raw;
+  };
   for (const it of items) {
     const link = it.querySelector('a[href*="/answer/"]');
     if (!link) continue;
@@ -244,16 +381,18 @@ _AUTHOR_LINKS_JS = r"""
     if (seen.has(title) || title.length < 4) continue;
     seen.add(title);
     const text = it.textContent || '';
-    const likeMatch = text.match(/([\d,]+)\s*赞同/);
-    const commentMatch = text.match(/([\d,]+)\s*条评论/);
-    let href = link.getAttribute('href') || '';
-    if (href.startsWith('//')) href = 'https:' + href;
-    else if (href.startsWith('/')) href = 'https://www.zhihu.com' + href;
+    const likeMatch = text.match(/(?:([\d.,]+\s*万?)\s*赞同|赞同\s*([\d.,]+\s*万?))/);
+    const commentMatch = text.match(/([\d.,]+\s*万?)\s*条评论/);
+    const href = normHref(link.getAttribute('href') || '');
+    const qLink = it.querySelector('a[href*="/question/"]');
+    const questionHref = qLink ? normHref(qLink.getAttribute('href') || '') : '';
+    const likesRaw = likeMatch ? (likeMatch[1] || likeMatch[2]) : '';
     out.push({
-      title: title.slice(0, 60),
+      title: title.slice(0, 120),
       href,
-      likes: likeMatch ? parseInt(likeMatch[1].replace(/,/g, ''), 10) : null,
-      comments: commentMatch ? parseInt(commentMatch[1].replace(/,/g, ''), 10) : null,
+      question_href: questionHref,
+      likes: likesRaw ? parseNum(likesRaw) : null,
+      comments: commentMatch ? parseNum(commentMatch[1]) : null,
     });
   }
   return out;

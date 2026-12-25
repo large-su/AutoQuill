@@ -23,6 +23,7 @@ from .browser_utils import (
     _AUTHOR_LINKS_JS,
     _EXPAND_FIRST_COLLAPSED_JS,
     _PRIMARY_ANSWER_JS,
+    _VISIBLE_ANSWERS_JS,
     normalize_question_url,
     normalize_author_url,
     extract_answer_id,
@@ -251,6 +252,42 @@ class DomReadMixin:
                 self.page.wait_for_timeout(1500)
         log.warning("browser_adapter: 重试 %d 次后仍无合格首答，放弃",
                     retries)
+        return None
+
+    def get_visible_answers(self, url=None, max_answers=3, min_length=1, retries=1):
+        """提取已打开问题页的前 max_answers 条可见回答（零额外开页，供回答实证 verify()）。
+
+        返回 {title, answers: [{answer, footer}, ...]}；全部不可用返回 None。
+        """
+        if url:
+            self.open_question(url)
+        limit = max(1, min(5, int(max_answers or 3)))
+        for attempt in range(retries + 1):
+            if self._wait_answer_container(timeout=15):
+                # 不提前调用 _settle_answer_page（它会先展开首答并触发 DOM 重排，
+                # 导致 _VISIBLE_ANSWERS_JS 无法在展开前读取 publish_time）；
+                # 改为直接交由 _VISIBLE_ANSWERS_JS 先读时间再展开所有待查回答。
+                data = self._safe_evaluate(_VISIBLE_ANSWERS_JS, limit) or {}
+                raw_list = data.get("answers") if isinstance(data, dict) else None
+                valid = []
+                if isinstance(raw_list, list):
+                    for item in raw_list:
+                        if not isinstance(item, dict):
+                            continue
+                        ans = (item.get("answer") or "").strip()
+                        if len(ans) >= max(1, int(min_length or 1)):
+                            valid.append({
+                                "answer": ans,
+                                "footer": item.get("footer") or {},
+                            })
+                if valid:
+                    return {
+                        "title": (data.get("title") or "").strip(),
+                        "answers": valid,
+                    }
+            if attempt < retries:
+                self.page.reload(wait_until="domcontentloaded", timeout=_NAV_TIMEOUT)
+                self.page.wait_for_timeout(1500)
         return None
 
     # ----------------------------------------------------------

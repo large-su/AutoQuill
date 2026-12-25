@@ -29,10 +29,6 @@ from workflows.base import WorkflowBase
 
 log = logging.getLogger(__name__)
 
-# 模块级哨兵：_ai_pick_best 返回它表示「大模型判定候选全部不适合写故事」，
-# 与 None（大模型不可用，沿用点赞最高）区分开，调用方据此整批重新选题。
-_AI_SCREEN_REJECT_ALL = object()
-
 
 class ZhihuWorkflow(WorkflowBase):
     """知乎平台工作流：浏览器操作全部走 DOM 通道。"""
@@ -199,71 +195,36 @@ class ZhihuWorkflow(WorkflowBase):
                         base_likes, likes_used)
 
     @staticmethod
-    def _topic_prior_multiplier(title):
-        """Same topic priors and static downweights for DOM and radar ranking.
-
-        The radar top-5 pick must not bypass the same-age like prior, the
-        question-type prior and the recommendation downweight that the DOM
-        scoring applies. Otherwise a high-volume but low-conversion listicle
-        question can win the batch before the AI screen ever sees it.
-        """
-        if not title:
-            return 1.0
-        multiplier = 1.0
-        try:
-            from core.feedback_loop import topic_like_multiplier, topic_genre_multiplier
-            prior = topic_like_multiplier(title)
-            if prior is None:
-                prior = topic_genre_multiplier(title)
-            multiplier *= float(prior if prior is not None else 1.0)
-        except Exception:
-            pass
-        try:
-            from core.detectors import topic_type_multiplier
-            multiplier *= float(topic_type_multiplier(title) or 1.0)
-        except Exception:
-            pass
-        try:
-            from config.story import STORY_DOWNWEIGHT_FACTOR, STORY_DOWNWEIGHT_KEYWORDS
-            if any(keyword in title for keyword in STORY_DOWNWEIGHT_KEYWORDS):
-                multiplier *= STORY_DOWNWEIGHT_FACTOR
-        except Exception:
-            pass
-        return multiplier if multiplier > 0 else 1.0
-
-    @staticmethod
     def _dom_score(q):
-        """DOM 卡片评分：主信号×(次信号+1)，热度标签 ×2，题材口碑加权。
+        """DOM 卡片源内预排分：主信号×(次信号+1)，热度标签 ×2。
 
-        两种候选页信号不同，自适应：
-          - 创作中心推荐页：关注/回答（followers/answers）
-          - 首页推荐流：赞/评论（likes/comments）
-        互动越强越优先。随后叠加三个乘数，只调整顺序：
-          1. 同龄赞同的题型、题材先验，样本不足时沿用历史题材口碑；
-          2. 题型先验 detectors.topic_type_multiplier（2026-09-23 复盘：命题作文/
-             微小说类流量池小得多——实测阅读/天中位 2.0 vs 求推荐 13.4、
-             观点/讨论 28.5，写进去等于把当天配额丢进没人走的巷子）；
-          3. 「求推荐」类降权 STORY_DOWNWEIGHT_FACTOR（这类题流量大但命中率
-             参差，从硬排除改成降权——回放里有本期第一就出在这类题下）。
+        v6.7.0 职责收敛：仅用于推荐页/邀请页内部挑出哪些卡片优先开页实证，
+        不再叠加标题关键词降权、静态题型折扣或题材先验乘数。
         """
         main = q.get("likes") or q.get("followers") or 0
         sec = q.get("comments") or q.get("answers") or 0
         score = main * (sec + 1)
         if q.get("is_hot"):
             score *= 2
-        if q.get("title"):
-            score *= ZhihuWorkflow._topic_prior_multiplier(q["title"])
         return score
 
-    def _select_auto(self, browser, avoid=None):
-        """全自动选题：DOM 解析 → 热度检测 → 规则筛选 → 评分选最优。
+    @staticmethod
+    def _exclude_micro_titles(questions):
+        """仅排除显式短篇幅微题（如「一句话」「十个字」「微小说」），不做标题猜题材。"""
+        if not questions:
+            return []
+        from config import story as story_config
+        if not bool(getattr(story_config, "MICRO_STORY_AUTO_SKIP", True)):
+            return list(questions)
+        try:
+            from core.topic_radar import is_micro_story_title
+            return [q for q in questions if not is_micro_story_title(q.get("title") or "")]
+        except Exception:
+            return list(questions)
 
-        筛选为空（整页无故事类问题）时滚动推荐页扩池重扫，最多
-        MAX_SELECT_SCREENS 屏；仍无命中则明确报错——绝不静默选非
-        故事热门话题（线上曾因此选到「美伊战争」）。
-        avoid：已尝试问题 href 集合，选优与扩池时一并排除。"""
-        from config.story import (
-            ENABLE_STORY_FILTER, MAX_SELECT_SCREENS)
+    def _select_auto(self, browser, avoid=None):
+        """单页串行自动选题（仅用于非并行路径）：DOM 扫描 → 排除微题 → 选最高卡分。"""
+        from config.story import MAX_SELECT_SCREENS
         avoid = avoid or set()
 
         all_qs, hot_qs, normal_qs = self._scan_recommend(
@@ -284,14 +245,12 @@ class ZhihuWorkflow(WorkflowBase):
 
         best = self._pick_best(all_qs, hot_qs, normal_qs, avoid)
 
-        # 筛选为空 → 滚动扩池重扫（瀑布流要滚动才渲染更多卡片）
         seen = {q["href"] for q in all_qs}
         screen = 0
-        while (best is None and ENABLE_STORY_FILTER
-               and screen < MAX_SELECT_SCREENS):
+        while best is None and screen < MAX_SELECT_SCREENS:
             screen += 1
-            log.warning(f"  规则筛选无命中，滚动第 {screen}/"
-                        f"{MAX_SELECT_SCREENS} 屏找故事类问题")
+            log.warning(f"  当前屏无未试候选，滚动第 {screen}/"
+                        f"{MAX_SELECT_SCREENS} 屏扩池")
             browser.scroll_feed()
             fresh = [q for q in browser.get_recommend_questions(max_cards=60)
                      if q.get("href") not in seen
@@ -311,23 +270,8 @@ class ZhihuWorkflow(WorkflowBase):
             tried = (f"，{len(avoid)} 题在历史或本轮排除集"
                      if avoid else "")
             raise RuntimeError(
-                "推荐页扫描多屏均未发现故事类问题（关键词白名单无"
-                f"命中{tried}）。可重试（推荐页内容会刷新），或把 "
-                "QUESTION_SELECT_MODE 改为 manual 手动选题。")
-
-        log.info("")
-        log.info("最终候选（前5）：")
-        final_pool = hot_qs if hot_qs else all_qs
-        final_pool.sort(key=lambda q: q["score"], reverse=True)
-        for i, q in enumerate(final_pool[:5]):
-            hot = " [飙升]" if q.get("is_hot") else ""
-            story = " [故事]" if q.get("is_story") else ""
-            marker = " ← 选择" if q is best else ""
-            sig = (f"赞={q.get('likes')} 评={q.get('comments')}"
-                   if q.get("likes") is not None else
-                   f"关注={q.get('followers')} 答={q.get('answers')}")
-            log.info(f"  {i+1}. {q['title'][:40]}{hot}{story}{marker}")
-            log.info(f"     {sig} score={q['score']:.0f}")
+                f"推荐页扫描多屏均无可用新问题（{tried.lstrip('，') or '候选池为空'}）。"
+                "可重试或把 QUESTION_SELECT_MODE 改为 manual 手动选题。")
 
         log.info("")
         log.info(f"✓ 最终选择：{best['title'][:50]}...")
@@ -335,7 +279,7 @@ class ZhihuWorkflow(WorkflowBase):
         browser.open_question(best["href"])
         return best["href"]
 
-    def _remember_topic(self, question):
+    def _remember_topic(self, question, *, verification=None, decision_mode=""):
         track = question.get("track") or ""
         if not track and question.get("title"):
             try:
@@ -343,6 +287,13 @@ class ZhihuWorkflow(WorkflowBase):
                 track = classify_track(question.get("title"))
             except Exception:
                 track = ""
+        ver = verification if isinstance(verification, dict) else {}
+        if "daily_new_answers" in question:
+            new_answers = question.get("daily_new_answers")
+        elif question.get("new_answer_num") is not None:
+            new_answers = question.get("new_answer_num")
+        else:
+            new_answers = question.get("new_answers")
         self.last_topic_meta = {
             "q_score": round(float(question.get("score") or 0), 1),
             "q_followers": question.get("followers"),
@@ -352,10 +303,12 @@ class ZhihuWorkflow(WorkflowBase):
             "q_new_pv": question.get("new_pv"),
             "q_daily_pv": question.get("daily_pv"),
             "q_opportunity_score": question.get("opportunity_score"),
-            "q_source_pool": question.get("radar_source"),
-            "q_new_answers": (question.get("new_answer_num")
-                              if question.get("new_answer_num") is not None
-                              else question.get("new_answers")),
+            "q_opportunity_s": question.get("opportunity_s"),
+            "q_decision_mode": decision_mode or "",
+            "q_ref_likes": ver.get("best_answer_likes"),
+            "q_ref_age_days": ver.get("best_answer_age_days"),
+            "q_source_pool": question.get("source") or question.get("radar_source"),
+            "q_new_answers": new_answers,
             "q_track": track,
         }
 
@@ -379,30 +332,6 @@ class ZhihuWorkflow(WorkflowBase):
             log.debug("记录不可回答题失败（不影响流程）", exc_info=True)
             return False
 
-    @staticmethod
-    def _apply_track_strategy(candidates, recent_tracks=None):
-        """为候选池附加赛道标签、战略权重与防连发冷却分（不破坏原 score 契约）。"""
-        if not candidates:
-            return candidates
-        try:
-            from core import topic_strategy
-            if not topic_strategy.strategy_enabled():
-                return candidates
-            history = (recent_tracks if recent_tracks is not None
-                       else topic_strategy.load_recent_published_tracks(12))
-            for q in candidates:
-                title = q.get("title") or ""
-                track, tw, cw, combined = topic_strategy.candidate_strategy_multiplier(
-                    title, recent_tracks=history)
-                q["track"] = track
-                q["_track_weight"] = tw
-                q["_cooldown_multiplier"] = cw
-                q["_strategy_multiplier"] = combined
-                q["_strategy_score"] = round(float(q.get("score") or 0.0) * combined, 4)
-        except Exception:
-            log.debug("赛道战略打分跳过（回退原 score）", exc_info=True)
-        return candidates
-
     def _select_manual(self, browser, avoid=None):
         """手动选题：DOM 解析供参考，输入编号进入（无需鼠标）。
         avoid：已尝试问题 href 集合（重试时排除，避免再次进入）。"""
@@ -413,9 +342,7 @@ class ZhihuWorkflow(WorkflowBase):
             raise RuntimeError(
                 "候选页 DOM 解析为空（登录态/网络/页面结构，可重试）")
 
-        # 规则筛选（替代 LLM 筛选）
-        normal_filtered = self._apply_story_filter(normal_qs) or normal_qs
-        candidates = hot_qs + normal_filtered
+        candidates = hot_qs + normal_qs
         if avoid:
             candidates = [q for q in candidates if q["href"] not in avoid]
             if not candidates:
@@ -428,8 +355,7 @@ class ZhihuWorkflow(WorkflowBase):
         log.info("  候选问题（按热度/评分排序）：")
         for i, q in enumerate(candidates[:15]):
             hot = " [飙升]" if q.get("is_hot") else ""
-            story = " [故事]" if q.get("is_story") else ""
-            log.info(f"    {i+1}. {q['title'][:40]}{hot}{story} "
+            log.info(f"    {i+1}. {q['title'][:40]}{hot} "
                      f"| 赞={q.get('likes')} 评={q.get('comments')}")
 
         log.info(">>> 请输入要进入的问题编号（回车默认第 1 个）")
@@ -442,192 +368,120 @@ class ZhihuWorkflow(WorkflowBase):
         return best["href"]
 
     def _select_batch(self, browser, avoid=None, count=5):
-        """批量选题：扫描候选池 → 规则筛选 → 评分排序 → 取前 count 个。
+        """阶段 1（多源召回 recall）：收集候选并分配本轮开页实证预算（默认 3 实时 + 2 探索）。
 
-        与 _select_auto 同源（DOM 扫描 + 规则筛选 + 评分），但不打开
-        任何页面——供并行提取一次取多个候选。候选不足时滚动扩池重扫
-        （MAX_SELECT_SCREENS 屏上限）；仍无命中明确报错——绝不静默
-        选非故事话题。avoid：已尝试问题 href 集合，选优与扩池排除。
-
-        v6.2 起：推荐话题模式优先走热题雷达（按机会分排序）；雷达为空
-        或不可用时干净回退到原 DOM 推荐页扫描。自选/邀请模式绝不走雷达。
+        - 推荐话题自动模式：热题雷达 + 创作中心推荐页 DOM + 故事作者反向召回 三源并行召回；
+        - 邀请回答模式：仅扫描邀请页，不调用雷达或作者池；
+        - 仅排除已答/草稿/不可答与显式微题，彻底告别标题关键词黑白名单与赛道硬权重。
         """
         from config import story as story_config
-        from config.story import ENABLE_STORY_FILTER, MAX_SELECT_SCREENS
-        avoid = avoid or set()
+        from config.story import MAX_SELECT_SCREENS
+        from core import topic_selector
 
-        radar_enabled = bool(getattr(story_config, "TOPIC_RADAR_HOT_ENABLE", True))
+        avoid = set(avoid or ())
         select_mode = getattr(story_config, "QUESTION_SELECT_MODE", "auto")
         question_source = getattr(story_config, "QUESTION_SOURCE", "recommend")
-        radar_fallback = []
-        if (radar_enabled and select_mode == "auto"
-                and question_source not in ("custom", "invited")):
-            try:
-                from core import topic_ledger, topic_radar
-                radar_qs = topic_radar.fetch_radar_candidates(
-                    browser, avoid=avoid)
-                if radar_qs:
-                    kept = (self._apply_story_filter(radar_qs)
-                            if ENABLE_STORY_FILTER else list(radar_qs))
-                    micro_skip = bool(getattr(
-                        story_config, "MICRO_STORY_AUTO_SKIP", True))
-                    radar_candidates = []
-                    for q in kept:
-                        href = q.get("href") or ""
-                        if href in avoid:
-                            continue
-                        if micro_skip and topic_radar.is_micro_story_title(
-                                q.get("title") or ""):
-                            log.info("    ⏭ 微故事命题跳过：%s",
-                                     (q.get("title") or "")[:30])
-                            continue
-                        try:
-                            if topic_ledger.is_published(href):
-                                log.info("    ⏭ 台账已发布跳过：%s",
-                                         (q.get("title") or "")[:30])
-                                continue
-                        except Exception:
-                            log.debug("台账查询失败（不阻断雷达选题）",
-                                      exc_info=True)
-                        mult = self._topic_prior_multiplier(q.get("title") or "")
-                        q["_genre_multiplier"] = mult
-                        q["score"] = (float(q.get("opportunity_score") or 0.0)
-                                      * mult)
-                        radar_candidates.append(q)
-                    if radar_candidates:
-                        self._apply_track_strategy(radar_candidates)
-                        radar_candidates.sort(
-                            key=lambda q: float(
-                                q.get("_strategy_score")
-                                if q.get("_strategy_score") is not None
-                                else (q.get("score") or 0.0)
-                            ),
-                            reverse=True,
-                        )
-                        try:
-                            from core import topic_strategy
-                            max_per = int(getattr(story_config, "TOPIC_BATCH_MAX_PER_TRACK", 2))
-                            max_hor = int(getattr(story_config, "TOPIC_BATCH_MAX_HORROR", 1))
-                            all_horror = all(
-                                (q.get("track") or topic_strategy.classify_track(q.get("title") or ""))
-                                in topic_strategy.DEMOTED_TRACKS
-                                for q in radar_candidates
-                            )
-                        except Exception:
-                            topic_strategy = None
-                            max_per, max_hor, all_horror = 2, 1, False
+        micro_skip = bool(getattr(story_config, "MICRO_STORY_AUTO_SKIP", True))
 
-                        if all_horror:
-                            radar_fallback = list(radar_candidates)
-                            log.info("  热题雷达剩余候选全部为恐怖灵异赛道，补充扫描 DOM 推荐池寻优")
-                        else:
-                            picked_radar = (
-                                topic_strategy.diversify_batch(
-                                    radar_candidates, count,
-                                    max_per_track=max_per, max_horror=max_hor)
-                                if topic_strategy else radar_candidates[:count]
-                            )
-                            track_mix = " / ".join(
-                                str(q.get("track") or "其他故事") for q in picked_radar
-                            )
-                            log.info(
-                                f"  批量选题（热题雷达）：{len(radar_candidates)}"
-                                f" 个候选，取前 {len(picked_radar)} 个并行提取"
-                                f"（赛道分布：{track_mix}）")
-                            return picked_radar
-                    else:
-                        log.info("  热题雷达候选均被筛选排除，回退 DOM 推荐页")
-            except Exception as exc:      # noqa: BLE001 雷达不可用绝不阻断
+        is_recommend_auto = (
+            select_mode == "auto" and question_source not in ("custom", "invited")
+        )
+        radar_enabled = bool(
+            is_recommend_auto and getattr(story_config, "TOPIC_RADAR_HOT_ENABLE", True)
+        )
+        author_enabled = bool(
+            is_recommend_auto and getattr(story_config, "TOPIC_AUTHOR_RECALL_ENABLE", True)
+        )
+
+        recalled = topic_selector.recall_candidates(
+            browser,
+            avoid=avoid,
+            radar_enabled=radar_enabled,
+            include_recommend_dom=True,
+            include_author_pool=author_enabled,
+            source_url=self._source_url(),
+            scan_recommend_fn=self._scan_recommend,
+            micro_skip=micro_skip,
+        )
+        self._last_recall_counts = dict(recalled.get("counts") or {})
+        picked = topic_selector.allocate_verify_batch(recalled, count=count)
+
+        # 首屏候选全被排除时滚动推荐页扩池（复用全局 excluded_qids 与同一准入排除函数）
+        if len(picked) < count and browser is not None:
+            excluded_qids = set(recalled.get("excluded_qids") or ())
+            excluded_hrefs = set(avoid)
+            for q in picked:
+                if q.get("href"):
+                    excluded_hrefs.add(q["href"])
+                qid = topic_selector._canonical_qid(q.get("qid") or q.get("href"))
+                if qid:
+                    excluded_qids.add(qid)
+            screen = 0
+            while len(picked) < count and screen < MAX_SELECT_SCREENS:
+                screen += 1
                 try:
-                    from web_drivers.browser_pool import (
-                        WebInteractionError, WorkflowCancelled)
-                    if isinstance(exc, (WorkflowCancelled, WebInteractionError)):
-                        raise
-                except ImportError:
-                    pass
-                log.warning("  热题雷达不可用（%s），回退 DOM 推荐页", exc)
+                    browser.scroll_feed()
+                    fresh_raw = list(browser.get_recommend_questions(max_cards=60) or [])
+                except Exception as exc:
+                    try:
+                        from web_drivers.browser_pool import (
+                            WebInteractionError, WorkflowCancelled)
+                        if isinstance(exc, (WorkflowCancelled, WebInteractionError)):
+                            raise
+                    except ImportError:
+                        pass
+                    break
+                fresh = []
+                for q in fresh_raw:
+                    if not isinstance(q, dict):
+                        continue
+                    href = q.get("href") or ""
+                    title = q.get("title") or ""
+                    qid = topic_selector._canonical_qid(q.get("qid") or href)
+                    if topic_selector.is_candidate_excluded(
+                        qid, href, title,
+                        excluded_qids=excluded_qids,
+                        excluded_hrefs=excluded_hrefs,
+                        micro_skip=micro_skip,
+                    ):
+                        continue
+                    item = dict(q)
+                    item["qid"] = qid
+                    item["href"] = f"https://www.zhihu.com/question/{qid}"
+                    item["score"] = self._dom_score(item)
+                    item["source"] = "recommend_dom"
+                    item["recall_sources"] = ["recommend_dom"]
+                    fresh.append(item)
+                if not fresh:
+                    continue
+                fresh.sort(
+                    key=lambda q: (bool(q.get("is_hot")), float(q.get("score") or 0.0)),
+                    reverse=True,
+                )
+                for q in fresh:
+                    if len(picked) >= count:
+                        break
+                    if q["qid"] not in excluded_qids:
+                        excluded_qids.add(q["qid"])
+                        excluded_hrefs.add(q["href"])
+                        picked.append(q)
 
-        all_qs, hot_qs, normal_qs = self._scan_recommend(
-            browser, self._source_url())
-        if not all_qs:
-            if radar_fallback:
-                log.warning("  DOM 推荐池为空，回退使用雷达剩余候选")
-                return radar_fallback[:count]
+        if not picked:
+            tried = f"（已排除 {len(avoid)} 题）" if avoid else ""
             raise RuntimeError(
-                "候选页 DOM 解析为空（登录态/网络/页面结构，可重试）")
-
-        micro_skip_dom = bool(getattr(story_config, "MICRO_STORY_AUTO_SKIP", True))
-
-        def _rank(qs):
-            kept = self._apply_story_filter(qs) if ENABLE_STORY_FILTER else qs
-            if micro_skip_dom:
-                try:
-                    from core.topic_radar import is_micro_story_title
-                    kept = [q for q in kept
-                            if not is_micro_story_title(q.get("title") or "")]
-                except Exception:
-                    pass
-            self._apply_track_strategy(kept)
-            kept.sort(
-                key=lambda q: float(
-                    q.get("_strategy_score")
-                    if q.get("_strategy_score") is not None
-                    else (q.get("score") or 0.0)
-                ),
-                reverse=True,
+                f"多源召回未发现可用新候选{tried}。可稍后重试，或切换为手动选题。"
             )
-            return kept
 
-        # 飙升组在前（与 _pick_best 的「飙升优先」语义一致）
-        candidates = [q for q in _rank(hot_qs) + _rank(normal_qs)
-                      if q["href"] not in avoid]
-        seen = {q["href"] for q in all_qs}
-
-        screen = 0
-        while (len(candidates) < count and ENABLE_STORY_FILTER
-               and screen < MAX_SELECT_SCREENS):
-            screen += 1
-            log.warning(f"  候选不足 {count} 个，滚动第 {screen}/"
-                        f"{MAX_SELECT_SCREENS} 屏找故事类问题")
-            browser.scroll_feed()
-            fresh = [q for q in browser.get_recommend_questions(max_cards=60)
-                     if q.get("href") not in seen
-                     and q.get("href") not in avoid]
-            if not fresh:
-                continue
-            seen.update(q["href"] for q in fresh)
-            for q in fresh:
-                q["score"] = self._dom_score(q)
-            fresh_hot = [q for q in fresh if q.get("is_hot")]
-            fresh_normal = [q for q in fresh if not q.get("is_hot")]
-            have = {q["href"] for q in candidates}
-            for q in _rank(fresh_hot) + _rank(fresh_normal):
-                if q["href"] not in have:
-                    candidates.append(q)
-
-        if not candidates:
-            if radar_fallback:
-                log.warning("  DOM 推荐池无新增匹配，回退使用雷达剩余候选")
-                return radar_fallback[:count]
-            tried = (f"，{len(avoid)} 题在历史或本轮排除集"
-                     if avoid else "")
-            raise RuntimeError(
-                "推荐页扫描多屏均未发现故事类问题（关键词白名单无"
-                f"命中{tried}）。可重试（推荐页内容会刷新），或把 "
-                "QUESTION_SELECT_MODE 改为 manual 手动选题。")
-
-        try:
-            from core import topic_strategy
-            max_per = int(getattr(story_config, "TOPIC_BATCH_MAX_PER_TRACK", 2))
-            max_hor = int(getattr(story_config, "TOPIC_BATCH_MAX_HORROR", 1))
-            candidates = topic_strategy.diversify_batch(
-                candidates, max(count, len(candidates)),
-                max_per_track=max_per, max_horror=max_hor)
-        except Exception:
-            pass
-        log.info(f"  批量选题：{len(candidates)} 个候选，"
-                 f"取前 {min(count, len(candidates))} 个并行提取")
-        return candidates[:count]
+        src_mix = " / ".join(str(q.get("source") or "unknown") for q in picked)
+        log.info(
+            "  多源召回：雷达=%d / 推荐页=%d / 作者池=%d → 本轮开页实证 %d 题（%s）",
+            self._last_recall_counts.get("radar", 0),
+            self._last_recall_counts.get("recommend_dom", 0),
+            self._last_recall_counts.get("author_pool", 0),
+            len(picked),
+            src_mix,
+        )
+        return picked[:count]
 
     def _select_custom(self, browser):
         """自选问题模式：跳过选题环节，直接进入给定问题的提取。
@@ -653,13 +507,7 @@ class ZhihuWorkflow(WorkflowBase):
         return url
 
     def _material_likes_pass(self, likes, min_likes):
-        """点赞门槛判定（batch 与 single 共用）。返回 (通过?, 原因)。
-
-        - gate 关闭 → 恒通过
-        - likes 未识别 → 按 MATERIAL_UNKNOWN_LIKES_POLICY
-          （keep=保留 / drop=跳过，drop 也记「未识别」原因便于排查）
-        - likes < min_likes → 不通过，附数字原因
-        """
+        """点赞门槛判定（单篇串行 / 纯净模式共用）。返回 (通过?, 原因)。"""
         from config.story import (
             ENABLE_MATERIAL_LIKES_GATE,
             MATERIAL_UNKNOWN_LIKES_POLICY,
@@ -674,111 +522,23 @@ class ZhihuWorkflow(WorkflowBase):
             return False, f"likes {likes} < {min_likes}"
         return True, ""
 
-    def _apply_story_filter(self, questions):
-        """规则筛选：关键词白名单 + 反例黑名单（替代 LLM 筛选）。
-
-        白名单命中且未命中黑名单才保留。黑名单用于拦下「求推荐/书单/
-        写作教学/变现」这类通过了白名单却写不出故事的问题（答案是书单
-        或方法论，不是故事体）。
-        """
-        if not questions:
-            return questions
-        from config.story import (
-            ENABLE_STORY_FILTER, STORY_INCLUDE_KEYWORDS,
-            STORY_EXCLUDE_KEYWORDS)
-        if not ENABLE_STORY_FILTER:
-            return questions
-
-        from core.topic_strategy import matches_story_topic
-        filtered = []
-        for q in questions:
-            title = q.get("title", "")
-            if matches_story_topic(
-                title,
-                include_keywords=STORY_INCLUDE_KEYWORDS,
-                exclude_keywords=STORY_EXCLUDE_KEYWORDS,
-            ):
-                q["is_story"] = True
-                filtered.append(q)
-
-        if filtered:
-            log.info(f"  规则筛选：{len(questions)}→{len(filtered)}"
-                     f"（保留 {len(filtered)} 个）")
-        else:
-            log.info("  规则筛选后无可用问题")
-
-        return filtered
-
     def _pick_best(self, all_questions, hot_questions, normal_questions,
                    avoid=None):
-        """从候选中选出最优问题；无合格候选返回 None（绝不回退）。
-
-        ★ 规则筛选强制生效：筛选为空时不能回退到未筛选列表——否则
-        会选到「美伊战争」这类与故事写作无关的热门话题（线上翻车
-        正是这个回退：日志「规则筛选后无可用问题」后按分数选了
-        美伊战争）。返回 None 由调用方滚动扩池或明确报错。
-        avoid：已尝试问题 href 集合，排除后再选优。"""
-        from config.story import ENABLE_STORY_FILTER
-
-        if avoid:
-            all_questions = [q for q in all_questions
-                             if q["href"] not in avoid]
-            hot_questions = [q for q in hot_questions
-                             if q["href"] not in avoid]
-            normal_questions = [q for q in normal_questions
-                                if q["href"] not in avoid]
-            if not all_questions:
-                log.info(f"  候选已全部尝试过（{len(avoid)} 个），"
-                         "排除后无可用候选")
-
-        def keep(qs):
-            return self._apply_story_filter(qs) if ENABLE_STORY_FILTER else qs
+        """非并行兜底路径选优：排除 avoid 与显式微题，按飙升与卡分降序取最优。"""
+        avoid = avoid or set()
+        all_questions = [q for q in all_questions if q["href"] not in avoid]
+        hot_questions = [q for q in hot_questions if q["href"] not in avoid]
+        normal_questions = [q for q in normal_questions if q["href"] not in avoid]
 
         if hot_questions:
-            log.info("走飙升优先分支")
-            if len(hot_questions) == 1:
-                log.info(f"  唯一飙升问题：{hot_questions[0]['title'][:40]}...")
-            kept = keep(hot_questions)
+            kept = self._exclude_micro_titles(hot_questions)
             if kept:
-                self._apply_track_strategy(kept)
-                kept.sort(
-                    key=lambda q: float(
-                        q.get("_strategy_score")
-                        if q.get("_strategy_score") is not None
-                        else (q.get("score") or 0.0)
-                    ),
-                    reverse=True,
-                )
+                kept.sort(key=lambda q: float(q.get("score") or 0.0), reverse=True)
                 return kept[0]
-            log.warning("  飙升问题均被规则排除，回退到普通问题")
-            kept_normal = keep(normal_questions) if normal_questions else []
-            if kept_normal:
-                self._apply_track_strategy(kept_normal)
-                kept_normal.sort(
-                    key=lambda q: float(
-                        q.get("_strategy_score")
-                        if q.get("_strategy_score") is not None
-                        else (q.get("score") or 0.0)
-                    ),
-                    reverse=True,
-                )
-                return kept_normal[0]
-            return None
-
-        log.info("无飙升，走综合评分分支")
-        kept = keep(all_questions)
+        kept = self._exclude_micro_titles(normal_questions or all_questions)
         if not kept:
-            log.info("  规则筛选后无可用问题")
             return None
-        self._apply_track_strategy(kept)
-        kept.sort(
-            key=lambda q: float(
-                q.get("_strategy_score")
-                if q.get("_strategy_score") is not None
-                else (q.get("score") or 0.0)
-            ),
-            reverse=True,
-        )
+        kept.sort(key=lambda q: float(q.get("score") or 0.0), reverse=True)
         return kept[0]
 
     # ============================================================
@@ -798,6 +558,7 @@ class ZhihuWorkflow(WorkflowBase):
         from applications.zhihu_story.browser_adapter import _NAV_TIMEOUT
         main_page = browser.page
         pages = []
+        closed_pages = set()
         total = len(questions)
         log.info(f"  并行打开 {total} 个候选问题页（浏览器内并发加载）…")
         try:
@@ -811,13 +572,18 @@ class ZhihuWorkflow(WorkflowBase):
                     log.info(f"    ✓ 已加载 {i}/{total}："
                              f"{q['title'][:28]}...")
                 except Exception as exc:
-                    # goto 失败时新开的 page 未进入 pages 列表，必须在
-                    # 这里关闭，否则失败页面会在共享 context 中泄漏
                     if p is not None:
                         try:
                             p.close()
                         except Exception:
                             pass
+                    try:
+                        from web_drivers.browser_pool import (
+                            WebInteractionError, WorkflowCancelled)
+                        if isinstance(exc, (WorkflowCancelled, WebInteractionError)):
+                            raise
+                    except ImportError:
+                        pass
                     log.warning(f"    ✗ 打开失败 {i}/{total}："
                                 f"{q['title'][:28]}...（{exc}）")
 
@@ -828,8 +594,8 @@ class ZhihuWorkflow(WorkflowBase):
 
             results = []
             for q, p in pages:
-                browser.switch_page(p)
                 try:
+                    browser.switch_page(p)
                     can_answer, reason = browser.check_answerable()
                     if not can_answer:
                         log.info(f"  ⏭ {q['title'][:30]}...：{reason}")
@@ -838,226 +604,243 @@ class ZhihuWorkflow(WorkflowBase):
                         results.append({"q": q, "can_answer": False,
                                         "reason": reason})
                         continue
-                    data = browser.get_primary_answer(min_length=1)
-                    answer = (data or {}).get("answer") or ""
-                    if not answer.strip():
+                    from config import story as story_config
+                    max_ans = int(getattr(story_config, "TOPIC_VERIFY_MAX_ANSWERS", 3) or 3)
+                    extracted = None
+                    visible_fn = getattr(browser, "get_visible_answers", None)
+                    if callable(visible_fn):
+                        raw_vis = visible_fn(max_answers=max_ans, min_length=1)
+                        if isinstance(raw_vis, dict) and isinstance(raw_vis.get("answers"), list):
+                            extracted = raw_vis
+                    if extracted is None:
+                        data = browser.get_primary_answer(min_length=1)
+                        if isinstance(data, dict) and (data.get("answer") or "").strip():
+                            extracted = {
+                                "title": (data.get("title") or "").strip(),
+                                "answers": [{
+                                    "answer": data.get("answer") or "",
+                                    "footer": data.get("footer") or {},
+                                }],
+                            }
+                    answers_list = [
+                        a for a in ((extracted or {}).get("answers") or [])
+                        if isinstance(a, dict) and (a.get("answer") or "").strip()
+                    ]
+                    if not answers_list:
                         log.warning(f"  ✗ {q['title'][:30]}...：提取失败")
                         results.append({"q": q, "can_answer": True,
                                         "reason": "提取失败（容器/超时）"})
                         continue
-                    log.info(f"  ✓ {q['title'][:30]}...：{len(answer)}字")
-                    results.append({"q": q, "can_answer": True, "reason": "",
-                                    "title": (data.get("title") or "").strip(),
-                                    "answer": answer,
-                                    "footer": data.get("footer") or {}})
+                    first_ans = answers_list[0]
+                    log.info(f"  ✓ {q['title'][:30]}...：{len(answers_list)} 条可见回答"
+                             f"（首答 {len(first_ans['answer'])} 字）")
+                    results.append({
+                        "q": q,
+                        "can_answer": True,
+                        "reason": "",
+                        "title": ((extracted or {}).get("title") or q.get("title") or "").strip(),
+                        "answers": answers_list,
+                        "answer": first_ans["answer"],
+                        "footer": first_ans.get("footer") or {},
+                    })
                 except Exception as exc:
+                    try:
+                        from web_drivers.browser_pool import (
+                            WebInteractionError, WorkflowCancelled)
+                        if isinstance(exc, (WorkflowCancelled, WebInteractionError)):
+                            raise
+                    except ImportError:
+                        pass
                     log.warning(f"  ✗ {q['title'][:30]}...：{exc}")
                     results.append({"q": q, "can_answer": False,
                                     "reason": f"提取异常：{exc}"})
                 finally:
                     try:
                         p.close()
+                        closed_pages.add(id(p))
                     except Exception:
                         pass
             return results
         finally:
+            # 异常提前中断时关闭所有尚未关闭的候选页，防止共享 context 页面泄漏
+            for _q, p in pages:
+                if id(p) not in closed_pages:
+                    try:
+                        p.close()
+                    except Exception:
+                        pass
             browser.switch_page(main_page)
 
-    def _ai_pick_best(self, good):
-        """大模型从合格候选中挑最适合写知乎故事/小说的 1 个。
+    def _extract_auto_parallel(self, browser, attempted, attempt=0, batch_texts=None):
+        """全自动选题三阶段闭环（recall → verify → select，0 额外 Web 发送，0 模型 API 调用）。
 
-        good: [{q:{title,href}, answer, footer, ...}]
-        返回：
-          - 候选 dict：选中最适合写故事的 1 个（供调用方取 best）
-          - None：开关关闭 / LLM 不可用（调用方沿用点赞最高）
-          - _AI_SCREEN_REJECT_ALL：LLM 判定「全部都不适合写故事」
-            （调用方应整批重新选题，而非退而求其次选点赞最高）
-        通道与主链路一致：API 模式走服务商 API，Web 模式走网页版大模型。
+        1. recall()：多源召回（热题雷达 + 推荐页 DOM + 作者池），默认分配 3 实时 + 2 探索开页；
+        2. verify()：逐题检查可答性与前几条可见回答，用「年龄感知赞门槛 + 叙事故事实证」
+           淘汰书单/教程/干货讨论（无标题猜词、无随重试自动降标）；
+        3. select()：唯一终选函数，按 S = daily_pv / sqrt(1 + daily_new_answers)、探索配额
+           与单一本地字符 n-gram 去重选出最优 1 题，并把本轮所有候选与淘汰原因写入遥测日志。
         """
-        from config.story import QUESTION_AI_SCREEN
-        from web_drivers.browser_pool import WebLoginRequired
-        if not QUESTION_AI_SCREEN:
-            return None
-        try:
-            from core.feedback_loop import topic_like_multiplier
-            from story_scoring import screen_question_pool
-            cands = []
-            for i, r in enumerate(good):
-                q = r.get("q") or {}
-                card = {"index": i + 1,
-                        "title": q.get("title") or "",
-                        "answer": r.get("answer") or "",
-                        "_raw": r}
-                for key, aliases in (
-                        ("daily_pv", ("daily_pv",)),
-                        ("answers", ("answers",)),
-                        ("new_answers", ("new_answers", "new_answer_num")),
-                        ("is_hot", ("is_hot",)),
-                        ("radar_source", ("radar_source",)),
-                        ("opportunity_score", ("opportunity_score",)),
-                        ("track", ("track",)),
-                        ("_strategy_score", ("_strategy_score",)),
-                        ("_strategy_multiplier", ("_strategy_multiplier",))):
-                    for alias in aliases:
-                        if q.get(alias) is not None:
-                            card[key] = q.get(alias)
-                            break
-                cands.append(card)
-            picked = screen_question_pool(cands, topic_preference=topic_like_multiplier)
-            if not picked:
-                # 空列表 = LLM 成功判定全部 keep=false（不适合写故事）。
-                # 失败时 screen_question_pool 原样返回非空的 cands，不会到这里。
-                return _AI_SCREEN_REJECT_ALL
-            # 题型先验在最终选优处的落地（2026-09-24 日志实证：只打折扣不够，
-            # 大模型仍可能把命题作文挑成最佳——受众只有求推荐类的 1/7）
-            from core.detectors import order_prefer_large_audience
-            ordered = order_prefer_large_audience(picked)
-            if ordered[0] is not picked[0]:
-                log.info("  题型先验：跳过命题作文《%s》，改选《%s》",
-                         (picked[0].get("title") or "")[:30],
-                         (ordered[0].get("title") or "")[:30])
-            best_raw = ordered[0].get("_raw")
-            if not best_raw:
-                return None
-            log.info("大模型筛选：从 %d 个合格候选中挑出最适合写故事的 1 个：%s",
-                     len(good), best_raw["q"]["title"][:40])
-            return best_raw
-        except WebLoginRequired:
-            raise
-        except Exception as exc:
-            try:
-                from web_drivers.browser_pool import (
-                    WebInteractionError, WorkflowCancelled)
-                if isinstance(exc, (WorkflowCancelled, WebInteractionError)):
-                    raise
-            except ImportError:
-                pass
-            log.warning("大模型筛选不可用（沿用点赞最高）：%s", exc)
-            return None
+        from config import story as story_config
+        from config.story import (
+            ENABLE_MATERIAL_LIKES_GATE,
+            ENABLE_STORY_FILTER,
+            MATERIAL_MIN_LIKES,
+            MATERIAL_UNKNOWN_LIKES_POLICY,
+            MIN_ANSWER_LENGTH,
+            PARALLEL_EXTRACT_LIMIT,
+        )
+        from applications.zhihu_story.browser_adapter import normalize_question_url
+        from core import topic_selector
 
-    def _extract_auto_parallel(self, browser, attempted, attempt=0):
-        """全自动选题并行提取一批候选，取点赞最高的合格者。
+        min_ref_chars = int(getattr(story_config, "TOPIC_RADAR_MIN_REF_CHARS", 1200) or 1200)
 
-        一批 PARALLEL_EXTRACT_LIMIT 个候选并行提取；过短/不可回答/
-        低赞各自记录，不阻塞其他候选。返回 (title, answer, footer,
-        final_url, gate_reject_count)；整批全败返回 (None,
-        gate_reject_count)（调用方累加拒绝统计后整批重选，attempted
-        已累计排除）。
-        """
-        from config.story import PARALLEL_EXTRACT_LIMIT
-        from applications.zhihu_story.browser_adapter import (
-            normalize_question_url)
-
-        length_limit = self._adaptive_min_length(attempt)
-        likes_limit = self._adaptive_min_likes(attempt)
-
-        candidates = self._select_batch(browser, avoid=attempted,
-                                        count=PARALLEL_EXTRACT_LIMIT)
+        candidates = self._select_batch(
+            browser, avoid=attempted, count=PARALLEL_EXTRACT_LIMIT,
+        )
         attempted.update(q["href"] for q in candidates)
         results = self._extract_batch_parallel(browser, candidates)
 
         gate_reject_count = 0
-        good = []
+        verified = []
+        candidate_logs = []
+
         for r in results:
-            answer = r.get("answer") or ""
-            if not (r["can_answer"] and len(answer) >= length_limit):
+            q = r.get("q") or {}
+            q_title = r.get("title") or q.get("title") or ""
+            q_qid = q.get("qid") or topic_selector._canonical_qid(q.get("href"))
+            base_log = {
+                "qid": q_qid,
+                "title": q_title[:80],
+                "source": q.get("source") or q.get("radar_source") or "",
+                "daily_pv": q.get("daily_pv"),
+                "daily_new_answers": topic_selector._extract_daily_new_answers(q),
+                "opportunity_s": q.get("opportunity_s"),
+                "verified": False,
+                "reject_reason": "",
+                "selected": False,
+            }
+            if not r.get("can_answer"):
+                base_log["reject_reason"] = f"unanswerable:{r.get('reason') or ''}"
+                candidate_logs.append(base_log)
                 continue
-            footer = r.get("footer") or {}
-            pass_likes, like_reason = self._material_likes_pass(
-                footer.get("likes"), likes_limit)
-            if not pass_likes:
-                gate_reject_count += 1
-                log.warning(f"  ✗ {r['q']['title'][:30]}...："
-                            f"点赞门槛未过（{like_reason}）")
-                continue
-            good.append(r)
-        if not good:
-            log.warning("  本批候选均不合格（过短/不可回答/低赞），"
-                        "整批重新选题")
-            return None, gate_reject_count
 
-        radar_run = any(r.get("q", {}).get("radar_source") for r in good)
-        if radar_run:
-            # 热题雷达题：fail-closed 叙事参考门槛，书单/金句堆叠直接拒，
-            # 绝不退而求其次拿一段语录去参考写作。
-            try:
-                from config import story as story_config
-                from core.topic_radar import is_narrative_story_reference
-                min_ref_chars = int(getattr(
-                    story_config, "TOPIC_RADAR_MIN_REF_CHARS", 1200))
-            except Exception:
-                from core.topic_radar import is_narrative_story_reference
-                min_ref_chars = 1200
-            qualified = []
-            for r in good:
-                ok_ref, ref_reason = is_narrative_story_reference(
-                    r.get("answer") or "", min_chars=min_ref_chars)
-                if not ok_ref:
+            raw_answers = r.get("answers")
+            if not isinstance(raw_answers, list) or not raw_answers:
+                if (r.get("answer") or "").strip():
+                    raw_answers = [{"answer": r["answer"], "footer": r.get("footer") or {}}]
+                else:
+                    raw_answers = []
+
+            ver = topic_selector.verify_question_answers(
+                q,
+                raw_answers,
+                min_answer_length=MIN_ANSWER_LENGTH,
+                min_ref_chars=min_ref_chars,
+                min_likes=MATERIAL_MIN_LIKES,
+                likes_gate_enabled=ENABLE_MATERIAL_LIKES_GATE,
+                unknown_likes_policy=MATERIAL_UNKNOWN_LIKES_POLICY,
+                story_filter_enabled=ENABLE_STORY_FILTER,
+            )
+            if not ver["verified"]:
+                if ver.get("likes_rejected") or ver.get("narrative_rejected"):
                     gate_reject_count += 1
-                    log.warning(
-                        "  ✗ 雷达候选参考回答未通过叙事门槛：%s（%s）",
-                        (r.get("q", {}).get("title") or "")[:30],
-                        ref_reason)
-                    continue
-                qualified.append(r)
-            if not qualified:
-                log.warning("  本批雷达候选均未通过叙事参考门槛，整批重新选题")
-                return None, gate_reject_count
-            good = qualified
+                base_log["reject_reason"] = ver.get("reject_reason") or "verify_failed"
+                base_log["inspected_count"] = ver.get("inspected_count", 0)
+                candidate_logs.append(base_log)
+                log.warning("  ✗ 回答实证未通过：%s（%s）",
+                            q_title[:30], base_log["reject_reason"])
+                continue
 
-            def _radar_rank(record):
-                q = record.get("q") or {}
-                strat = q.get("_strategy_score")
-                if strat is not None:
-                    try:
-                        return float(strat)
-                    except (TypeError, ValueError):
-                        pass
-                base_score = float(q.get("opportunity_score") or 0.0)
-                mult = q.get("_genre_multiplier")
-                if mult is None:
-                    mult = 1.0
-                try:
-                    return base_score * float(mult or 1.0)
-                except (TypeError, ValueError):
-                    return base_score
+            vmeta = ver["verification"]
+            # 仅当开启叙事体实证过滤时，才自动采集高赞故事作者进入反向召回种子池
+            if ENABLE_STORY_FILTER:
+                for qa in ver.get("qualified_answers") or ():
+                    qfooter = qa.get("footer") or {}
+                    if qfooter.get("author_url"):
+                        topic_selector.record_verified_story_author(
+                            qfooter.get("author_url"),
+                            author_name=qfooter.get("author_name") or "",
+                            likes=qa.get("likes"),
+                        )
 
-            good.sort(key=_radar_rank, reverse=True)
-        else:
-            good.sort(key=lambda r: (r.get("footer") or {}).get("likes") or 0,
-                      reverse=True)
-        # 模型筛掉不适合写故事的候选，再用真实反馈区分相近题目。
-        best = self._ai_pick_best(good)
-        if best is _AI_SCREEN_REJECT_ALL:
-            # 大模型判定这批候选全部不适合写故事 → 整批重新选题，绝不
-            # 退而求其次用点赞最高的非故事题（正是「选题非故事」的痛点）
-            log.warning("  大模型判定本批候选均不适合写故事，整批重新选题")
+            verified_item = {
+                "q": q,
+                "title": q_title,
+                "answer": ver["answer"],
+                "footer": ver["footer"],
+                "verification": vmeta,
+                "_log_ref": base_log,
+            }
+            base_log.update({
+                "verified": True,
+                "likes": vmeta.get("best_answer_likes"),
+                "age_days": vmeta.get("best_answer_age_days"),
+                "verified_story_count": vmeta.get("verified_story_count"),
+                "inspected_count": vmeta.get("inspected_count"),
+            })
+            candidate_logs.append(base_log)
+            verified.append(verified_item)
+
+        if not verified:
+            topic_selector.record_topic_decision(
+                recall_counts=getattr(self, "_last_recall_counts", None),
+                candidate_logs=candidate_logs,
+                winner=None,
+                summary={"decision_mode": "all_rejected", "verified_count": 0},
+            )
+            log.warning("  本批候选均未通过回答实证（不可答/非故事/低赞/过短），整批重新召回")
             return None, gate_reject_count
-        best = best or good[0]
-        self._remember_topic(best["q"])
+
+        recent_fps = topic_selector.load_recent_fingerprints(12)
+        recent_modes = topic_selector.load_recent_decision_modes(12)
+        best, summary = topic_selector.select_best_verified(
+            verified,
+            recent_texts=recent_fps,
+            batch_texts=list(batch_texts or ()),
+            decision_history=recent_modes,
+        )
+        for item in verified:
+            sel = item.get("_selection") or {}
+            log_ref = item.get("_log_ref")
+            if isinstance(log_ref, dict):
+                log_ref["opportunity_s"] = sel.get("opportunity_s")
+                log_ref["explore_score"] = sel.get("explore_score")
+                log_ref["similarity"] = sel.get("similarity")
+                log_ref["selected"] = item is best
+
+        topic_selector.record_topic_decision(
+            recall_counts=getattr(self, "_last_recall_counts", None),
+            candidate_logs=candidate_logs,
+            winner=best,
+            summary=summary,
+        )
+
+        best["q"]["opportunity_s"] = (best.get("_selection") or {}).get("opportunity_s")
+        self._remember_topic(
+            best["q"],
+            verification=best.get("verification"),
+            decision_mode=summary.get("decision_mode") or "",
+        )
         footer = best.get("footer") or {}
-        final_url = (normalize_question_url(best["q"]["href"])
-                     or best["q"]["href"])
-        log.info(f"提取成功（并行批 {len(good)} 个合格取最优）！"
-                 f"标题：{best['title'][:50]}... | "
-                 f"回答：{len(best['answer'])}字符 | "
-                 f"赞={footer.get('likes')}")
-        return (best["title"], best["answer"], footer, final_url,
-                gate_reject_count)
+        final_url = normalize_question_url(best["q"]["href"]) or best["q"]["href"]
+        log.info(
+            "选题实证完成（mode=%s，%d/%d 通过实证）！标题：%s... | 参考=%d字 | 赞=%s | S=%s | sim=%.2f",
+            summary.get("decision_mode"),
+            len(verified),
+            len(results),
+            best["title"][:45],
+            len(best["answer"]),
+            footer.get("likes"),
+            summary.get("selected_opportunity_s"),
+            float(summary.get("selected_similarity") or 0.0),
+        )
+        return (best["title"], best["answer"], footer, final_url, gate_reject_count)
 
-    def extract_content(self, extra_avoid=None, fast_mode=False):
-        """DOM 提取知乎问题标题和首答。
+    def extract_content(self, extra_avoid=None, fast_mode=False, batch_texts=None):
+        """DOM 提取知乎问题标题和参考故事回答。
 
-        主通道：check_answerable（DOM 检测「撤销删除」）+
-        get_primary_answer（DOM 提取正文与互动数据）。
-
-        首答过短或问题不可回答时重新选题再试（MAX_TOPIC_RETRY 次）；
-        全部失败报错并给出失败原因统计（UIA/OCR 屏幕降级已移除——
-        纯 DOM 通道，可无头运行）。
-
-        extra_avoid：额外排除的已抓取问题 href 集合（批量精选跨轮去重）；
-        默认 None，完全兼容旧无参调用。
-        fast_mode 保留为第二参数兼容旧位置调用 extract_content(True)。
+        默认全自动路径走 v6.7.0「多源召回 → 多回答实证 → 统一机会排序」三阶段闭环；
+        manual / custom / fast_mode 走下方单页串行路径。
         """
         from config.story import (
             MIN_ANSWER_LENGTH,
@@ -1076,15 +859,11 @@ class ZhihuWorkflow(WorkflowBase):
         log.info("=" * 50)
 
         browser = self._browser()
-        gate_reject_count = 0   # 点赞门槛拒绝计数（重试耗尽时提示）
-        attempted = set()       # 已尝试问题 href（重选时避开，
-                                # 防候选池不变时反复选同一题）
+        gate_reject_count = 0
+        attempted = set()
         if extra_avoid:
             attempted.update(extra_avoid)
 
-        # 全自动选题：一批并行提取候选，取点赞最高的合格者——串行试错
-        # 改为整批并行，失败原因不阻塞其他候选（manual/custom/fast_mode
-        # 走下方原串行路径，行为不变）
         parallel_enabled = not fast_mode and self._parallel_selection_enabled()
         if parallel_enabled:
             from core import topic_ledger
@@ -1097,19 +876,16 @@ class ZhihuWorkflow(WorkflowBase):
         for attempt in range(MAX_TOPIC_RETRY + 1):
             if parallel_enabled:
                 if attempt > 0:
-                    log.warning(f"  本批候选均不合格，重新批量选题"
+                    log.warning(f"  本批候选均未通过实证，重新多源召回"
                                 f"（第 {attempt}/{MAX_TOPIC_RETRY} 批）")
-                self._log_gate_relax(attempt,
-                                     self._adaptive_min_length(attempt),
-                                     self._adaptive_min_likes(attempt),
-                                     self._adaptive_min_length(0),
-                                     self._adaptive_min_likes(0))
-                result = self._extract_auto_parallel(browser, attempted,
-                                                     attempt=attempt)
+                if batch_texts:
+                    result = self._extract_auto_parallel(
+                        browser, attempted, attempt=attempt, batch_texts=batch_texts)
+                else:
+                    result = self._extract_auto_parallel(
+                        browser, attempted, attempt=attempt)
                 if result is not None:
                     if result[0] is None:
-                        # 整批全败：_extract_auto_parallel 返回
-                        # (None, 点赞门槛拒绝数) → 累加统计后整批重选
                         gate_reject_count += result[1]
                         continue
                     title, answer, footer, final_url, rejects = result
@@ -1131,6 +907,13 @@ class ZhihuWorkflow(WorkflowBase):
             try:
                 can_answer, reason = browser.check_answerable()
             except Exception as exc:
+                try:
+                    from web_drivers.browser_pool import (
+                        WebInteractionError, WorkflowCancelled)
+                    if isinstance(exc, (WorkflowCancelled, WebInteractionError)):
+                        raise
+                except ImportError:
+                    pass
                 # 页面异常（风控/空壳/超时）视为不可判定，重新选题
                 log.warning(f"  可回答性检测异常：{exc}")
                 continue
@@ -1143,6 +926,13 @@ class ZhihuWorkflow(WorkflowBase):
                 try:
                     data = browser.get_primary_answer(min_length=1)
                 except Exception as exc:
+                    try:
+                        from web_drivers.browser_pool import (
+                            WebInteractionError, WorkflowCancelled)
+                        if isinstance(exc, (WorkflowCancelled, WebInteractionError)):
+                            raise
+                    except ImportError:
+                        pass
                     log.warning(f"  DOM 提取异常：{exc}，重新选题")
                     continue
                 answer = (data or {}).get("answer") or ""
@@ -1377,6 +1167,13 @@ class ZhihuWorkflow(WorkflowBase):
             try:
                 can_answer, reason = browser.check_answerable()
             except Exception as exc:
+                try:
+                    from web_drivers.browser_pool import (
+                        WebInteractionError, WorkflowCancelled)
+                    if isinstance(exc, (WorkflowCancelled, WebInteractionError)):
+                        raise
+                except ImportError:
+                    pass
                 log.warning(f"  可回答性检测异常：{exc}")
                 continue
             if not can_answer:
@@ -1387,6 +1184,13 @@ class ZhihuWorkflow(WorkflowBase):
             try:
                 data = browser.get_primary_answer(min_length=1)
             except Exception as exc:
+                try:
+                    from web_drivers.browser_pool import (
+                        WebInteractionError, WorkflowCancelled)
+                    if isinstance(exc, (WorkflowCancelled, WebInteractionError)):
+                        raise
+                except ImportError:
+                    pass
                 log.warning(f"  DOM 提取异常：{exc}，重新选题")
                 continue
             answer = (data or {}).get("answer") or ""
@@ -1579,9 +1383,19 @@ class ZhihuWorkflow(WorkflowBase):
                     _advance_to_next_screen(page_idx, "未识别到问题")
                     continue
 
-                # 去重
-                new_qs = [q for q in all_questions
-                          if q["title"] not in visited_titles]
+                # 去重（同时跳过台账已答/不可答题）
+                from core import topic_ledger
+                new_qs = []
+                for q in all_questions:
+                    if q["title"] in visited_titles:
+                        continue
+                    try:
+                        if topic_ledger.is_published(q.get("href") or ""):
+                            visited_titles.add(q["title"])
+                            continue
+                    except Exception:
+                        pass
+                    new_qs.append(q)
                 if not new_qs:
                     empty_rounds += 1
                     msg = f"当前屏 {len(all_questions)} 个问题全部已访问"
@@ -1592,9 +1406,13 @@ class ZhihuWorkflow(WorkflowBase):
                 log.info(f"  可见 {len(all_questions)} 个，"
                          f"新问题 {len(new_qs)} 个")
 
-                # 规则筛选 + 评分排序
-                candidates = self._apply_story_filter(new_qs)
+                # 仅排除显式微题 + 评分排序（故事适配由下方回答实证判断）
+                candidates = self._exclude_micro_titles(new_qs)
                 if not candidates:
+                    # 标记本屏微题已访问并累加空轮计数，防全微题屏导致外层无限刷新
+                    for q in new_qs:
+                        visited_titles.add(q["title"])
+                    empty_rounds += 1
                     log.info("  筛选后无可用问题")
                     _advance_to_next_screen(page_idx, "筛选后无可用问题")
                     continue
@@ -1624,6 +1442,14 @@ class ZhihuWorkflow(WorkflowBase):
                     results = self._extract_batch_parallel(browser, to_enter)
                 else:
                     results = []
+                from config import story as story_config
+                from config.story import (
+                    ENABLE_MATERIAL_LIKES_GATE,
+                    ENABLE_STORY_FILTER,
+                    MATERIAL_UNKNOWN_LIKES_POLICY,
+                )
+                from core import topic_selector
+                min_ref_chars = int(getattr(story_config, "TOPIC_RADAR_MIN_REF_CHARS", 1200) or 1200)
                 for r in results:
                     if len(materials) >= target:
                         break
@@ -1633,29 +1459,39 @@ class ZhihuWorkflow(WorkflowBase):
                         break
 
                     q = r["q"]
-                    answer = r.get("answer") or ""
-                    title = r.get("title") or ""
-                    if not (r["can_answer"] and title
-                            and len(answer) >= MIN_ANSWER_LENGTH):
-                        log.warning(f"    ✗ DOM 提取失败或过短"
-                                    f"（{len(answer)}字）")
+                    title = r.get("title") or q.get("title") or ""
+                    if not (r["can_answer"] and title):
+                        log.warning("    ✗ 不可回答或提取失败，跳过")
+                        continue
+                    raw_answers = r.get("answers") or (
+                        [{"answer": r.get("answer") or "", "footer": r.get("footer") or {}}]
+                        if (r.get("answer") or "").strip() else []
+                    )
+                    ver = topic_selector.verify_question_answers(
+                        q,
+                        raw_answers,
+                        min_answer_length=MIN_ANSWER_LENGTH,
+                        min_ref_chars=min_ref_chars,
+                        min_likes=MATERIAL_MIN_LIKES,
+                        likes_gate_enabled=ENABLE_MATERIAL_LIKES_GATE,
+                        unknown_likes_policy=MATERIAL_UNKNOWN_LIKES_POLICY,
+                        story_filter_enabled=ENABLE_STORY_FILTER,
+                    )
+                    if not ver["verified"]:
+                        log.info(f"    ✗ 回答实证未过：{ver.get('reject_reason')}，跳过素材")
                         continue
 
-                    footer = r.get("footer") or {}
-                    likes = footer.get("likes")
-                    pass_likes, like_reason = self._material_likes_pass(
-                        likes, MATERIAL_MIN_LIKES)
-                    if not pass_likes:
-                        log.info(f"    ✗ 点赞门槛未过：{like_reason}"
-                                 f"，跳过素材")
-                        continue
-
+                    answer = ver["answer"]
+                    footer = ver["footer"]
+                    self._remember_topic(q, verification=ver.get("verification"), decision_mode="batch_dom")
                     materials.append({
                         "title": title,
                         "answer": answer,
                         "url": q["href"],
                         "index": len(materials) + 1,
                         "footer": footer or {},
+                        "verification": ver.get("verification") or {},
+                        "topic_meta": dict(self.last_topic_meta or {}),
                     })
                 if len(materials) == before_screen_count:
                     empty_rounds += 1
