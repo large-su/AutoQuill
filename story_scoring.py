@@ -153,6 +153,9 @@ def _local_screen_candidates(candidates, keep_best_only=False, *,
         except (TypeError, ValueError):
             return default
 
+    from core import topic_strategy
+    recent_tracks = (topic_strategy.load_recent_published_tracks(12)
+                     if topic_strategy.strategy_enabled() else [])
     scored = []
     for pos, cand in enumerate(candidates):
         title = str((cand or {}).get("title") or "").strip()
@@ -167,6 +170,13 @@ def _local_screen_candidates(candidates, keep_best_only=False, *,
         elif len(ans) < 300:
             base -= 10.0
         mult = topic_type_multiplier(title)
+        strat_m = _safe_float(cand.get("_strategy_multiplier"), 0.0)
+        if strat_m > 0:
+            mult *= strat_m
+        elif topic_strategy.strategy_enabled():
+            _tr, _tw, _cw, combined = topic_strategy.candidate_strategy_multiplier(
+                title, recent_tracks=recent_tracks, answer=ans)
+            mult *= combined
         if callable(topic_preference):
             try:
                 pref = topic_preference(title)
@@ -183,8 +193,13 @@ def _local_screen_candidates(candidates, keep_best_only=False, *,
         scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
         kept = order_prefer_large_audience([item[2] for item in scored], title_key="title")
 
-    log.info("问题池筛选（Web 模式纯本地排序，0 次模型调用）：保留 %d/%d 题，首选「%s」",
-             len(kept), len(candidates), str((kept[0] or {}).get("title") or "")[:30])
+    top_title = str((kept[0] or {}).get("title") or "")[:30] if kept else ""
+    top_track = (
+        (kept[0] or {}).get("track") or topic_strategy.classify_track(top_title)
+        if kept else ""
+    )
+    log.info("问题池筛选（Web 模式纯本地排序，0 次模型调用）：保留 %d/%d 题，首选「%s」[%s]",
+             len(kept), len(candidates), top_title, top_track or "其他故事")
     return [kept[0]] if (keep_best_only and kept) else kept
 
 

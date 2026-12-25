@@ -492,7 +492,7 @@ class LightweightWebWorkflowQualityTest(unittest.TestCase):
         self.assertEqual(result["studio_meta"]["web_sends"], 1)
         self.assertFalse(result["studio_meta"]["polished"])
         self.assertEqual(result["studio_meta"]["execution_mode"], "web_light_single_session")
-        self.assertIn("题材真味锚点（灵异/民俗/悬疑）", writer.generate.call_args.args[0])
+        self.assertIn("题材真味锚点（民俗/规则怪谈）", writer.generate.call_args.args[0])
         self.assertIn("文学去量化红线", writer.generate.call_args.args[0])
         iso.assert_not_called()
 

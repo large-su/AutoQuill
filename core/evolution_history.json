@@ -2438,22 +2438,22 @@
       ],
       "writing_code_id": "931e4377b4e5bc691a7bca0788232d5c26e7f71db8963a7f82b523422d0162fc",
       "provenance": "git-tag",
-      "interval_end": "2026-12-25T03:52:29+00:00"
+      "interval_end": "2026-12-25T11:52:29+08:00"
     },
     {
       "version": "6.6.8",
       "tag": "v6.6.8",
-      "commit": null,
-      "source_commit": null,
+      "commit": "de377489a383ae64dbea2b9a8b77bd8b45d44eb0",
+      "source_commit": "de377489a383ae64dbea2b9a8b77bd8b45d44eb0",
       "parent": "7fc06513b4af043b1f873b36068f70139e07a2f7",
       "date": "2026-12-25",
-      "released_at": "2026-12-25T03:52:29+00:00",
-      "release_time_source": "build-time-estimate",
+      "released_at": "2026-12-25T11:52:29+08:00",
+      "release_time_source": "git-commit",
       "summary": "v6.6.8: 根治导语结构标签泄漏、自动化新增轻量化路由发信登录统计并交付图解演进图谱",
       "summaries": [
         "v6.6.8: 根治导语结构标签泄漏、自动化新增轻量化路由发信登录统计并交付图解演进图谱"
       ],
-      "changed_file_count": 27,
+      "changed_file_count": 28,
       "changed_files": [
         ".gitignore",
         "CHANGELOG.md",
@@ -2461,6 +2461,7 @@
         "applications/zhihu_story/prompts.py",
         "automation/executor.py",
         "automation/scheduler.py",
+        "core/evolution_history.json",
         "core/llm_route.py",
         "core/route_metrics.py",
         "core/story_studio.py",
@@ -2491,6 +2492,48 @@
         "story_prompt.py"
       ],
       "writing_code_id": "f79ac79d5ab78ecd8e6a9d8a8d29fd3cb79a42b17c24374a952a6494348e6854",
+      "provenance": "git-tag",
+      "interval_end": "2026-12-25T14:02:12+00:00"
+    },
+    {
+      "version": "6.6.9",
+      "tag": "v6.6.9",
+      "commit": null,
+      "source_commit": null,
+      "parent": "de377489a383ae64dbea2b9a8b77bd8b45d44eb0",
+      "date": "2026-12-25",
+      "released_at": "2026-12-25T14:02:12+00:00",
+      "release_time_source": "build-time-estimate",
+      "summary": "v6.6.9: 重构知乎高转化赛道体系、防同质化轮动冷却与不可回答题持久化跳过",
+      "summaries": [
+        "v6.6.9: 重构知乎高转化赛道体系、防同质化轮动冷却与不可回答题持久化跳过"
+      ],
+      "changed_file_count": 15,
+      "changed_files": [
+        "CHANGELOG.md",
+        "README.md",
+        "applications/zhihu_story/prompts.py",
+        "config/story.py",
+        "core/feedback_loop.py",
+        "core/story_studio.py",
+        "core/topic_ledger.py",
+        "core/topic_strategy.py",
+        "core/version.py",
+        "docs/AUTOQUILL-EVOLUTION.html",
+        "installer/AutoQuill.iss",
+        "story_scoring.py",
+        "tests/test_v669_topic_strategy.py",
+        "tests/test_v66_light_harness_isolation.py",
+        "workflows/zhihu.py"
+      ],
+      "change_kind": "mixed",
+      "writing_files_changed": [
+        "applications/zhihu_story/prompts.py",
+        "config/story.py",
+        "core/story_studio.py",
+        "story_scoring.py"
+      ],
+      "writing_code_id": "99ce8c984bf0df52fcdb34b213f289dd729b16db5389d5cc4afa1b3e9c046fb0",
       "provenance": "working-tree",
       "pending": true,
       "interval_end": null

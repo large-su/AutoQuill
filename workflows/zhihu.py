@@ -336,6 +336,13 @@ class ZhihuWorkflow(WorkflowBase):
         return best["href"]
 
     def _remember_topic(self, question):
+        track = question.get("track") or ""
+        if not track and question.get("title"):
+            try:
+                from core.topic_strategy import classify_track
+                track = classify_track(question.get("title"))
+            except Exception:
+                track = ""
         self.last_topic_meta = {
             "q_score": round(float(question.get("score") or 0), 1),
             "q_followers": question.get("followers"),
@@ -349,7 +356,52 @@ class ZhihuWorkflow(WorkflowBase):
             "q_new_answers": (question.get("new_answer_num")
                               if question.get("new_answer_num") is not None
                               else question.get("new_answers")),
+            "q_track": track,
         }
+
+    @staticmethod
+    def _record_unanswerable_if_permanent(url, title="", reason=""):
+        """把「撤销删除 / 已发布过回答 / 已答过回答」持久化写入台账，后续选题直接跳过。"""
+        if not url or not reason:
+            return False
+        if not any(k in str(reason) for k in ("撤销删除", "已发布过回答", "已答过回答")):
+            return False
+        source = "manual" if "已发布过回答" in str(reason) else "unanswerable"
+        try:
+            from core import topic_ledger
+            if source == "manual":
+                topic_ledger.record_answered_elsewhere(url)
+            else:
+                topic_ledger.record_answered_elsewhere(url, title, source=source)
+            log.info("  已把不可回答题记入台账（%s），后续选题不再重复打开", source)
+            return True
+        except Exception:
+            log.debug("记录不可回答题失败（不影响流程）", exc_info=True)
+            return False
+
+    @staticmethod
+    def _apply_track_strategy(candidates, recent_tracks=None):
+        """为候选池附加赛道标签、战略权重与防连发冷却分（不破坏原 score 契约）。"""
+        if not candidates:
+            return candidates
+        try:
+            from core import topic_strategy
+            if not topic_strategy.strategy_enabled():
+                return candidates
+            history = (recent_tracks if recent_tracks is not None
+                       else topic_strategy.load_recent_published_tracks(12))
+            for q in candidates:
+                title = q.get("title") or ""
+                track, tw, cw, combined = topic_strategy.candidate_strategy_multiplier(
+                    title, recent_tracks=history)
+                q["track"] = track
+                q["_track_weight"] = tw
+                q["_cooldown_multiplier"] = cw
+                q["_strategy_multiplier"] = combined
+                q["_strategy_score"] = round(float(q.get("score") or 0.0) * combined, 4)
+        except Exception:
+            log.debug("赛道战略打分跳过（回退原 score）", exc_info=True)
+        return candidates
 
     def _select_manual(self, browser, avoid=None):
         """手动选题：DOM 解析供参考，输入编号进入（无需鼠标）。
@@ -407,6 +459,7 @@ class ZhihuWorkflow(WorkflowBase):
         radar_enabled = bool(getattr(story_config, "TOPIC_RADAR_HOT_ENABLE", True))
         select_mode = getattr(story_config, "QUESTION_SELECT_MODE", "auto")
         question_source = getattr(story_config, "QUESTION_SOURCE", "recommend")
+        radar_fallback = []
         if (radar_enabled and select_mode == "auto"
                 and question_source not in ("custom", "invited")):
             try:
@@ -442,14 +495,48 @@ class ZhihuWorkflow(WorkflowBase):
                                       * mult)
                         radar_candidates.append(q)
                     if radar_candidates:
+                        self._apply_track_strategy(radar_candidates)
                         radar_candidates.sort(
-                            key=lambda q: q["score"], reverse=True)
-                        log.info(
-                            f"  批量选题（热题雷达）：{len(radar_candidates)}"
-                            f" 个候选，取前 "
-                            f"{min(count, len(radar_candidates))} 个并行提取")
-                        return radar_candidates[:count]
-                    log.info("  热题雷达候选均被筛选排除，回退 DOM 推荐页")
+                            key=lambda q: float(
+                                q.get("_strategy_score")
+                                if q.get("_strategy_score") is not None
+                                else (q.get("score") or 0.0)
+                            ),
+                            reverse=True,
+                        )
+                        try:
+                            from core import topic_strategy
+                            max_per = int(getattr(story_config, "TOPIC_BATCH_MAX_PER_TRACK", 2))
+                            max_hor = int(getattr(story_config, "TOPIC_BATCH_MAX_HORROR", 1))
+                            all_horror = all(
+                                (q.get("track") or topic_strategy.classify_track(q.get("title") or ""))
+                                in topic_strategy.DEMOTED_TRACKS
+                                for q in radar_candidates
+                            )
+                        except Exception:
+                            topic_strategy = None
+                            max_per, max_hor, all_horror = 2, 1, False
+
+                        if all_horror:
+                            radar_fallback = list(radar_candidates)
+                            log.info("  热题雷达剩余候选全部为恐怖灵异赛道，补充扫描 DOM 推荐池寻优")
+                        else:
+                            picked_radar = (
+                                topic_strategy.diversify_batch(
+                                    radar_candidates, count,
+                                    max_per_track=max_per, max_horror=max_hor)
+                                if topic_strategy else radar_candidates[:count]
+                            )
+                            track_mix = " / ".join(
+                                str(q.get("track") or "其他故事") for q in picked_radar
+                            )
+                            log.info(
+                                f"  批量选题（热题雷达）：{len(radar_candidates)}"
+                                f" 个候选，取前 {len(picked_radar)} 个并行提取"
+                                f"（赛道分布：{track_mix}）")
+                            return picked_radar
+                    else:
+                        log.info("  热题雷达候选均被筛选排除，回退 DOM 推荐页")
             except Exception as exc:      # noqa: BLE001 雷达不可用绝不阻断
                 try:
                     from web_drivers.browser_pool import (
@@ -463,6 +550,9 @@ class ZhihuWorkflow(WorkflowBase):
         all_qs, hot_qs, normal_qs = self._scan_recommend(
             browser, self._source_url())
         if not all_qs:
+            if radar_fallback:
+                log.warning("  DOM 推荐池为空，回退使用雷达剩余候选")
+                return radar_fallback[:count]
             raise RuntimeError(
                 "候选页 DOM 解析为空（登录态/网络/页面结构，可重试）")
 
@@ -477,7 +567,15 @@ class ZhihuWorkflow(WorkflowBase):
                             if not is_micro_story_title(q.get("title") or "")]
                 except Exception:
                     pass
-            kept.sort(key=lambda q: q["score"], reverse=True)
+            self._apply_track_strategy(kept)
+            kept.sort(
+                key=lambda q: float(
+                    q.get("_strategy_score")
+                    if q.get("_strategy_score") is not None
+                    else (q.get("score") or 0.0)
+                ),
+                reverse=True,
+            )
             return kept
 
         # 飙升组在前（与 _pick_best 的「飙升优先」语义一致）
@@ -508,6 +606,9 @@ class ZhihuWorkflow(WorkflowBase):
                     candidates.append(q)
 
         if not candidates:
+            if radar_fallback:
+                log.warning("  DOM 推荐池无新增匹配，回退使用雷达剩余候选")
+                return radar_fallback[:count]
             tried = (f"，{len(avoid)} 题在历史或本轮排除集"
                      if avoid else "")
             raise RuntimeError(
@@ -515,6 +616,15 @@ class ZhihuWorkflow(WorkflowBase):
                 f"命中{tried}）。可重试（推荐页内容会刷新），或把 "
                 "QUESTION_SELECT_MODE 改为 manual 手动选题。")
 
+        try:
+            from core import topic_strategy
+            max_per = int(getattr(story_config, "TOPIC_BATCH_MAX_PER_TRACK", 2))
+            max_hor = int(getattr(story_config, "TOPIC_BATCH_MAX_HORROR", 1))
+            candidates = topic_strategy.diversify_batch(
+                candidates, max(count, len(candidates)),
+                max_per_track=max_per, max_horror=max_hor)
+        except Exception:
+            pass
         log.info(f"  批量选题：{len(candidates)} 个候选，"
                  f"取前 {min(count, len(candidates))} 个并行提取")
         return candidates[:count]
@@ -579,11 +689,15 @@ class ZhihuWorkflow(WorkflowBase):
         if not ENABLE_STORY_FILTER:
             return questions
 
+        from core.topic_strategy import matches_story_topic
         filtered = []
         for q in questions:
             title = q.get("title", "")
-            hit = any(kw in title for kw in STORY_INCLUDE_KEYWORDS)
-            if hit and not any(kw in title for kw in STORY_EXCLUDE_KEYWORDS):
+            if matches_story_topic(
+                title,
+                include_keywords=STORY_INCLUDE_KEYWORDS,
+                exclude_keywords=STORY_EXCLUDE_KEYWORDS,
+            ):
                 q["is_story"] = True
                 filtered.append(q)
 
@@ -626,12 +740,28 @@ class ZhihuWorkflow(WorkflowBase):
                 log.info(f"  唯一飙升问题：{hot_questions[0]['title'][:40]}...")
             kept = keep(hot_questions)
             if kept:
-                kept.sort(key=lambda q: q["score"], reverse=True)
+                self._apply_track_strategy(kept)
+                kept.sort(
+                    key=lambda q: float(
+                        q.get("_strategy_score")
+                        if q.get("_strategy_score") is not None
+                        else (q.get("score") or 0.0)
+                    ),
+                    reverse=True,
+                )
                 return kept[0]
             log.warning("  飙升问题均被规则排除，回退到普通问题")
             kept_normal = keep(normal_questions) if normal_questions else []
             if kept_normal:
-                kept_normal.sort(key=lambda q: q["score"], reverse=True)
+                self._apply_track_strategy(kept_normal)
+                kept_normal.sort(
+                    key=lambda q: float(
+                        q.get("_strategy_score")
+                        if q.get("_strategy_score") is not None
+                        else (q.get("score") or 0.0)
+                    ),
+                    reverse=True,
+                )
                 return kept_normal[0]
             return None
 
@@ -640,7 +770,15 @@ class ZhihuWorkflow(WorkflowBase):
         if not kept:
             log.info("  规则筛选后无可用问题")
             return None
-        kept.sort(key=lambda q: q["score"], reverse=True)
+        self._apply_track_strategy(kept)
+        kept.sort(
+            key=lambda q: float(
+                q.get("_strategy_score")
+                if q.get("_strategy_score") is not None
+                else (q.get("score") or 0.0)
+            ),
+            reverse=True,
+        )
         return kept[0]
 
     # ============================================================
@@ -695,6 +833,8 @@ class ZhihuWorkflow(WorkflowBase):
                     can_answer, reason = browser.check_answerable()
                     if not can_answer:
                         log.info(f"  ⏭ {q['title'][:30]}...：{reason}")
+                        self._record_unanswerable_if_permanent(
+                            q.get("href"), q.get("title") or "", reason)
                         results.append({"q": q, "can_answer": False,
                                         "reason": reason})
                         continue
@@ -754,7 +894,10 @@ class ZhihuWorkflow(WorkflowBase):
                         ("new_answers", ("new_answers", "new_answer_num")),
                         ("is_hot", ("is_hot",)),
                         ("radar_source", ("radar_source",)),
-                        ("opportunity_score", ("opportunity_score",))):
+                        ("opportunity_score", ("opportunity_score",)),
+                        ("track", ("track",)),
+                        ("_strategy_score", ("_strategy_score",)),
+                        ("_strategy_multiplier", ("_strategy_multiplier",))):
                     for alias in aliases:
                         if q.get(alias) is not None:
                             card[key] = q.get(alias)
@@ -864,6 +1007,12 @@ class ZhihuWorkflow(WorkflowBase):
 
             def _radar_rank(record):
                 q = record.get("q") or {}
+                strat = q.get("_strategy_score")
+                if strat is not None:
+                    try:
+                        return float(strat)
+                    except (TypeError, ValueError):
+                        pass
                 base_score = float(q.get("opportunity_score") or 0.0)
                 mult = q.get("_genre_multiplier")
                 if mult is None:
@@ -987,13 +1136,7 @@ class ZhihuWorkflow(WorkflowBase):
                 continue
             if not can_answer:
                 log.warning(f"  问题不可回答：{reason}")
-                if "已发布过回答" in reason:
-                    try:
-                        from core import topic_ledger
-                        topic_ledger.record_answered_elsewhere(url)
-                        log.info("  已把该题记入「已答过」台账，后续选题跳过")
-                    except Exception:
-                        log.debug("记录已答过题失败(不影响流程)", exc_info=True)
+                self._record_unanswerable_if_permanent(url, "", reason)
                 continue
 
             if ENABLE_DOM_ANSWER_EXTRACTION:
@@ -1238,13 +1381,7 @@ class ZhihuWorkflow(WorkflowBase):
                 continue
             if not can_answer:
                 log.warning(f"  问题不可回答：{reason}")
-                if "已发布过回答" in reason:
-                    try:
-                        from core import topic_ledger
-                        topic_ledger.record_answered_elsewhere(url)
-                        log.info("  已把该题记入「已答过」台账，后续选题跳过")
-                    except Exception:
-                        log.debug("记录已答过题失败(不影响流程)", exc_info=True)
+                self._record_unanswerable_if_permanent(url, "", reason)
                 continue
 
             try:

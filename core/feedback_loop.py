@@ -483,27 +483,28 @@ def topic_genre_multiplier(title, weight=None, min_boost=None,
 @lru_cache(maxsize=4)
 def _recent_topic_likes(state_path, mtime_ns, as_of):
     """Cache one set of priors per data file, revision and business date."""
-    from core.detectors import classify_genre, classify_topic_type
+    from core.detectors import classify_topic_type
     from core.evolution import topic_like_samples
+    from core.topic_strategy import classify_track
 
     samples = topic_like_samples(
         state_path, as_of=as_of, since=as_of - datetime.timedelta(days=_LIKE_LOOKBACK_DAYS),
         horizon=_LIKE_HORIZON_DAYS)
     if len(samples) < _LIKE_MIN_SAMPLE:
         return None
-    # Keep a single viral story from setting the policy for a whole genre.
+    # Keep a single viral story from setting the policy for a whole track.
     ceiling = statistics.quantiles([likes for _, likes in samples], n=10, method="inclusive")[8]
     overall = statistics.mean(min(likes, ceiling) for _, likes in samples)
     if not overall:
         return None
-    by_type, by_genre, by_pair = defaultdict(list), defaultdict(list), defaultdict(list)
+    by_type, by_track, by_pair = defaultdict(list), defaultdict(list), defaultdict(list)
     for title, likes in samples:
-        topic_type, genre = classify_topic_type(title), classify_genre(title)
+        topic_type, track = classify_topic_type(title), classify_track(title)
         capped = min(likes, ceiling)
         by_type[topic_type].append(capped)
-        by_genre[genre].append(capped)
-        by_pair[topic_type, genre].append(capped)
-    return overall, by_type, by_genre, by_pair
+        by_track[track].append(capped)
+        by_pair[topic_type, track].append(capped)
+    return overall, by_type, by_track, by_pair
 
 
 def _smooth_likes(values, baseline):
@@ -515,8 +516,9 @@ def topic_like_multiplier(title, *, as_of=None):
     from config.story import (FEEDBACK_LOOP_ENABLE, TOPIC_GENRE_PRIOR_ENABLE,
                               TOPIC_GENRE_PRIOR_WEIGHT, TOPIC_GENRE_BOOST_MIN,
                               TOPIC_GENRE_BOOST_MAX)
-    from core.detectors import classify_genre, classify_topic_type
+    from core.detectors import classify_topic_type
     from core.release_windows import ZH_TZ
+    from core.topic_strategy import classify_track
 
     weight = TOPIC_GENRE_PRIOR_WEIGHT
     if not title or not FEEDBACK_LOOP_ENABLE or not TOPIC_GENRE_PRIOR_ENABLE or weight <= 0:
@@ -530,10 +532,10 @@ def topic_like_multiplier(title, *, as_of=None):
     prior = _recent_topic_likes(state_path, revision, today)
     if prior is None:
         return None
-    overall, by_type, by_genre, by_pair = prior
-    topic_type, genre = classify_topic_type(title), classify_genre(title)
+    overall, by_type, by_track, by_pair = prior
+    topic_type, track = classify_topic_type(title), classify_track(title)
     base = (_smooth_likes(by_type.get(topic_type, ()), overall) +
-            _smooth_likes(by_genre.get(genre, ()), overall)) / 2
-    score = _smooth_likes(by_pair.get((topic_type, genre), ()), base)
+            _smooth_likes(by_track.get(track, ()), overall)) / 2
+    score = _smooth_likes(by_pair.get((topic_type, track), ()), base)
     boost = 1 + weight * (score / overall - 1)
     return max(TOPIC_GENRE_BOOST_MIN, min(TOPIC_GENRE_BOOST_MAX, boost))

@@ -5,6 +5,30 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.6.9 — 2026-12-25
+
+### Added
+
+- **高转化赛道分类、选题准入与防同质化轮动冷却引擎（`core/topic_strategy.py`、`config/story.py`）**：
+  - **九大精细赛道体系（`classify_track`）**：彻底拆分「现实心理悬疑」（枕边人秘密、婚姻/原生家庭反常细节、老宅/规则怪谈、人性反转）与纯「恐怖灵异」（传统鬼故事/民间恐怖）；独立识别四大高转化核心赛道（`清醒大女主`、`现实心理悬疑`、`职场爽文`、`都市轻奇幻`）与两大已验证爆款辅赛道（`古言权谋`、`双男主`），不再把高赞大女主/职场/微脑洞题混入 `其他` 大杂烩；
+  - **升级版现实向选题准入（`matches_story_topic`）**：在兼容 `STORY_INCLUDE_KEYWORDS` 白名单与黑名单的基础上，新增「现实场景词 × 冲突/反转/反击词」复合匹配，放行知乎高赞的现实婚姻心理悬疑、反套路清醒大女主、职场反杀与都市轻奇幻自然问句，同时以非故事问答防火墙拦截数码测评、教程、书单与时政问答（提取端继续由 `≥1200` 字叙事参考门禁兜底）；
+  - **赛道战略权重 + 近 N 篇防连发冷却 + 批次多样性配额（`diversify_batch`）**：通过 `TOPIC_TRACK_WEIGHTS` 对四大核心赛道适度加权、对纯 `恐怖灵异` 显式降权（`0.45×`）并实施近 10 篇严限频冷却（`0.35×`）；对所有常规赛道实施连续同赛道降温、近 12 篇占比上限（`≥33%` 降权 `0.55×`）与冷门核心赛道探索奖励（`1.12×`）；每批 5 题并行提取强制跨赛道分散（普通赛道最多 2 席、恐怖灵异最多 1 席），并在热题雷达仅剩纯恐怖灵异时自动补充扫描 DOM 推荐池。
+- 新增 11 项 v6.6.9 专项回归测试（`tests/test_v669_topic_strategy.py`），覆盖赛道分桶、现实向准入与非故事防火墙、恐怖灵异严限频、连发与占比冷却、批次多样性、不可回答题持久化落账（且不污染赛道冷却）、全恐怖池 DOM 回退、Web 本地筛选一致性与四大黄金赛道写作锚点。
+
+### Changed
+
+- **反馈闭环、Web 本地优选与写作锚点全面对齐九大精细赛道**（`core/feedback_loop.py`、`workflows/zhihu.py`、`story_scoring.py`、`core/story_studio.py`、`core/topic_ledger.py`、`applications/zhihu_story/prompts.py`）：
+  - `topic_like_multiplier()` 切换为按 `classify_track()` 聚合 7 日实测赞同，使真实高赞的 `清醒大女主` 与低表现 `恐怖灵异` 各自独立统计，不再错位互相拉分；
+  - `ZhihuWorkflow._remember_topic()` 与 `topic_ledger.record()` 持久化记录 `q_track`，便于后续复盘各赛道真实表现；
+  - Web 模式 `_local_screen_candidates()` 与 `_extract_auto_parallel()` 统一消费赛道战略与冷却乘数，消除“雷达已降权、筛选端又把鬼故事顶回第一”的口径分裂；
+  - Story Studio `_genre_craft_cue()` 与 API 选题提示 `QUESTION_SCREEN_PROMPT` 全面对齐 2026 知乎四大核心赛道（现实心理悬疑 / 反套路清醒大女主 / 职场写实爽文 / 都市轻奇幻）专属写作锚点。
+- 同步更新离线交互演进图谱 [docs/AUTOQUILL-EVOLUTION.html](docs/AUTOQUILL-EVOLUTION.html) 至 `v6.6.9`。
+
+### Fixed
+
+- **修复并行自动选题未持久化记录「撤销删除 / 编辑回答」废题的历史缺陷**（`workflows/zhihu.py`、`core/topic_ledger.py`）：
+  - 此前默认并行提取路径（`_extract_batch_parallel`）在检测到「撤销删除」「查看我的回答」「编辑回答」时未写入 `topic_ledger`，串行路径也仅记录「已发布过回答」，导致每次运行反复重开同一批不可回答旧题（浪费多轮批次与几十秒加载）；现统一通过 `_record_unanswerable_if_permanent()` 持久化记入台账（标注 `source="unanswerable"`，跨轮自动跳过且绝不污染赛道冷却计数）。
+
 ## v6.6.8 — 2026-12-25
 
 ### Added

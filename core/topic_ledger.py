@@ -105,7 +105,7 @@ def record(url, title="", meta=None):
                     "chars", "chapters", "mode",
                     "q_score", "q_followers", "q_answers", "q_likes", "q_hot",
                     "q_new_pv", "q_daily_pv", "q_opportunity_score",
-                    "q_source_pool", "q_new_answers"):
+                    "q_source_pool", "q_new_answers", "q_track"):
             val = meta.get(key)
             if val is not None and val != "":
                 rec[key] = str(val)
@@ -142,10 +142,11 @@ def story_meta(story_text, mode=""):
     return meta
 
 
-def record_answered_elsewhere(url, title=""):
-    """记录「此问题本账号已发布过回答」（非 AutoQuill 发布，如手动/历史）。
+def record_answered_elsewhere(url, title="", *, source="manual"):
+    """记录「此问题本账号已发布/删除过回答，不可再答」（非 AutoQuill 正常发布）。
 
-    选题落地后才发现的已答过问题，写入台账后跨轮/跨天选题即可跳过，
-    不再每次白白浪费一轮打开+提取。写失败仅告警不抛出。
+    选题落地或并行预检时发现的已答/撤销删除问题，写入台账后跨轮/跨天选题即可跳过，
+    不再反复打开同一批废题。source 默认 "manual"（跳过原因可传 "unanswerable"），
+    且两类来源均不计入赛道冷却统计。写失败仅告警不抛出。
     """
-    record(url, title, meta={"source": "manual"})
+    record(url, title, meta={"source": source or "manual"})
