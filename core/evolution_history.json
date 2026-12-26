@@ -2655,22 +2655,22 @@
       ],
       "writing_code_id": "8b53ccf3b65455451b009dea20aff5408838a48923ddfd3d52866ec510f2ddb7",
       "provenance": "git-tag",
-      "interval_end": "2026-12-26T03:45:12+00:00"
+      "interval_end": "2026-12-26T11:49:21+08:00"
     },
     {
       "version": "6.8.0",
       "tag": "v6.8.0",
-      "commit": null,
-      "source_commit": null,
+      "commit": "95d4f13c7fefeaa262bd7f31206a3883f44df1ae",
+      "source_commit": "95d4f13c7fefeaa262bd7f31206a3883f44df1ae",
       "parent": "66d5d0e818b42a8afe4b687b632cbf7188384741",
       "date": "2026-12-26",
-      "released_at": "2026-12-26T03:45:12+00:00",
-      "release_time_source": "build-time-estimate",
+      "released_at": "2026-12-26T11:49:21+08:00",
+      "release_time_source": "git-commit",
       "summary": "v6.8.0: 新增知乎话题标签精准选题与盐选安全展开，上线独立人工接力 Prompt 工作台与可选定时备料",
       "summaries": [
         "v6.8.0: 新增知乎话题标签精准选题与盐选安全展开，上线独立人工接力 Prompt 工作台与可选定时备料"
       ],
-      "changed_file_count": 30,
+      "changed_file_count": 31,
       "changed_files": [
         "CHANGELOG.md",
         "README.md",
@@ -2681,6 +2681,7 @@
         "automation/model.py",
         "automation/planner.py",
         "config/story.py",
+        "core/evolution_history.json",
         "core/prompt_relay.py",
         "core/story_studio.py",
         "core/topic_ledger.py",
@@ -2710,6 +2711,43 @@
         "core/topic_selector.py"
       ],
       "writing_code_id": "00ab7c850851684ca9ca023ea3ab7b3333ccd659722b29675e7167ae6dbf5af8",
+      "provenance": "git-tag",
+      "interval_end": "2026-12-26T05:48:43+00:00"
+    },
+    {
+      "version": "6.8.1",
+      "tag": "v6.8.1",
+      "commit": null,
+      "source_commit": null,
+      "parent": "95d4f13c7fefeaa262bd7f31206a3883f44df1ae",
+      "date": "2026-12-26",
+      "released_at": "2026-12-26T05:48:43+00:00",
+      "release_time_source": "build-time-estimate",
+      "summary": "v6.8.1: 修复人工接力写草稿误报、知乎登录态热评读空与标签失效，并加固剪贴板与发布确认防护",
+      "summaries": [
+        "v6.8.1: 修复人工接力写草稿误报、知乎登录态热评读空与标签失效，并加固剪贴板与发布确认防护"
+      ],
+      "changed_file_count": 12,
+      "changed_files": [
+        "CHANGELOG.md",
+        "README.md",
+        "applications/zhihu_story/browser_utils.py",
+        "applications/zhihu_story/browser_write.py",
+        "config/story.py",
+        "core/prompt_relay.py",
+        "core/topic_selector.py",
+        "core/version.py",
+        "installer/AutoQuill.iss",
+        "tests/test_browser_adapter.py",
+        "tests/test_prompt_relay.py",
+        "tests/test_v680_answer_expansion.py"
+      ],
+      "change_kind": "mixed",
+      "writing_files_changed": [
+        "config/story.py",
+        "core/topic_selector.py"
+      ],
+      "writing_code_id": "e1bd77f0feae5f65fd665ebee5011d06cbc9194f3d7e537a6f8abddf762eba4f",
       "provenance": "working-tree",
       "pending": true,
       "interval_end": null

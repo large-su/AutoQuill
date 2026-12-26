@@ -5,6 +5,24 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.8.1 — 2026-12-26
+
+### Fixed
+
+- **修复人工接力写草稿误报「无法确认知乎服务端草稿内容，已停止写入」并收严草稿接口白名单（`applications/zhihu_story/browser_write.py`、`core/prompt_relay.py`）**：
+  - 知乎已登录态在无草稿的新问题上会返回 `HTTP 200 {}`、`{"content": null}`、HTTP `204` 或草稿专属 `404` JSON；`get_draft_content(..., raise_on_error=True)` 现显式白名单识别合法空草稿，区分 `HTTP 401`（直抛 `ZhihuLoginRequired` 提示重登），并拒绝一切未知响应信封（如 `{"code":403,"content":""}`、`{"success":false,"content":""}`、`{"data":{"content":...}}`、`206`、HTML 404 页及非草稿 404 错误），杜绝误判故障或覆盖已有人工稿；
+  - 消除指纹校验的双重 HTML 解析问题（统一直接对渲染 HTML 与服务端 HTML 单次解析计算指纹），并在 `story_markdown_to_html()` 中转义 `<`、`>`、`&`、对齐独立 `###` 行与零宽字符 `build_draft_marker()` 归一化；`publish_story(..., require_empty=True)` 轮询等待全文指纹落盘后再返回；
+  - 人工接力写入路径新增页面跳 `/signin` 强检，并对半途中断后按钮显示「编辑回答」的场景优先核对服务端草稿（同指纹幂等关联，异稿明确报冲突，空草稿才报已答过），修复故障重试死锁。
+- **修复知乎 2026 登录态问题页 3 处实机 DOM 兼容故障（`applications/zhihu_story/browser_utils.py`、`config/story.py`、`core/topic_selector.py`）**：
+  - 修复 `outside` 选择器 `[class*="comment" i]` 误杀知乎热评回答修饰符 `.RichContent--hasHotComment` 导致热门故事题正文读成 `0 字` 的严重故障（仅精确豁免 `.RichContent.RichContent--hasHotComment`，保留 `data-ad`、`role="dialog"`、`CommentItem` 等硬排除，并在正文内嵌评论节点时过滤排除子树同时保留段落与 `<br>` 边界）；
+  - 适配知乎登录态新版问题页头官方话题标签 DOM（`.Tag > .Tag-content > a.TopicLink[href*="/topic/"]`，严格锚定标题 `h1` 紧邻页头子树，排除导航、页脚、相关问题、侧边栏、正文与广告标签 `.Banner-adTag-new`，并在旧容器仅含空占位节点时正确回落新版）；补充实机高频故事标签（`小说创作`、`沙雕小说`、`脑洞文`、`古代言情`、`现代言情`）；
+  - 适配登录态折叠回答挂载在 `.ContentItem-actions` 内的 `button[data-content-toggle-placement="overlay"]`「展开」按钮（要求已折叠、无付费墙、白名单 `data-action`、无外部表单且展开后等待延迟付费墙稳定），修正空文本收起图标（`data-zop-retract-question`）误判折叠状态，并区分正文内联盐选专栏 `LinkCard` 归属标记与正文外阻断型付费墙。
+- **修复受保护编辑器定位、剪贴板粘贴守卫与发布确认防误报（`applications/zhihu_story/browser_write.py`）**：
+  - 受保护写稿编辑器严格限定在 `.AnswerForm-editor` / `.AnswerForm` / `.QuestionAnswers-answerAdd` 容器内，并在粘贴守卫安装前与捕获粘贴瞬间双重核验焦点编辑器身份、容器归属、空内容状态、目标问题 ID 与剪贴板文本；
+  - 非接力 `_paste_rich()` 写入剪贴板前先聚焦编辑器并同样要求 `copied is True` 确认，失败时降级纯文本 `fill()`，绝不在剪贴板写入未确认时误按 `Control+V` 贴入外部系统剪贴板内容；
+  - 发布确认 `_publish_already_done()`、发布轮询与 `_draft_still_pending()` 改为严格区分「草稿确实清空」与「接口/页面读取失败」（校验 HTTP 状态码、`urlparse` 主机名与精确草稿箱路径、滚动后 URL 复核及已加载空态证据），杜绝接口 500/429、草稿箱 503、风控跳转或加载中壳体被误判为「发布成功」。
+- 新增 10 组真实无头浏览器 DOM/Fetch 与单元回归测试（覆盖 `tests/test_v680_answer_expansion.py`、`tests/test_prompt_relay.py`、`tests/test_browser_adapter.py`），并同步修复 `TestGetBrowserConcurrency` 线程所有权并发测试。
+
 ## v6.8.0 — 2026-12-26
 
 ### Added

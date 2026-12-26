@@ -428,3 +428,139 @@ class DraftGuardTests(unittest.TestCase):
         self.assertTrue(browser.publish_story(STORY, question_url=URL, require_empty=True))
         browser._paste_rich.assert_called_once()
         browser.page.keyboard.press.assert_not_called()
+
+    def test_v681_wait_draft_decodes_entities_and_checks_full_fingerprint(self):
+        from applications.zhihu_story.browser_utils import build_draft_marker, clean_story_markdown
+        from core.evolution import content_fingerprint
+        browser = WriteActionsMixin()
+        browser.page = Mock()
+        # 包含尖括号标记（位于前 60 字之外）+ 零宽字符 + #话题文本，验证无二次 HTML 解析吞字与 marker 一致性
+        story = "前" * 60 + "<END>尾"
+        html = story_markdown_to_html(story)
+        self.assertIn("&lt;END&gt;", html)
+        fp = content_fingerprint(html)
+        # 丢掉 <END> 的残缺草稿绝不能通过指纹校验
+        damaged_html = "<p>" + "前" * 60 + "尾</p>"
+        self.assertNotEqual(content_fingerprint(damaged_html), fp)
+        browser.get_draft_content = Mock(side_effect=[damaged_html, html])
+        self.assertTrue(browser.wait_draft_content(build_draft_marker(story), timeout=10, expected_fingerprint=fp))
+        self.assertEqual(browser.get_draft_content.call_count, 2)
+        # #我和他、零宽字符与独立 ### 行在 HTML 渲染和 marker 归一化上严格一致
+        for sample in ("#我和他走在老巷口。", "甲\u200b乙丙丁", "我走进屋。\n\n###\n\n他没说话。"):
+            rendered = story_markdown_to_html(sample)
+            marker = build_draft_marker(clean_story_markdown(sample))
+            browser.get_draft_content = Mock(return_value=rendered)
+            self.assertTrue(browser.wait_draft_content(marker, timeout=5, expected_fingerprint=content_fingerprint(rendered)))
+
+    def test_v681_non_guarded_clipboard_failure_falls_back_without_ctrl_v(self):
+        browser = WriteActionsMixin()
+        browser.page = Mock(url="https://www.zhihu.com/question/123")
+        editor = Mock()
+        # _safe_evaluate 捕获 JS 异常返回 None 时，非接力通道也必须降级 fill 绝不按 Ctrl+V 粘贴旧剪贴板
+        browser._safe_evaluate = Mock(return_value=None)
+        browser._paste_rich(editor, "<p>正文</p>", "正文", require_empty=False)
+        editor.fill.assert_called_once_with("正文")
+        browser.page.keyboard.press.assert_not_called()
+
+    def test_v681_publish_already_done_never_treats_draft_read_error_as_published(self):
+        browser = WriteActionsMixin()
+        browser.page = Mock(url="https://www.zhihu.com/question/123")
+        browser._extract_question_id = Mock(return_value="123")
+        for bad_res in (None, {"ok": False, "status": 500, "content": None},
+                        {"ok": False, "status": 429, "content": None}):
+            browser._safe_evaluate = Mock(return_value=bad_res)
+            done, _, _ = browser._publish_already_done(trust_draft=True, qid="123")
+            self.assertFalse(done)
+        # 仅当服务端明确返回空草稿时才确认已发布
+        browser._safe_evaluate = Mock(return_value={"ok": True, "status": 200, "content": ""})
+        done, _, _ = browser._publish_already_done(trust_draft=True, qid="123")
+        self.assertTrue(done)
+        # 草稿箱列表求值失败或导航返回 503/跳转错误页时，_draft_still_pending 必须返回 None（未知），绝不误判已发布
+        browser._list_draft_cards_raw = Mock(return_value=None)
+        self.assertIsNone(browser._draft_still_pending("123"))
+        browser._list_draft_cards_raw = Mock(return_value=[])
+        self.assertFalse(browser._draft_still_pending("123"))
+        # 直接走真实 _list_draft_cards_raw：HTTP 503 错误页即使 DOM 返回空数组也必须返回 None
+        browser2 = WriteActionsMixin()
+        browser2.page = Mock(url="https://www.zhihu.com/creator/manage/creation/draft")
+        browser2.page.goto.return_value = Mock(status=503)
+        browser2._safe_evaluate = Mock(return_value=[])
+        self.assertIsNone(browser2._draft_still_pending("123"))
+        # 跳转到非草稿页（含带 ?next=/creator/manage/creation/draft 查询参数的风控页）也必须返回 None
+        browser2.page.goto.return_value = Mock(status=200)
+        for bad_url in (
+            "https://www.zhihu.com/account/unhuman",
+            "https://www.zhihu.com/account/unhuman?next=/creator/manage/creation/draft",
+            "https://evil.example/creator/manage/creation/draft",
+        ):
+            browser2.page.url = bad_url
+            with patch("applications.zhihu_story.browser_write.time.sleep"):
+                self.assertIsNone(browser2._draft_still_pending("123"))
+        # 停在正确草稿页但页面壳未就绪（返回 False）→ 仍返回 None；页面壳就绪且为空 → 返回 False
+        browser2.page.url = "https://www.zhihu.com/creator/manage/creation/draft?type=answer"
+        with patch("applications.zhihu_story.browser_write.time.sleep"):
+            browser2._safe_evaluate = Mock(side_effect=[True] * 6 + [[], False])
+            self.assertIsNone(browser2._draft_still_pending("123"))
+            browser2._safe_evaluate = Mock(side_effect=[True] * 6 + [[], True])
+            self.assertFalse(browser2._draft_still_pending("123"))
+            # 滚动后跳到无关页且返回无关卡片 → 也必须返回 None
+            calls = []
+            def _redirect_during_scroll(js, *args):
+                calls.append(js)
+                if len(calls) == 6:
+                    browser2.page.url = "https://www.zhihu.com/creator/manage/creation/all"
+                return [{"qid": "999"}] if "CreationCard" in js else True
+            browser2.page.url = "https://www.zhihu.com/creator/manage/creation/draft?type=answer"
+            browser2._safe_evaluate = _redirect_during_scroll
+            self.assertIsNone(browser2._draft_still_pending("123"))
+
+    def test_v681_guarded_editor_selector_excludes_bare_draft_editor(self):
+        browser = WriteActionsMixin()
+        browser.page = Mock()
+        browser._find_write_button = Mock(return_value=True)
+        browser._extract_question_id = Mock(return_value="123")
+        browser.get_draft_content = Mock(return_value="")
+        editor = browser.page.locator.return_value.first
+        editor.inner_html.return_value = "<p><br></p>"
+        browser._paste_rich = Mock()
+        browser.wait_draft_content = Mock(return_value=True)
+        self.assertTrue(browser.publish_story(STORY, question_url=URL, require_empty=True))
+        sel = browser.page.locator.call_args.args[0]
+        parts = [p.strip() for p in sel.split(",")]
+        self.assertNotIn('.public-DraftEditor-content[contenteditable="true"]', parts)
+        self.assertTrue(all("AnswerForm" in p or "QuestionAnswers-answerAdd" in p for p in parts))
+
+    def test_v681_edit_answer_button_recovers_matching_draft_and_detects_conflict_or_published(self):
+        with patch.object(ZhihuWorkflow, "_browser", return_value=Mock()) as open_mock:
+            browser = open_mock.return_value
+            browser.is_logged_in.return_value = True
+            browser.page = Mock(url=URL)
+            browser.publish_story.return_value = True
+            with tempfile.TemporaryDirectory() as tmp_dir, \
+                 patch.object(paths, "DATA_ROOT", tmp_dir), \
+                 patch.object(relay, "close_shared_browser"), \
+                 patch.object(ZhihuWorkflow, "extract_content",
+                              return_value=("测试题", "山里住着猎人。", {"likes": 200}, URL)):
+                task_id = relay.prepare_relay_tasks()["created"][0]["id"]
+                relay.check_relay_story(task_id, STORY)
+                # 1) 页面跳到 /signin 时即使 cookie 仍在也要报 ZhihuLoginRequired
+                from applications.zhihu_story.browser_adapter import ZhihuLoginRequired
+                browser.page.url = "https://www.zhihu.com/signin?next=..."
+                with self.assertRaises(ZhihuLoginRequired):
+                    relay.save_relay_to_draft(task_id, force=True)
+                browser.page.url = URL
+                # 2) 「编辑回答」但草稿为空 → 确实已发布过回答
+                browser.check_answerable.return_value = (False, "检测到「编辑回答」——此问题下已答过回答，不能重复发布，跳过")
+                browser.get_draft_content.return_value = ""
+                with self.assertRaisesRegex(RuntimeError, "编辑回答"):
+                    relay.save_relay_to_draft(task_id, force=True)
+                # 3) 「编辑回答」且服务端存在不同草稿 → 明确报 DraftConflict
+                browser.get_draft_content.return_value = "<p>别的人工草稿</p>"
+                conflict_res = relay.save_relay_to_draft(task_id, force=True)
+                self.assertTrue(conflict_res["conflict"])
+                # 4) 「编辑回答」且服务端正是同一篇草稿 → 幂等恢复成功，不重复写编辑器
+                browser.get_draft_content.return_value = f"<p>{STORY}</p>"
+                ok_res = relay.save_relay_to_draft(task_id, force=True)
+                self.assertTrue(ok_res["ok"])
+                self.assertEqual(ok_res["task"]["status"], "saved")
+                browser.publish_story.assert_not_called()

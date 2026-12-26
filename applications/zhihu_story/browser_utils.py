@@ -5,6 +5,7 @@
 # 为了让 mixin -> utils 单向引用、adapter 组合类再收敛三方，杜绝环。
 # ============================================================
 
+import html as _html
 import json
 import logging
 import os
@@ -127,15 +128,15 @@ def page_needs_login(page):
         url = page.url or ""
     except Exception:             # noqa: BLE001 页面已关/上下文已断
         return False
-    return "/signin" in url
+    return isinstance(url, str) and "/signin" in url
 
 
 def build_draft_marker(text, limit=60):
-    """从故事原文生成草稿确认 marker：剥掉全部空白。
+    """从故事原文生成草稿确认 marker：剥掉全部空白与零宽字符。
 
     知乎把 md 导入为 HTML（段落 \n\n → <br><br>），纯文本在两侧的
-    空白形态不同；剥空白后双方可逐字匹配。"""
-    return re.sub(r"\s+", "", text)[:limit]
+    空白形态不同；剥空白与零宽字符后双方可逐字匹配。"""
+    return re.sub(r"[\s\u200b-\u200d\ufeff]+", "", text or "")[:limit]
 
 
 def clean_story_markdown(text):
@@ -145,7 +146,7 @@ def clean_story_markdown(text):
     草稿。此函数同时供 text/plain 粘贴通道和保存确认 marker 使用。"""
     if not text:
         return ""
-    text = re.sub(r"^#{1,6}\s+", "", text, flags=re.M)
+    text = re.sub(r"^#{1,6}[ \t]+", "", text, flags=re.M)
     text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
     paras = [p.strip() for p in re.split(r"\n\s*\n+", text) if p.strip()]
     return "\n\n".join(paras)
@@ -170,16 +171,18 @@ def story_markdown_to_html(text):
     """故事 md → 粘贴 HTML：`## **N**` 或连续纯数字分节 `1`/`2`/`3` → `<p><b>N</b></p>`，`**x**` → `<b>x</b>`。
 
     知乎编辑器是 Draft.js，粘贴富文本时按块解析并落盘（<p>/<b> 真实
-    保存）；fill 纯文本做不到格式。空段丢弃，段落转 <p> 块。"""
+    保存）；fill 纯文本做不到格式。空段丢弃，段落转 <p> 块；先转义
+    文本里的 `<`、`>`、`&`，防止 Draft.js 把正文符号当 HTML 标签吞掉。"""
     paras = [p.strip() for p in re.split(r"\n\s*\n+", text or "") if p.strip()]
     bold_headings = _sequential_numeric_heading_indices(paras)
     blocks = []
     for idx, p in enumerate(paras):
         if idx in bold_headings:
-            blocks.append(f"<p><b>{p}</b></p>")
+            blocks.append(f"<p><b>{_html.escape(p, quote=False)}</b></p>")
             continue
-        m = re.match(r"^#{1,6}\s*(.+)$", p)
-        inner = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", m.group(1) if m else p)
+        m = re.match(r"^#{1,6}[ \t]+(.+)$", p)
+        escaped = _html.escape(m.group(1) if m else p, quote=False)
+        inner = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
         blocks.append(f"<p>{inner}</p>")
     return "".join(blocks)
 
@@ -187,7 +190,10 @@ def story_markdown_to_html(text):
 # 三个入口共用回答边界和点击白名单。首答就绪轮询与后续读取共用本页点击记录。
 _ANSWER_SCOPE_JS = r"""
   const roots = '.QuestionAnswer-content, .AnswerItem';
-  const outside = '[class*="comment" i], [class*="reply" i], [class*="replies" i], ' +
+  // 排除评论/弹窗/推荐/广告区；仅豁免知乎热评修饰符 .RichContent.RichContent--hasHotComment，
+  // 绝不豁免 data-ad / role="dialog" / CommentItem 等硬排除节点。
+  const outside = '[class*="comment" i]:not(.RichContent.RichContent--hasHotComment), ' +
+    '[class*="reply" i], [class*="replies" i], ' +
     'dialog, [role="dialog"], [class*="modal" i], [class*="dialog" i], ' +
     '[class*="recommend" i], .Ad, .Ads, .AdCard, [data-ad], [class*="advert" i], .Banner, .Promo';
   const visible = el => !!el && el.isConnected && el.getClientRects().length > 0 &&
@@ -205,6 +211,21 @@ _ANSWER_SCOPE_JS = r"""
     const body = root.querySelector('.RichContent-inner') || root.querySelector('.RichText');
     return own(scope, body) ? body : null;
   };
+  const blockTag = /^(?:P|DIV|LI|BLOCKQUOTE|H[1-6]|SECTION|ARTICLE|PRE|TR)$/;
+  const readBodyText = body => {
+    if (!body) return '';
+    if (!body.querySelector(outside)) return body.innerText || '';
+    const walk = node => {
+      if (node.nodeType === 3) return node.nodeValue || '';
+      if (node.nodeType !== 1 || node.matches(outside) || !visible(node)) return '';
+      if (node.tagName === 'BR') return '\n';
+      const text = !node.querySelector(outside)
+        ? (node.innerText || '')
+        : Array.from(node.childNodes, walk).join('');
+      return blockTag.test(node.tagName) && text ? ('\n' + text + '\n') : text;
+    };
+    return walk(body).replace(/\n{3,}/g, '\n\n').trim();
+  };
   const answerLink = scope => scope.querySelector('.ContentItem-time a[href*="/answer/"], ' +
     'a.ContentItem-time[href*="/answer/"], a.answerpermalink, .ContentItem-actions a[href*="/answer/"]') ||
     scope.querySelector('a[href*="/answer/"]:not(.RichContent a)');
@@ -216,15 +237,25 @@ _ANSWER_SCOPE_JS = r"""
   const signals = scope => {
     const has = (selector, pattern) => findNodes(scope, selector).some(el =>
       own(scope, el) && visible(el) && (!pattern || pattern.test(compact(el.innerText))));
+    const body = bodyOf(scope);
+    // 只有嵌套在正文 bodyOf(scope) 内部的专栏 LinkCard 才是归属卡片；正文外的 .LinkCard 仍按付费墙处理。
+    const isInlineCard = el => !!body && body.contains(el) && !!el.closest('.RichText-LinkCardContainer, .LinkCard');
+    const paidLinks = findNodes(scope, 'a[href*="/market/paid_column/"]').filter(el =>
+      own(scope, el) && visible(el));
+    const paywallLink = paidLinks.some(el => !isInlineCard(el));
+    const inlineYanxuan = paidLinks.some(el => isInlineCard(el));
     // 会员徽标不代表正文付费。只有明确的付费卡片、预览或专栏提示才算盐选信号。
-    const paywall = has('[class*="PaidPreview" i], .PaidAnswer-preview, [class*="Paywall" i], a[href*="/market/paid_column/"]') ||
+    const paywall = has('[class*="PaidPreview" i], .PaidAnswer-preview, [class*="Paywall" i]') ||
+      paywallLink ||
       has('button, a, span, [class*="paid" i], [class*="yanxuan" i], .RichContent > div',
           /^(?:开通盐选会员|付费专栏|盐选会员专享)/);
+    const paid_marker = paywall || scope.matches('.PaidAnswer, .PaidPreview, [class*="Paywall" i]') ||
+      has('[class*="PaidAnswer"], [class*="PaidColumn"], [class*="YanxuanCard"]') ||
+      has('a, span, .RichContent > div, [class*="yanxuan" i]', /^盐选专栏/);
     return {
       paywall,
-      is_paid_yanxuan: paywall || scope.matches('.PaidAnswer, .PaidPreview, [class*="Paywall" i]') ||
-        has('[class*="PaidAnswer"], [class*="PaidColumn"], [class*="YanxuanCard"], a[href*="/market/paid_column/"]') ||
-        has('a, span, .RichContent > div, [class*="yanxuan" i]', /^盐选专栏/),
+      paid_marker,
+      is_paid_yanxuan: paid_marker || inlineYanxuan,
       has_fiction_disclaimer: has('[class*="badge" i], [class*="notice" i], [class*="disclaimer" i], ' +
         '[class*="label" i], [class*="tag" i], [class*="fiction" i], [role="note"]', /虚构创作/),
     };
@@ -241,8 +272,10 @@ _ANSWER_SCOPE_JS = r"""
     const author = scope.querySelector('.AuthorInfo a[href*="/people/"], a.UserLink-link[href*="/people/"]') ||
       scope.querySelector('a[href*="/people/"]:not(.RichContent a)');
     const path = author?.getAttribute('href')?.match(/(\/people\/[^/?#]+)/);
+    const rich = richOf(scope);
     return {
-      ...signals(scope), id, key, length: bodyOf(scope)?.innerText.length || 0,
+      ...signals(scope), id, key, length: readBodyText(bodyOf(scope)).length,
+      was_collapsed: !!rich?.matches('.is-collapsed, [aria-expanded="false"]'),
       publish_time: timeEl?.textContent.trim().replace(/^发布于/, '').trim() || '',
       answer_url: answerLink(scope)?.href || location.href,
       author_url: path ? 'https://www.zhihu.com' + path[1] + '/answers' : '',
@@ -253,15 +286,29 @@ _ANSWER_SCOPE_JS = r"""
 
 _ANSWER_EXPAND_JS = r"""
   const normal = '.RichContent-collapsedText, button.ContentItem-more, button.ContentItem-rightButton';
-  const forbidden = 'a[href], [href], [role="link"], [data-href], [data-url], [target], ' +
+  const forbiddenBase = 'a[href], [href], [role="link"], [data-href], [data-url], [target], ' +
     '[disabled], [aria-disabled="true"], [aria-expanded="true"], [aria-haspopup], form, ' +
-    '.ContentItem-actions, [class*="purchase" i], [class*="upsell" i], [class*="paywall" i], ' +
+    '[form], [formaction], [class*="purchase" i], [class*="upsell" i], [class*="paywall" i], ' +
     '[class*="buy" i], [class*="subscribe" i], [class*="unlock" i], [class*="cta" i], ' +
     '[onclick*="location" i], [onclick*="window.open" i], [class*="promotion" i], ' +
     '[class*="member" i], [class*="paybutton" i], [class*="paidcolumn" i]';
+  const forbidden = forbiddenBase + ', .ContentItem-actions';
   const expandText = /^(?:阅读全文|展开阅读全文|继续阅读|展开全文)$/;
+  const safeOverlayAction = /^(?:expand|toggle|unfold)$/i;
+  // 登录态新版 UI 的「展开」遮罩按钮挂载在折叠回答的 .ContentItem-actions 内：
+  // 必须同时满足已折叠、无付费墙、精确属性与文案、无外部表单/未知 data-action 才放行点击。
+  const isOverlayToggle = btn => !!btn && btn.matches('button[data-content-toggle-placement="overlay"]') &&
+    !!btn.closest('.ContentItem-actions') && compact(btn.innerText) === '展开';
+  const isSafeOverlayExpand = (rich, before, btn) => {
+    if (!isOverlayToggle(btn) || !rich?.matches('.is-collapsed, [aria-expanded="false"]') || before.paywall) return false;
+    const aria = compact(btn.getAttribute('aria-label') || '');
+    if (aria && aria !== '展开') return false;
+    const action = (btn.getAttribute('data-action') || '').trim();
+    if (action && !safeOverlayAction.test(action)) return false;
+    return !btn.hasAttribute('form') && !btn.hasAttribute('formaction');
+  };
   const blocked = /购买|开通|付费|解锁|会员|登录|下载|App|收起/i;
-  const actionRisk = /purchase|buy|pay|vip|unlock|member/i;
+  const actionRisk = /purchase|buy|pay|vip|unlock|member|subscribe|upsell/i;
   const hasPurchaseAction = el => [
     el.getAttribute('data-action'), el.getAttribute('class'), el.getAttribute('aria-label')
   ].some(value => actionRisk.test(value || ''));
@@ -271,19 +318,21 @@ _ANSWER_EXPAND_JS = r"""
         el.closest('.RichContent') !== rich) return false;
     // 折叠文案常嵌在真正的按钮里，先核对整个按钮，避免只读到 CTA 中的局部文案。
     const btn = el.closest('button, [role="button"]') || el;
-    if (!rich.contains(btn) || !visible(btn) || btn.closest(forbidden) || el.closest(paidContainer) ||
-        hasPurchaseAction(btn) || hasPurchaseAction(el) ||
+    const overlay = isSafeOverlayExpand(rich, before, btn);
+    if (!rich.contains(btn) || !visible(btn) || btn.closest(overlay ? forbiddenBase : forbidden) ||
+        el.closest(paidContainer) || hasPurchaseAction(btn) || hasPurchaseAction(el) ||
         btn.querySelector('a[href]') || btn.matches(':disabled, a, [type="submit"]') ||
         getComputedStyle(btn).pointerEvents === 'none') return false;
     const body = bodyOf(scope);
     for (let parent = btn.parentElement; parent && parent !== scope; parent = parent.parentElement) {
       if (hasPurchaseAction(parent)) return false;
       if (parent === rich || parent.contains(body)) continue;
+      if (overlay && parent.matches('.ContentItem-actions')) continue;
       if (rich.contains(parent) && blocked.test(compact(parent.innerText))) return false;
     }
     const text = compact(btn.innerText);
     if (blocked.test(compact(btn.textContent + (btn.title || '') + (btn.getAttribute('aria-label') || '')))) return false;
-    if (!expandText.test(text)) return false;
+    if (!overlay && !expandText.test(text)) return false;
     if (!btn.matches('button, [role="button"]') &&
         !(btn.matches(normal) && /^(?:阅读全文|展开阅读全文)$/.test(text))) return false;
     clicks.set(scope, before);
@@ -306,6 +355,7 @@ _EXPAND_FIRST_COLLAPSED_JS = r"""
   const rich = richOf(scope);
   if (!rich) return false;
   const btn = rich.querySelector('.RichContent-collapsedText') ||
+    rich.querySelector('button[data-content-toggle-placement="overlay"]') ||
     rich.querySelector('button.ContentItem-more, button.ContentItem-rightButton') ||
     rich.querySelector('button, [role="button"]');
   return expand(scope, snapshot(scope), btn);
@@ -316,9 +366,33 @@ _EXPAND_FIRST_COLLAPSED_JS = r"""
 _READ_ANSWERS_JS = r"""
   const findNodes = (root, selector) => Array.from(root.querySelectorAll(selector));
 """ + _ANSWER_SCOPE_JS + r"""
-  const title = document.querySelector('h1.QuestionHeader-title, h1')?.textContent.trim() || '';
-  const pills = document.querySelectorAll('.QuestionHeader-topics .TopicLink, .QuestionHeader-topics a[href*="/topic/"], .QuestionHeader-tags .Tag');
-  const topics = [...new Set(Array.from(pills, el => compact(el.textContent)).filter(Boolean))].slice(0, 12);
+  const h1 = document.querySelector('h1.QuestionHeader-title, h1');
+  const title = h1?.textContent.trim() || '';
+  const legacyPills = Array.from(document.querySelectorAll(
+    '.QuestionHeader-topics .TopicLink, .QuestionHeader-topics a[href*="/topic/"], .QuestionHeader-tags .Tag'));
+  const legacyTopics = [...new Set(legacyPills.map(el => compact(el.textContent)).filter(Boolean))];
+  const inModernHeader = el => {
+    if (el.closest(roots + ', .QuestionAnswers-answers, .RichContent, .Question-sideColumn, ' +
+        '[class*="Banner"], [class*="AdTag" i], nav, header:not(.QuestionHeader), footer, ' +
+        '[class*="Related" i], [class*="Similar" i]') || el.closest(outside)) return false;
+    if (el.closest('.QuestionHeader')) return true;
+    if (!h1) return false;
+    // 登录态新版页头：话题胶囊位于标题 h1 之前，且必须与 h1 同属紧邻的页头子树（不跨到整页容器）。
+    const beforeTitle = !!(el.compareDocumentPosition(h1) & Node.DOCUMENT_POSITION_FOLLOWING);
+    if (!beforeTitle) return false;
+    let cur = h1.parentElement;
+    for (let depth = 0; cur && cur !== document.body && !cur.matches('.QuestionPage, main') && depth < 3; depth++, cur = cur.parentElement) {
+      if (cur.contains(el)) return true;
+    }
+    return false;
+  };
+  const modernTopics = legacyTopics.length ? [] : [...new Set(
+    Array.from(document.querySelectorAll('.Tag a.TopicLink[href*="/topic/"], .Tag-content a[href*="/topic/"]'))
+      .filter(inModernHeader)
+      .map(el => compact(el.textContent))
+      .filter(Boolean)
+  )];
+  const topics = (legacyTopics.length ? legacyTopics : modernTopics).slice(0, 12);
   const containers = [];
   const seenIds = new Set();
   for (const scope of document.querySelectorAll(roots)) {
@@ -363,27 +437,39 @@ _READ_ANSWERS_JS = r"""
       for (let step = 0; step < 10; step++) {
         await new Promise(r => setTimeout(r, 350));
         scope = locate(original, before.id);
-        const len = scope ? bodyOf(scope)?.innerText.length || 0 : 0;
-        stable = len && len !== before.length && len === prev ? stable + 1 : 0;
-        if (stable >= 2) break;
+        const len = scope ? readBodyText(bodyOf(scope)).length : 0;
+        if (scope && signals(scope).paywall) break;
+        const grewNow = len !== before.length;
+        const unwrappedNow = before.was_collapsed && !!scope &&
+          !richOf(scope)?.matches('.is-collapsed, [aria-expanded="false"]');
+        const neededStable = (!grewNow && unwrappedNow) ? 4 : 2;
+        stable = len && (grewNow || unwrappedNow) && len === prev ? stable + 1 : 0;
+        if (stable >= neededStable) break;
         prev = len;
       }
     }
     if (!scope || !scope.isConnected) return null;
     const answerEl = bodyOf(scope);
-    const answer = (answerEl?.innerText || '').replace(/\n{3,}/g, '\n\n').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
+    const rawBody = readBodyText(answerEl);
+    const answer = rawBody.replace(/\n{3,}/g, '\n\n').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
     const after = signals(scope);
     const paid = before.is_paid_yanxuan || after.is_paid_yanxuan;
+    const paidMarker = before.paid_marker || after.paid_marker;
     const rich = richOf(scope);
     const buttons = controls(rich).filter(el => own(scope, el) && visible(el) &&
-      !el.closest('.ContentItem-actions') && el.closest('.RichContent') === rich);
+      (!el.closest('.ContentItem-actions') || isOverlayToggle(el)) &&
+      el.closest('.RichContent') === rich);
     const collapsed = rich?.matches('.is-collapsed, [aria-expanded="false"]') ||
-      buttons.some(el => expandText.test(compact(el.innerText)) ||
-        (el.matches(normal) && !/收起/.test(el.innerText)));
-    const grew = clicks.has(before.key) && (answerEl?.innerText.length || 0) > before.length;
-    const open = buttons.some(el => /^收起(?:全文)?$/.test(compact(el.innerText)));
+      buttons.some(el => expandText.test(compact(el.innerText)) || isOverlayToggle(el) ||
+        (el.matches(normal) && !!compact(el.innerText) &&
+         !el.hasAttribute('data-zop-retract-question') && !/收起/.test(el.innerText)));
+    const grew = clicks.has(before.key) && rawBody.length > before.length;
+    const unwrapped = clicks.has(before.key) && before.was_collapsed && !collapsed;
+    const open = buttons.some(el => /^收起(?:全文)?$/.test(compact(el.innerText))) ||
+      findNodes(scope, '.ContentItem-actions button').some(el =>
+        own(scope, el) && visible(el) && /^收起(?:全文)?$/.test(compact(el.innerText)));
     const full = answer && !collapsed && !after.paywall &&
-      (grew || open || (!paid && !clicks.has(before.key)));
+      (grew || open || unwrapped || (!paidMarker && !clicks.has(before.key)));
     const expand_state = full ? 'expanded' : (paid ? 'paid_preview' : 'unknown');
     const allBtns = Array.from(scope.querySelectorAll('.ContentItem-actions button, .ContentItem-actions span'));
     const labels = allBtns.filter(el => own(scope, el)).map(el => clean(el.textContent)).filter(Boolean);

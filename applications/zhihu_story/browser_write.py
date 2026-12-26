@@ -10,6 +10,7 @@ import logging
 import re
 import os
 import time
+from urllib.parse import urlparse
 
 log = logging.getLogger(__name__)
 
@@ -92,34 +93,111 @@ class WriteActionsMixin:
 
         前端「草稿已保存」toast 在程序化上传后可能不出现、导入面板
         ModalLoading 也可能卡住（知乎前端缺陷），服务端草稿是否落盘
-        以本 API 为准——发布成功判定都走这里。"""
+        以本 API 为准——发布成功判定都走这里。
+
+        仅显式白名单接受「确认为空草稿」的响应：HTTP 204、HTTP 404 的
+        知乎 JSON 错误包、HTTP 200 的精确空对象 `{}`、或带合法 `content: null`
+        的响应；其它未知结构（如 `{"code":403}` / `{"success":false}` / HTML
+        404 页 / 206 部分响应）在 `raise_on_error=True` 时一律中止写入。"""
         qid = question_id or self._extract_question_id()
         result = self._safe_evaluate(
-            """(qid) => fetch('/api/v4/questions/' + qid + '/draft',
+            r"""(qid) => fetch('/api/v4/questions/' + qid + '/draft',
                             {credentials: 'include', cache: 'no-store'})
-                .then(r => r.ok ? r.json() : null)
-                .then(d => d && typeof d.content === 'string' ? d.content : null)""",
+                .then(async r => {
+                  if (r.status === 204) return {ok: true, status: 204, content: ''};
+                  if (r.status === 401) return {ok: false, status: 401, content: null};
+                  if (r.status === 404) {
+                    const raw404 = await r.text();
+                    let d404;
+                    try { d404 = JSON.parse(raw404); } catch (_) {
+                      return {ok: false, status: 404, error: 'HTTP 404 非 JSON 响应', content: null};
+                    }
+                    if (d404 && typeof d404 === 'object' && !Array.isArray(d404)) {
+                      if (Object.keys(d404).length === 0) return {ok: true, status: 404, content: ''};
+                      const err = d404.error;
+                      if (err && typeof err === 'object' && !Array.isArray(err)) {
+                        const code = Number(err.code);
+                        const name = String(err.name || '');
+                        const msg = String(err.message || '');
+                        const isDraftMissing = code === 4041 ||
+                          /DraftNotFound/i.test(name) ||
+                          /草稿.*不存在|不存在.*草稿|draft.*not\s*found/i.test(msg);
+                        const isBlocked = code === 401 || code === 403 ||
+                          /route|endpoint|forbidden|denied|question|user/i.test(msg) ||
+                          /Question|User/i.test(name);
+                        if (isDraftMissing && !isBlocked) return {ok: true, status: 404, content: ''};
+                      }
+                    }
+                    return {ok: false, status: 404, error: 'HTTP 404 响应非草稿不存在', content: null};
+                  }
+                  if (r.status !== 200) return {ok: false, status: r.status, content: null};
+                  const raw = await r.text();
+                  if (!raw || !raw.trim()) return {ok: false, status: 200, content: null};
+                  let d;
+                  try { d = JSON.parse(raw); } catch (_) { return {ok: false, status: 200, content: null}; }
+                  if (!d || typeof d !== 'object' || Array.isArray(d)) {
+                    return {ok: false, status: 200, content: null};
+                  }
+                  if (d.error) {
+                    const msg = typeof d.error === 'object' ? (d.error.message || d.error.code || '') : String(d.error);
+                    return {ok: false, status: 200, error: String(msg || 'error'), content: null};
+                  }
+                  const failedEnvelope = d.success === false || ('code' in d && d.code !== 0 && d.code !== null);
+                  if (failedEnvelope) {
+                    return {ok: false, status: 200, error: String(d.message || d.code || 'failed_envelope'), content: null};
+                  }
+                  if (typeof d.content === 'string') return {ok: true, status: 200, content: d.content};
+                  if (Object.keys(d).length === 0) return {ok: true, status: 200, content: ''};
+                  if (Object.prototype.hasOwnProperty.call(d, 'content') && d.content === null) {
+                    return {ok: true, status: 200, content: ''};
+                  }
+                  return {ok: false, status: 200, error: '服务端返回未知草稿结构', content: null};
+                })
+                .catch(() => ({ok: false, status: 0, content: null}))""",
             qid) if qid else None
         if isinstance(result, str):
             return result
+        if isinstance(result, dict):
+            if result.get("ok") is True and isinstance(result.get("content"), str):
+                return result["content"]
+            if raise_on_error:
+                status = result.get("status")
+                if status == 401:
+                    from applications.zhihu_story.browser_adapter import ZhihuLoginRequired
+                    raise ZhihuLoginRequired(
+                        "知乎登录态已失效（草稿接口返回 401），请重新登录知乎后再试")
+                detail = result.get("error") or (f"HTTP {status}" if status else "网络或响应异常")
+                raise RuntimeError(f"无法确认知乎服务端草稿内容（{detail}），已停止写入，请稍后重试")
+            return ""
         if raise_on_error:
             raise RuntimeError("无法确认知乎服务端草稿内容，已停止写入，请稍后重试")
         return ""
 
-    def wait_draft_content(self, marker, timeout=30):
-        """轮询草稿 API 直到服务端草稿包含 marker 片段（保存确认）。
+    def _read_draft_strict(self, question_id=None):
+        """严格读取草稿内容；兼容测试桩中未声明 raise_on_error 参数的覆写。"""
+        if (type(self).get_draft_content is WriteActionsMixin.get_draft_content
+                and "get_draft_content" not in self.__dict__):
+            return self.get_draft_content(question_id, raise_on_error=True)
+        return self.get_draft_content(question_id)
 
-        marker 由 build_draft_marker 生成（剥空白）。服务端草稿是 HTML
-        （段落 \n\n 渲染为 <br><br>），匹配前剥标签+空白，否则跨段
-        marker 永远匹配不上。"""
+    def wait_draft_content(self, marker, timeout=30, *, expected_fingerprint=None):
+        """轮询草稿 API 直到服务端草稿包含 marker 片段（或全指纹一致）。
+
+        marker 由 build_draft_marker 生成（剥空白与零宽字符）。服务端草稿是 HTML
+        （段落 \n\n 渲染为 <br><br>），先解码实体并剥标签+空白，否则
+        跨段或含 `&quot;/&nbsp;` 的 marker 无法匹配。提供 expected_fingerprint
+        时直接对原始 HTML 做单次解析指纹校验，杜绝二次 HTML 解析吞字。"""
         deadline = time.time() + timeout
         start = time.time()
         last_log = 0.0
         while time.time() < deadline:
             html = self.get_draft_content()
-            plain = re.sub(r"<[^>]+>", "", html)
-            if marker in re.sub(r"\s+", "", plain):
-                return True
+            plain = story_html_to_text(html) if html else ""
+            if not plain and html:
+                plain = re.sub(r"<[^>]+>", "", html)
+            if marker in re.sub(r"[\s\u200b-\u200d\ufeff]+", "", plain):
+                if not expected_fingerprint or content_fingerprint(html) == expected_fingerprint:
+                    return True
             # 进度日志：草稿确认最长等 60s，全程无日志会让用户干等
             now = time.time()
             if now - last_log >= 10:
@@ -228,7 +306,7 @@ class WriteActionsMixin:
                     "detail": msg or ("服务端 HTTP %s" % ev.get("status"))}
         return {"ok": True, "detail": msg}
 
-    def _publish_already_done(self, trust_draft=True):
+    def _publish_already_done(self, trust_draft=True, qid=None):
         """发布是不是其实已经完成了。
 
         ★ 2026-09-28 线上事故（界面报失败、账号里却真有新回答）：
@@ -251,22 +329,29 @@ class WriteActionsMixin:
             return True, url, "页面已跳到回答页"
         if trust_draft:
             try:
-                if not self.get_draft_content():
+                if not self._read_draft_strict(qid):
                     return True, url, "服务端草稿已清空（已发布）"
             except Exception as exc:            # noqa: BLE001
                 log.debug("browser_adapter: 发布后状态确认失败：%s", exc)
         return False, url, ""
 
-    def _recheck_after_click_gap(self, watch, gap=16):
+    def _recheck_after_click_gap(self, watch, gap=16, qid=None):
         """等一小会儿再看：点击引发的发布是不是已经在路上/已完成。
 
         用途：真实点击「报错」时先别急着判失败——请求可能已经发出去了。
         命中以下任一即算成功：页面跳到 /answer/、服务端草稿已清空、
         发布接口回了 code=0。
         """
+        def _done_check():
+            if (qid is not None
+                    and type(self)._publish_already_done is WriteActionsMixin._publish_already_done
+                    and "_publish_already_done" not in self.__dict__):
+                return self._publish_already_done(qid=qid)
+            return self._publish_already_done()
+
         deadline = time.time() + max(3, int(gap))
         while time.time() < deadline:
-            done, url, why = self._publish_already_done()
+            done, url, why = _done_check()
             if done:
                 return True, url, why
             rc = self._publish_receipt(watch)
@@ -275,7 +360,7 @@ class WriteActionsMixin:
             if rc.get("ok") is False:
                 return False, url, rc.get("detail") or "服务端拒绝了发布"
             time.sleep(2)
-        done, url, why = self._publish_already_done()
+        done, url, why = _done_check()
         return done, url, why
 
     def _reset_publish_watch(self, watch):
@@ -335,12 +420,18 @@ class WriteActionsMixin:
 
         ★ 这是「这次到底发出去没有」的**权威判据**：草稿箱只列未发布的内容，
         一篇草稿从草稿箱消失只有两种可能——已发布，或被人工删除。
-        返回 None = 读不到（网络/登录异常），调用方不得据此下结论。
+        返回 None = 读不到（网络/登录/页面求值异常），调用方不得据此下结论。
         """
-        cards = self.list_draft_cards()
+        if (type(self).list_draft_cards is WriteActionsMixin.list_draft_cards
+                and "list_draft_cards" not in self.__dict__):
+            cards = self._list_draft_cards_raw()
+        else:
+            cards = self.list_draft_cards()
         if page_needs_login(self.page):
             return None
-        qids = {str(c.get("qid") or "") for c in (cards or [])}
+        if not isinstance(cards, list):
+            return None
+        qids = {str(c.get("qid") or "") for c in cards}
         return str(qid) in qids
 
     def _reconcile_failure(self, target):
@@ -565,16 +656,67 @@ class WriteActionsMixin:
       return {ok: true, already: false};
     }"""
 
-    def list_draft_cards(self):
-        """打开草稿箱并返回卡片列表（DOM 顺序 = 「编辑于」倒序，最后一张最旧）。"""
-        self.page.goto(self._DRAFT_URL, wait_until="domcontentloaded",
-                       timeout=_NAV_TIMEOUT)
+    _DRAFT_PAGE_READY_JS = r"""() => {
+      const text = (document.body?.innerText || '').trim();
+      const hasLoading = !!document.querySelector(
+        '[aria-busy="true"], [class*="Loading" i], [class*="Spinner" i], [class*="Skeleton" i]') ||
+        /加载中|正在加载|Loading/i.test(text);
+      const isErrorShell = /系统繁忙|页面不存在|安全验证|网络异常|502|503|504|404\s*Not\s*Found/i.test(text);
+      if (hasLoading || isErrorShell) return false;
+      return !!document.querySelector('[class*="EmptyState"], [class*="Empty-"]') ||
+        /暂无(?:草稿|内容|回答|数据)|还没有(?:草稿|内容|回答)|草稿箱为空|共\s*0\s*篇/.test(text);
+    }"""
+
+    @staticmethod
+    def _is_draft_list_url(url):
+        if not isinstance(url, str) or not url:
+            return False
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").rstrip("/")
+        return (
+            (host == "zhihu.com" or host.endswith(".zhihu.com"))
+            and path in ("/creator/manage/creation/draft", "/draft")
+        )
+
+    def _list_draft_cards_raw(self):
+        """打开草稿箱并返回原始求值结果（list 或 None，供严格核对区分失败与真为空）。"""
+        resp = self.page.goto(self._DRAFT_URL, wait_until="domcontentloaded",
+                              timeout=_NAV_TIMEOUT)
+        status = getattr(resp, "status", None)
+        if isinstance(status, int) and status >= 400:
+            log.warning("browser_adapter: 草稿箱页面返回 HTTP %s，放弃按空列表判定", status)
+            return None
+        if page_needs_login(self.page):
+            return None
+        cur_url = getattr(self.page, "url", "")
+        if isinstance(cur_url, str) and cur_url and not self._is_draft_list_url(cur_url):
+            log.warning("browser_adapter: 草稿箱跳转至异常地址 %s，放弃按空列表判定",
+                        cur_url[:120])
+            return None
         time.sleep(5)
         for _ in range(6):          # 滚动加载（列表分页/懒加载）
             self._safe_evaluate(
                 "() => { window.scrollTo(0, document.body.scrollHeight); return true; }")
             time.sleep(1.2)
-        return self._safe_evaluate(self._DRAFT_CARDS_JS) or []
+        if page_needs_login(self.page):
+            return None
+        after_url = getattr(self.page, "url", "")
+        if isinstance(after_url, str) and after_url and not self._is_draft_list_url(after_url):
+            log.warning("browser_adapter: 草稿箱滚动后偏离目标地址 %s，放弃判定",
+                        after_url[:120])
+            return None
+        cards = self._safe_evaluate(self._DRAFT_CARDS_JS)
+        if not isinstance(cards, list):
+            return None
+        if not cards and self._safe_evaluate(self._DRAFT_PAGE_READY_JS) is not True:
+            return None
+        return cards
+
+    def list_draft_cards(self):
+        """打开草稿箱并返回卡片列表（DOM 顺序 = 「编辑于」倒序，最后一张最旧）。"""
+        cards = self._list_draft_cards_raw()
+        return cards if isinstance(cards, list) else []
 
     def publish_draft(self, qid="", verify_timeout=90, progress=None, dry_run=False,
                       *, order="oldest_first"):
@@ -734,7 +876,8 @@ class WriteActionsMixin:
             if not clicked.get("ok"):
                 # 点击「失败」先别急着定性：请求可能已经发出去了。
                 # 判据只看结果——URL 跳到回答页 / 服务端草稿已清空 / 回执 code=0。
-                done, url, why = self._recheck_after_click_gap(watch)
+                done, url, why = self._recheck_after_click_gap(
+                    watch, qid=target.get("qid"))
                 if done:
                     _say("发布成功（%s）" % why)
                     return _finish(True, url, why)
@@ -820,8 +963,13 @@ class WriteActionsMixin:
                         "detail": "服务端拒绝发布：%s" % why}
             if receipt.get("ok") is True:
                 receipt_ok = True
-            if not self.get_draft_content():
-                # 连续两次读到空才算数：单次空读可能是接口抖动/首帧未加载
+            try:
+                remaining_draft = self._read_draft_strict(target.get("qid"))
+            except Exception as exc:                # noqa: BLE001
+                log.debug("browser_adapter: 发布确认轮询读取草稿失败（按未知处理）：%s", exc)
+                remaining_draft = None
+            if remaining_draft == "":
+                # 连续两次确认读到空草稿才算数：单次空读可能是首帧抖动，读接口失败绝不计入
                 empty_hits += 1
                 if empty_hits >= 2:
                     _say("发布成功（服务端草稿已清空）")
@@ -829,7 +977,7 @@ class WriteActionsMixin:
                     return _add_content_evidence({"ok": True, "qid": target.get("qid", ""),
                             "title": target.get("title", ""), "url": url,
                             "detail": "服务端草稿已清空（已发布）"})
-            else:
+            elif remaining_draft is not None:
                 empty_hits = 0
                 # ★ 服务端已回过 code=0（发布被受理）但草稿还没清空、URL 也没变：
                 #   不再干等到超时。知乎的草稿清理可能滞后（或在审核中），
@@ -914,23 +1062,31 @@ class WriteActionsMixin:
                 raise RuntimeError(
                     "未定位「写回答」按钮（页面可能已发布过回答，"
                     "或无写回答入口）")
+        guarded_editor_selector = (
+            '.AnswerForm-editor [contenteditable="true"], '
+            '.AnswerForm-editor[contenteditable="true"], '
+            '.AnswerForm .public-DraftEditor-content[contenteditable="true"], '
+            '.QuestionAnswers-answerAdd .public-DraftEditor-content[contenteditable="true"]'
+        )
         try:
             self.page.wait_for_selector(
-                '[contenteditable="true"], .AnswerForm-editor', timeout=10000)
+                guarded_editor_selector
+                if require_empty else '[contenteditable="true"], .AnswerForm-editor',
+                timeout=10000)
         except Exception:
             raise RuntimeError("编辑器未出现")
 
+        guarded_qid = None
         if require_empty:
             # 打开编辑器期间用户可能在其他端修改了草稿，粘贴前再次核对。
             qid = self._extract_question_id(question_url)
             if not qid or qid != self._extract_question_id():
                 raise RuntimeError("当前问题与接力卡片不一致，已停止写入")
+            guarded_qid = qid
             if guarded_draft_text(self.get_draft_content(qid, raise_on_error=True)):
                 raise DraftConflict("知乎服务端该问题已存在其他草稿，为避免覆盖人工草稿已自动停止写入")
-            # 接力只向空的回答编辑器粘贴，绝不全选删除尚未同步的本地输入。
-            editor = self.page.locator(
-                '.AnswerForm-editor [contenteditable="true"], '
-                '.AnswerForm-editor[contenteditable="true"]').first
+            # 接力严格限定在回答编写容器内，绝不回退到可能命中评论框的裸编辑器选择器。
+            editor = self.page.locator(guarded_editor_selector).first
             if guarded_draft_text(editor.inner_html(timeout=5000)):
                 raise DraftConflict("回答编辑器已有内容，已停止写入")
         else:
@@ -944,22 +1100,33 @@ class WriteActionsMixin:
         from core.zhihu_format import format_zhihu_story
         formatted = format_zhihu_story(story)
         plain = clean_story_markdown(formatted)
-        self._paste_rich(editor, story_markdown_to_html(formatted), plain,
-                         **({"require_empty": True} if require_empty else {}))
+        rendered_html = story_markdown_to_html(formatted)
+        paste_kwargs = (
+            {"require_empty": True, "expected_qid": guarded_qid,
+             "editor_selector": guarded_editor_selector}
+            if require_empty else {}
+        )
+        self._paste_rich(editor, rendered_html, plain, **paste_kwargs)
 
         marker = build_draft_marker(plain or "")
         if not marker:
             raise RuntimeError("故事内容为空，拒绝发布")
+        if require_empty:
+            expected_fp = content_fingerprint(rendered_html)
+            return self.wait_draft_content(marker, timeout=max_wait,
+                                           expected_fingerprint=expected_fp)
         return self.wait_draft_content(marker, timeout=max_wait)
 
-    def _paste_rich(self, editor, html, plain, *, require_empty=False):
+    def _paste_rich(self, editor, html, plain, *, require_empty=False,
+                    expected_qid=None, editor_selector=None):
         """剪贴板富文本 + 真实 Ctrl+V 写入编辑器。
 
         Draft.js 编辑器只把「粘贴事件」当富文本处理（fill 纯文本写入
-        不会解析格式）。先经 navigator.clipboard 写入 text/html +
+        不会解析格式）。先聚焦编辑器再经 navigator.clipboard 写入 text/html +
         text/plain，再派发真实粘贴键事件；权限按当前站点授予。"""
         origin = re.match(r"^(https?://[^/]+)", self.page.url)
         try:
+            editor.focus()
             if origin:
                 self.page.context.grant_permissions(
                     ["clipboard-read", "clipboard-write"], origin=origin.group(1))
@@ -970,14 +1137,14 @@ class WriteActionsMixin:
                       'text/plain': new Blob([p], {type: 'text/plain'})
                     })
                   ]).then(() => true)""", [html, plain])
-            if require_empty and copied is not True:
+            if copied is not True:
                 raise RuntimeError("剪贴板写入未确认")
             self.page.wait_for_timeout(800)
         except Exception:
             if require_empty:
                 # 接力禁止降级到会整体覆盖编辑器内容的 fill。
                 raise
-            # 剪贴板不可用（权限/环境）时降级纯文本，保证流程不断
+            # 剪贴板不可用（权限/环境）时降级纯文本，绝不向编辑器发送可能粘贴外部剪贴板的 Ctrl+V
             log.warning("browser_adapter: 剪贴板富文本写入失败，"
                         "降级纯文本写入")
             editor.fill(plain)
@@ -989,21 +1156,60 @@ class WriteActionsMixin:
             self.page.keyboard.press("Control+V")
             return
 
-        # 只在接力写稿时拦截粘贴事件。安装失败时禁止按键，未收到事件也不能确认成功。
+        # 只在接力写稿时拦截粘贴事件：绑定实际回答编辑器并校验目标、容器归属、问题 ID、空状态与剪贴板。
         from web_drivers.browser_pool import session_cleanup
         installed = self._safe_evaluate(
-            """(expected) => {
+            """([expected, expectedQid, editorSel]) => {
               const normalize = value => String(value || '').replace(/\\r\\n/g, '\\n');
+              const answerHostSel = '.AnswerForm-editor, .AnswerForm, .QuestionAnswers-answerAdd';
+              const isForbiddenHost = el => !!el.closest(
+                '.Comments-container, .CommentList, .CommentItem, [class*="CommentEditor" i], ' +
+                'dialog, [role="dialog"], [class*="Modal" i]');
+              const isEmptyEditor = el => {
+                const txt = (el.innerText || '').replace(/[\\s\\u200b-\\u200d\\ufeff]/g, '');
+                if (txt) return false;
+                return !el.querySelector('img, video, audio, iframe, figure, object, embed, table, svg, hr');
+              };
+              const qidMatches = () => {
+                if (!expectedQid) return true;
+                const m = String(location.href || '').match(/\\/question\\/(\\d+)/);
+                return !!m && m[1] === String(expectedQid);
+              };
+              const activeEditable = document.activeElement?.closest('[contenteditable="true"]') || null;
+              let targetEditor = activeEditable;
+              if (editorSel) {
+                const expectedEditor = document.querySelector(editorSel);
+                if (!expectedEditor || expectedEditor !== activeEditable ||
+                    !expectedEditor.closest(answerHostSel)) {
+                  return false;
+                }
+                targetEditor = expectedEditor;
+              }
+              if (!targetEditor || !targetEditor.isConnected || isForbiddenHost(targetEditor) ||
+                  !isEmptyEditor(targetEditor) || !qidMatches()) {
+                return false;
+              }
               const old = window.__aqPasteGuardListener;
               if (old) document.removeEventListener('paste', old, true);
               const listener = event => {
                 let actual;
                 try { actual = normalize(event.clipboardData.getData('text/plain')); }
                 catch (_) { actual = null; }
-                if (actual !== normalize(expected)) {
+                let reason = '';
+                if (!qidMatches()) {
+                  reason = 'question_changed';
+                } else if (!targetEditor.isConnected || !targetEditor.contains(event.target) ||
+                    (editorSel && (!targetEditor.matches(editorSel) || !targetEditor.closest(answerHostSel)))) {
+                  reason = 'target_mismatch';
+                } else if (!isEmptyEditor(targetEditor)) {
+                  reason = 'editor_not_empty';
+                } else if (actual !== normalize(expected)) {
+                  reason = 'clipboard_changed';
+                }
+                if (reason) {
                   event.preventDefault();
                   event.stopImmediatePropagation();
-                  window.__aqPasteGuard = {ok: false, reason: 'clipboard_changed'};
+                  window.__aqPasteGuard = {ok: false, reason};
                 } else {
                   window.__aqPasteGuard = {ok: true};
                 }
@@ -1013,21 +1219,30 @@ class WriteActionsMixin:
               window.__aqPasteGuardListener = listener;
               document.addEventListener('paste', listener, {capture: true, once: true});
               return true;
-            }""", plain)
+            }""", [plain, expected_qid or "", editor_selector or ""])
         try:
             if installed is not True:
                 raise RuntimeError("未能安装剪贴板校验，已停止粘贴，请重试")
             self.page.keyboard.press("Control+V")
         finally:
             with session_cleanup():
-                guard_ok = self._safe_evaluate(
+                guard_state = self._safe_evaluate(
                     """() => {
                       const listener = window.__aqPasteGuardListener;
                       if (listener) document.removeEventListener('paste', listener, true);
                       window.__aqPasteGuardListener = null;
-                      return window.__aqPasteGuard?.ok === true;
+                      return window.__aqPasteGuard || {ok: false, reason: 'paste_not_observed'};
                     }""")
-        if guard_ok is not True:
+        guard_ok = (guard_state is True
+                    or (isinstance(guard_state, dict) and guard_state.get("ok") is True))
+        if not guard_ok:
+            reason = guard_state.get("reason") if isinstance(guard_state, dict) else ""
+            if reason == "target_mismatch":
+                raise RuntimeError("粘贴焦点已偏离回答编辑器，已阻止误写，请重试")
+            if reason == "editor_not_empty":
+                raise DraftConflict("粘贴瞬间回答编辑器已有内容，已阻止覆盖")
+            if reason == "question_changed":
+                raise RuntimeError("粘贴期间页面已离开目标问题，已阻止写入，请重试")
             raise RuntimeError(
                 "写入期间系统剪贴板已被外部修改，已阻止错误内容粘贴，请重试")
 

@@ -10,7 +10,7 @@ import secrets
 import threading
 
 from applications.zhihu_story.browser_utils import (
-    normalize_question_url, story_html_to_text, story_markdown_to_html,
+    normalize_question_url, page_needs_login, story_markdown_to_html,
 )
 from core import evolution, feedback_loop, paths, story_studio, topic_ledger, topic_selector
 from core.llm_route import route_scope
@@ -43,7 +43,7 @@ def is_zhihu_login_error(exc):
 
 
 def _rendered_fingerprint(story):
-    return evolution.content_fingerprint(story_html_to_text(story_markdown_to_html(story)))
+    return evolution.content_fingerprint(story_markdown_to_html(story))
 
 
 def _now():
@@ -351,6 +351,7 @@ def _save_manuscript(card, meta):
 
 
 def _save_confirmed(wf, card, progress):
+    from applications.zhihu_story.browser_adapter import LOGIN_EXPIRED_MSG, ZhihuLoginRequired
     from applications.zhihu_story.browser_write import DraftConflict, guarded_draft_text
 
     task_id, qid = card["id"], card["qid"]
@@ -365,13 +366,27 @@ def _save_confirmed(wf, card, progress):
     browser = wf._browser()
     browser.open_question(url, force=True)
     wf._require_login(browser)
+    if page_needs_login(getattr(browser, "page", None)):
+        raise ZhihuLoginRequired(LOGIN_EXPIRED_MSG)
     can_answer, reason = browser.check_answerable()
+    existing_html = None
     if not can_answer:
-        raise RuntimeError(reason or "该问题目前不可回答")
-    existing_html = browser.get_draft_content(qid, raise_on_error=True)
-    existing = guarded_draft_text(existing_html)
-    if existing and evolution.content_fingerprint(existing) != expected:
-        raise DraftConflict(_CONFLICT)
+        # 已有未发布草稿时知乎按钮会显示「编辑回答」；先读草稿核对，
+        # 同稿走幂等恢复，异稿报冲突，空草稿说明确实已发布过回答。
+        if "编辑回答" in (reason or ""):
+            existing_html = browser.get_draft_content(qid, raise_on_error=True)
+            existing = guarded_draft_text(existing_html)
+            if not existing:
+                raise RuntimeError(reason or "该问题目前不可回答")
+            if evolution.content_fingerprint(existing_html) != expected:
+                raise DraftConflict(_CONFLICT)
+        else:
+            raise RuntimeError(reason or "该问题目前不可回答")
+    else:
+        existing_html = browser.get_draft_content(qid, raise_on_error=True)
+        existing = guarded_draft_text(existing_html)
+        if existing and evolution.content_fingerprint(existing_html) != expected:
+            raise DraftConflict(_CONFLICT)
     _check_cancel()
 
     meta = dict(card["check_result"], gate_mode="manual_relay", review_available=False,
@@ -385,7 +400,7 @@ def _save_confirmed(wf, card, progress):
         if wf.publish(story, title, url, md_path=md_path, guarded=True) is False:
             raise RuntimeError("知乎未确认草稿写入")
         saved_html = browser.get_draft_content(qid, raise_on_error=True)
-        if evolution.content_fingerprint(story_html_to_text(saved_html)) != expected:
+        if evolution.content_fingerprint(saved_html) != expected:
             raise RuntimeError("知乎服务端草稿全文与本地稿件不一致，请核对后重试")
     else:
         saved_html = existing_html

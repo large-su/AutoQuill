@@ -469,9 +469,11 @@ class TestGetBrowserConcurrency(unittest.TestCase):
         self.mod = mod
         self.bp = bp
         bp._shared_browser = None
+        bp._shared_owner_thread = None
 
     def tearDown(self):
         self.bp._shared_browser = None
+        self.bp._shared_owner_thread = None
 
     def test_concurrent_calls_start_once(self):
         from unittest import mock
@@ -486,19 +488,37 @@ class TestGetBrowserConcurrency(unittest.TestCase):
 
         b.start = _start
         with mock.patch.object(self.mod, "ZhihuBrowser", return_value=b):
-            results = [None] * 8
+            results = []
+            busy_errors = []
+            worker_errors = []
+            lock = threading.Lock()
+            barrier = threading.Barrier(8)
 
-            def _get(i):
-                results[i] = self.mod.get_browser()
+            def _get():
+                try:
+                    barrier.wait(timeout=5)
+                    got = self.mod.get_browser()
+                    with lock:
+                        results.append(got)
+                        # 同线程二次获取应复用同一实例
+                        self.assertIs(self.mod.get_browser(), got)
+                except self.bp.ProfileBusy:
+                    with lock:
+                        busy_errors.append(1)
+                except BaseException as exc:
+                    with lock:
+                        worker_errors.append(exc)
 
-            threads = [threading.Thread(target=_get, args=(i,))
-                       for i in range(8)]
+            threads = [threading.Thread(target=_get) for _ in range(8)]
             for t in threads:
                 t.start()
             for t in threads:
                 t.join()
-        self.assertEqual(len(started), 1)  # 并发下只启动一次
-        self.assertTrue(all(r is results[0] for r in results))
+        self.assertEqual(worker_errors, [])
+        self.assertEqual(len(started), 1)   # 并发下只启动一次
+        self.assertEqual(len(results), 1)   # 仅所有者线程持有共享实例
+        self.assertIs(results[0], b)
+        self.assertEqual(len(busy_errors), 7)  # 其余跨线程调用返回 ProfileBusy 防止 Playwright 跨线程崩溃
 
     def test_failed_start_not_cached(self):
         from unittest import mock
