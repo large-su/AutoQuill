@@ -146,8 +146,8 @@ class AizexDriver(ConfiguredTextChatDriver):
         return True
 
 
-def web_llm_logged_in():
-    return generic_logged_in('Aizex', {})
+def web_llm_logged_in(use_shared_browser=False):
+    return generic_logged_in('Aizex', {}, use_shared_browser=use_shared_browser)
 
 
 def login_web_flow(timeout=300):

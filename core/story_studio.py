@@ -600,10 +600,18 @@ def build_web_single_pass_prompt(title, author_profile=None, recent_names=(),
 
 def build_web_same_session_revision_prompt(title, issues):
     """v6.6 网页端同会话定向修订提示词（仅在本地体检发现硬伤/去量化/结构问题时触发第 2 次发送）。"""
-    bullet_lines = "\n".join(f"- {item}" for item in (issues or ()))
+    issue_list = list(issues or ())
+    bullet_lines = "\n".join(f"- {item}" for item in issue_list)
+    needs_sections = any(str(item).startswith("章节不足") for item in issue_list)
+    section_alert = (
+        "\n⚠️ 最高优先结构修复：当前草稿缺少纯数字分节编号！请务必在导语之后按事件推进分成 6–8 节，"
+        "每节开头必须用纯数字独占一行（例如：空行后单独一行写 1，空行后写第 1 节正文；再空行后单独一行写 2……），"
+        "绝不省略分节数字！\n"
+        if needs_sections else ""
+    )
     return f"""刚才这篇回答「{title}」的草稿整体主线不错，但本地终检发现了下面几处必须修掉的具体问题：
 {bullet_lines}
-
+{section_alert}
 请直接在当前对话里做一次精准修订并重新输出完整故事正文（保留有效主线、好人设与好台词，不用重写成另一篇）：
 1. 逐条修净上方列出的全部问题（包括把第 1 节前导语收紧至 100–160 字短段钩子、具象数字改写成文学口语、补齐纯数字分节与目标篇幅、拆开超长砖墙段）；
 2. 严守知乎体排版：对话一律用直角引号「」（嵌套用『』），顶格短段（每段 1–3 句）、段落空行、对话独立成段，不用形容词解释情绪，严禁出现「导语：」「引子：」「正文：」、开头【题材标签】、骨架栏头、说明文字或求赞话术；
@@ -742,6 +750,8 @@ class _StudioCalls:
         self.writer = None
         self._writer_session_opened = False
         self.chain = {}
+        self.last_error = ""
+        self.last_error_no_retry = False
         # v6.6 严格双路由隔离：网页模式绝不解析或接触任何 API 配置，彻底禁用混合与降级
         if self.web:
             self.primary_api, self.aux = None, None
@@ -865,13 +875,40 @@ class _StudioCalls:
                  len(str(reply or "")), time.monotonic() - started,
                  "，失败" if error else "")
         if error:
+            self.last_error = self._sanitize_api_error(stage, error)
             log.warning("Studio %s 请求未完成", stage)
             return None
         return reply
 
+    @staticmethod
+    def _sanitize_api_error(stage, error):
+        """Return a redacted summary without leaking upstream response bodies."""
+        raw = str(error or "")
+        m = re.search(r"\bHTTP\s*(\d{3})\b", raw, re.I)
+        if m:
+            return f"API 生成阶段（{stage}）请求未完成（HTTP {m.group(1)}）"
+        if "超时" in raw or "timeout" in raw.lower():
+            return f"API 生成阶段（{stage}）请求超时"
+        if "连接" in raw or "network" in raw.lower() or "connection" in raw.lower():
+            return f"API 生成阶段（{stage}）网络连接异常"
+        return f"API 生成阶段（{stage}）请求未完成"
+
+    @staticmethod
+    def _sanitize_exception_error(stage, use_web, exc):
+        """Format non-fatal stage exceptions without exposing raw upstream payloads."""
+        channel = "网页" if use_web else "API"
+        raw = str(exc or "")
+        m = re.search(r"\bHTTP\s*(\d{3})\b", raw, re.I)
+        if m:
+            return f"{channel}生成阶段（{stage}）失败（{type(exc).__name__}，HTTP {m.group(1)}）"
+        return f"{channel}生成阶段（{stage}）失败（{type(exc).__name__}）"
+
     def send(self, stage, prompt):
         browser_pool._check_cancel()
         if not self.available(stage):
+            if time.monotonic() >= self.deadline and not self.last_error:
+                self.last_error = f"故事生成超过本轮总时限（{int(settings.STORY_STUDIO_DEADLINE_SECONDS)} 秒）"
+                self.last_error_no_retry = True
             return None
         use_web = self.uses_web(stage)
         try:
@@ -879,10 +916,28 @@ class _StudioCalls:
             result = call(stage, prompt)
             browser_pool._check_cancel()
             if time.monotonic() < self.deadline and isinstance(result, str):
-                return result.strip()
+                text = result.strip()
+                if text:
+                    return text
+                self.last_error = f"{'网页' if use_web else 'API'}模型返回空内容（阶段：{stage}）"
+                return None
+            if time.monotonic() >= self.deadline:
+                self.last_error = (
+                    f"{'网页' if use_web else 'API'}生成超过本轮总时限"
+                    f"（{int(settings.STORY_STUDIO_DEADLINE_SECONDS)} 秒），未收到完整回复"
+                )
+                self.last_error_no_retry = True
         except _STOP:
             raise
+        except TimeoutError:
+            self.last_error = (
+                f"{'网页' if use_web else 'API'}生成超过本轮总时限"
+                f"（{int(settings.STORY_STUDIO_DEADLINE_SECONDS)} 秒），未收到完整回复"
+            )
+            self.last_error_no_retry = True
+            log.warning("Studio %s 未完成 (TimeoutError)", stage)
         except Exception as exc:
+            self.last_error = self._sanitize_exception_error(stage, use_web, exc)
             log.warning("Studio %s 未完成 (%s)", stage, type(exc).__name__)
         return None
 
@@ -904,6 +959,7 @@ class _StudioCalls:
 class _Candidate:
     def __init__(self, calls, title, answer, raw, previous=None, *, run_remote_review=True):
         # 含明确元内容/JSON 泄漏的原样保真以便硬门禁拦截；正常故事执行知乎体确定性标准化排版
+        self.raw_len = len((raw or "").strip())
         self.story = format_zhihu_story(raw) if raw else split_paragraph_walls(raw)
         self.chain = calls.chain
         self.local_only = not run_remote_review
@@ -983,16 +1039,95 @@ class _Candidate:
             log.info("Studio 影子检查记录了严格模式下会暂缓的稿件")
         execution_mode = ("web_light_single_session" if self.local_only
                           else "api_independent_review")
+        no_retry = bool(hold and getattr(calls, "last_error_no_retry", False))
         meta = dict(rubric_version="v6.6.6-zhihu-spec", execution_mode=execution_mode,
                     local_verified=bool(self.local_only),
                     gate_mode=mode, polished=polished,
                     review_available=bool(self.review), scores=self.scores, total=self.total,
                     verified_bugs=self.bugs, hard_issues=self.hard, soft_issues=self.soft,
                     structural_issues=list(structure),
-                    would_hold_strict=strict, web_sends=calls.web_sends,
+                    would_hold_strict=strict, no_retry=no_retry, web_sends=calls.web_sends,
                     elapsed=time.monotonic() - calls.started)
         return dict(story=self.story or None, ok=not hold, disposition=disposition,
-                    failure_reason=reason, model_chain=self.chain, studio_meta=meta)
+                    failure_reason=reason, no_retry=no_retry,
+                    model_chain=self.chain, studio_meta=meta)
+
+
+def _generation_failed_result(calls, *, local_only):
+    reason = calls.last_error or ("网页模型未返回有效回复" if local_only else "模型未返回有效回复")
+    execution_mode = "web_light_single_session" if local_only else "api_independent_review"
+    meta = dict(
+        rubric_version="v6.6.6-zhihu-spec",
+        execution_mode=execution_mode,
+        local_verified=bool(local_only),
+        gate_mode=settings.STORY_QUALITY_GATE_MODE,
+        polished=False,
+        review_available=False,
+        scores={},
+        total=None,
+        verified_bugs=[],
+        hard_issues=[],
+        soft_issues=[],
+        structural_issues=[],
+        would_hold_strict=True,
+        no_retry=bool(calls.last_error_no_retry),
+        web_sends=calls.web_sends,
+        elapsed=time.monotonic() - calls.started,
+    )
+    return dict(
+        story=None,
+        ok=False,
+        disposition="GENERATION_FAILED",
+        failure_reason=reason,
+        no_retry=bool(calls.last_error_no_retry),
+        model_chain=calls.chain,
+        studio_meta=meta,
+    )
+
+
+def _try_rescue_unnumbered_sections(calls, title, ref_answer, best, *, run_remote_review):
+    """对「原始稿已满足篇幅门槛且无硬伤，仅通篇漏写 0 个分节符」的长故事补插纯数字分节。"""
+    if not best or not best.story or best.hard:
+        return best
+    structural = list(getattr(best, "structural", ()))
+    if not any(issue.startswith("章节不足") for issue in structural):
+        return best
+    # 严禁通过排版空行或补插章节号把原本篇幅不足的稿件「垫高」绕过篇幅门禁
+    if any(issue.startswith("常规故事篇幅偏离") for issue in structural):
+        return best
+    if count_chapter_headings(best.story) != 0:
+        return best
+    policy = resolve_studio_length_policy(title)
+    if policy.get("explicit"):
+        return best
+    floor = int(policy.get("floor") or 3000)
+    if getattr(best, "raw_len", len(best.story)) < floor:
+        return best
+    from core.zhihu_format import auto_insert_section_numbers
+    rescued = auto_insert_section_numbers(
+        best.story, min_chars=floor,
+    )
+    if not rescued or rescued == best.story:
+        return best
+    candidate = _Candidate(
+        calls, title, ref_answer, rescued, best,
+        run_remote_review=False,
+    )
+    # 仅插入纯数字分节符不可能修复原文已核实的审稿缺陷；完整保留原稿已核实问题与评分证据
+    if best.bugs:
+        candidate.bugs = list(best.bugs)
+    if not best.local_only:
+        candidate.local_only = False
+        candidate.review = dict(best.review)
+        candidate.scores = dict(best.scores)
+        candidate.total = best.total
+        candidate.low_scores = list(best.low_scores)
+        candidate.below_floor = best.below_floor
+    if candidate.rank() > best.rank():
+        log.info("Studio 本地确定性补齐纯数字分节：%d 节（避免完整长稿因漏编号被误杀）",
+                 candidate.stats.get("chapters", 0))
+        return candidate
+    return best
 
 
 def run_story_studio(title, ref_answer="", author=None, *, author_profile=None):
@@ -1018,8 +1153,11 @@ def run_story_studio(title, ref_answer="", author=None, *, author_profile=None):
             title, author_profile=author_profile, recent_names=names,
             diversity_prompt=diversity, ref_answer=ref_answer,
         )
+        raw_draft = calls.send("single_draft", draft_prompt)
+        if not raw_draft:
+            return _generation_failed_result(calls, local_only=True)
         best = _Candidate(
-            calls, title, ref_answer, calls.send("single_draft", draft_prompt),
+            calls, title, ref_answer, raw_draft,
             run_remote_review=False,
         )
         polished = False
@@ -1042,12 +1180,18 @@ def run_story_studio(title, ref_answer="", author=None, *, author_profile=None):
                 break
             best = candidate
             polished = True
+        best = _try_rescue_unnumbered_sections(
+            calls, title, ref_answer, best, run_remote_review=False,
+        )
         return best.result(calls, polished)
 
     log.info("Studio 通道：纯 API 独立复核模式（零网页驱动访问）")
     plan = calls.send("architect", build_architect_prompt(title, names, diversity, ref_answer=ref_answer))
     prompt = build_draft_prompt(title, parse_spine_markdown(plan), author_profile, names)
-    best = _Candidate(calls, title, ref_answer, calls.send("draft", prompt), run_remote_review=True)
+    raw_draft = calls.send("draft", prompt)
+    if not raw_draft and calls.last_error:
+        return _generation_failed_result(calls, local_only=False)
+    best = _Candidate(calls, title, ref_answer, raw_draft, run_remote_review=True)
     polished = False
     for _ in range(settings.STORY_STUDIO_MAX_POLISH_ROUNDS):
         if not best.needs_polish() or not calls.available("polish"):
@@ -1062,4 +1206,7 @@ def run_story_studio(title, ref_answer="", author=None, *, author_profile=None):
             break
         best = candidate
         polished = True
+    best = _try_rescue_unnumbered_sections(
+        calls, title, ref_answer, best, run_remote_review=False,
+    )
     return best.result(calls, polished)

@@ -111,6 +111,7 @@ class TaskRunner:
         self.last_story = {}     # {text, md_path, chars}
         self.progress = None     # {text, pct}：阶段进度（SSE 断连时前端轮询）
         self.guide_needed = None # 运行前检测失败："deepseek_login" / "api_key"（前端据此弹引导）
+        self.no_retry = False    # True = 网页超时/限额/服务繁忙等，禁止自动化 20 分钟补位
         self._handler = None
         self._run_seq = 0
         self._active_control = None
@@ -129,6 +130,7 @@ class TaskRunner:
                 "story": self.last_story,
                 "progress": self.progress,
                 "guide_needed": self.guide_needed,
+                "no_retry": self.no_retry,
                 "worker_alive": bool(self._thread and self._thread.is_alive()),
             }
 
@@ -164,6 +166,7 @@ class TaskRunner:
             self._thread = threading.Thread(
                 target=self._run_task, args=(spec, control), daemon=True)
             self.guide_needed = None  # 每次运行重新检测，清除上次引导标记
+            self.no_retry = False
             self.last_context = {}
             self.last_story = {}
             self.progress = None
@@ -226,7 +229,7 @@ class TaskRunner:
                         generations.pop(driver_id, None)
                     else:
                         generations[driver_id] = {
-                            k: snapshot[k] for k in ("state", "at", "deadline")}
+                            k: snapshot.get(k) for k in ("state", "at", "deadline", "progressed")}
                     control["last_generation_check"] = snapshot["at"]
 
             from core.llm_route import route_scope
@@ -260,13 +263,23 @@ class TaskRunner:
                                  selected.get("model") or "网页当前模型",
                                  selected.get("options") or {})
                         from web_drivers import reset_driver, web_llm_logged_in
-                        from web_drivers.browser_pool import WebLoginCheckError
-                        reset_driver(delete_session=False)
+                        from web_drivers.browser_pool import (
+                            WebLoginCheckError, WebRateLimited,
+                        )
+                        try:
+                            reset_driver(delete_session=False, only_if_owner=True)
+                        except TypeError:
+                            reset_driver(delete_session=False)
                         _check_cancel()
                         try:
-                            logged_in = web_llm_logged_in()
+                            try:
+                                logged_in = web_llm_logged_in(use_shared_browser=True)
+                            except TypeError:
+                                logged_in = web_llm_logged_in()
                         except WebVerificationRequired as exc:
                             raise _RunTerminal("error", str(exc), guide="web_verification") from exc
+                        except WebRateLimited:
+                            raise
                         except WebLoginCheckError as exc:
                             _check_cancel()
                             raise _RunTerminal(
@@ -293,8 +306,12 @@ class TaskRunner:
             terminal = (exc.state, exc.message, exc.guide)
         except WorkflowCancelled as exc:
             if control["timeout"]:
+                with self._lock:
+                    self.no_retry = True
                 terminal = ("timeout", control["timeout"], None)
             elif self.state == "timeout":  # legacy direct callers/tests
+                with self._lock:
+                    self.no_retry = True
                 terminal = ("timeout", self.message, None)
             else:
                 terminal = ("stopped", f"已中断：{exc}", None)
@@ -310,12 +327,23 @@ class TaskRunner:
                 "deepseek_login",
             )
         except BaseException as exc:
-            from web_drivers.browser_pool import WebRateLimited, WebPromptNotConfirmed
+            from web_drivers.browser_pool import (
+                WebGenerationTimeout,
+                WebModelUnavailable,
+                WebPromptNotConfirmed,
+                WebRateLimited,
+            )
             if isinstance(exc, WebRateLimited):
                 terminal = ("error", f"{exc}。任务已自动暂停，未继续发送或重试", "web_rate_limited")
             elif isinstance(exc, WebPromptNotConfirmed):
                 terminal = ("error", f"{exc}。任务已自动暂停，未重复发送", "web_prompt_unconfirmed")
+            elif isinstance(exc, (WebModelUnavailable, WebGenerationTimeout)):
+                with self._lock:
+                    self.no_retry = True
+                terminal = ("error", f"{exc}（已跳过自动补位）", None)
             elif control["timeout"]:
+                with self._lock:
+                    self.no_retry = True
                 terminal = ("timeout", control["timeout"], None)
             elif control["stop"].is_set():
                 terminal = ("stopped", f"已中断：{exc}", None)
@@ -327,16 +355,22 @@ class TaskRunner:
             control["watchdog_stop"].set()
             builtins.input = _orig_input
             # 任务拥有的浏览器只能由任务线程清理；API 路由不触碰网页模型驱动，
-            # Web 路由关页默认保留平台历史（零自动删会话）。
+            # Web 路由关页默认保留平台历史（零自动删会话），且只清理当前线程自有实例。
             if control.get("route") == "web":
                 try:
                     from web_drivers import reset_driver
-                    reset_driver(delete_session=False)
+                    try:
+                        reset_driver(delete_session=False, only_if_owner=True)
+                    except TypeError:
+                        reset_driver(delete_session=False)
                 except Exception:
                     log.exception("任务会话清理失败")
             try:
                 from web_drivers.browser_pool import close_shared_browser
-                close_shared_browser()
+                try:
+                    close_shared_browser(only_if_owner=True)
+                except TypeError:
+                    close_shared_browser()
             except Exception:
                 log.exception("任务浏览器清理失败")
             if terminal is None:
@@ -429,6 +463,9 @@ class TaskRunner:
                     if run_round(on_extracted=on_extracted, on_story=on_story):
                         success += 1
                     elif wf.last_failure_reason:
+                        if (getattr(wf, "last_studio_meta", None) or {}).get("no_retry"):
+                            with self._lock:
+                                self.no_retry = True
                         last_error = RuntimeError(wf.last_failure_reason)
                 except (WorkflowCancelled, WebInteractionError):
                     raise
@@ -440,7 +477,10 @@ class TaskRunner:
                     if current_route() == "web":
                         try:
                             from web_drivers import reset_driver
-                            reset_driver(delete_session=False)
+                            try:
+                                reset_driver(delete_session=False, only_if_owner=True)
+                            except TypeError:
+                                reset_driver(delete_session=False)
                         except Exception:
                             pass
                     time.sleep(2)

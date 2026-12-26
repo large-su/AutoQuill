@@ -73,13 +73,32 @@ EDGE_PATH = _find_edge()
 USER_DATA_DIR = _data_path("data", "browser_profile")
 STORAGE_STATE_PATH = _data_path("config", "browser_state.json")
 
+def _detect_edge_major_version(edge_path):
+    """从本机 Edge 安装目录读取真实主版本号（无子进程开销，失败回落默认版本）。"""
+    if edge_path:
+        try:
+            app_dir = os.path.dirname(edge_path)
+            majors = []
+            for entry in os.listdir(app_dir):
+                m = re.match(r"^(\d{2,3})\.\d+\.\d+\.\d+$", entry)
+                if m and os.path.isdir(os.path.join(app_dir, entry)):
+                    majors.append(int(m.group(1)))
+            if majors:
+                return max(majors)
+        except OSError:
+            pass
+    return 159
+
+
+_EDGE_MAJOR_VERSION = _detect_edge_major_version(EDGE_PATH)
+
 # 无头模式下 Playwright 默认 UA 含 "HeadlessChrome"，知乎据此不加载
-# 作者内容列表（列表空 → 采集 0 篇、判定失败；前台正常）。用去掉
-# Headless 的正常 Edge UA 覆盖。版本号与当前 Edge/Chromium 对齐，
-# Edge 升级后仅需同步此处版本号。
+# 作者内容列表（列表空 → 采集 0 篇、判定失败；前台正常）。动态对齐本机实装
+# Edge 主版本号，避免写死过时版本号造成 UA 与真实浏览器内核漂移。
 _CLEAN_EDGE_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 Edg/151.0.0.0"
+    f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    f"(KHTML, like Gecko) Chrome/{_EDGE_MAJOR_VERSION}.0.0.0 "
+    f"Safari/537.36 Edg/{_EDGE_MAJOR_VERSION}.0.0.0"
 )
 
 _ZHIHU_HOME = "https://www.zhihu.com/"

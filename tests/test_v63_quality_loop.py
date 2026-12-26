@@ -54,8 +54,8 @@ class StudioStructureGateTest(unittest.TestCase):
         return studio.run_story_studio("题目")
 
     def test_missing_sections_and_under_floor_hold_in_shadow_mode(self):
-        short = make_story(lines=24)
-        self.assertTrue(2600 <= len(short) < 3400, len(short))
+        short = make_story(lines=21)
+        self.assertTrue(2600 <= len(short) < 3000, len(short))
         result = self.run_api(SPINE, short, review())
         self.assertFalse(result["ok"])
         self.assertEqual(result["disposition"], "HOLD_QUALITY")
@@ -88,8 +88,8 @@ class StudioStructureGateTest(unittest.TestCase):
         architect = studio.build_architect_prompt("题目")
         self.assertIn("不把强情节题", draft)
         self.assertIn("不强行改成生活流", architect)
-        self.assertIn("全篇不少于 3400 字", draft)
-        self.assertIn("不超过 7800 字", draft)
+        self.assertIn("全篇不少于 3000 字", draft)
+        self.assertIn("不超过 15000 字", draft)
         self.assertIn("编号小节", studio.build_polish_prompt("题目", make_story(), []))
 
 

@@ -200,6 +200,10 @@ class WebPromptNotConfirmed(WebInteractionError):
     """The driver could not verify that the website accepted the prompt."""
 
 
+class WebGenerationTimeout(WebInteractionError):
+    """The website produced no timely response or exceeded the generation deadline."""
+
+
 def acquire_profile(timeout=0.0, purpose=""):
     """申请 profile 独占租约；timeout 秒内拿不到返回 False（不阻塞调用方）。"""
     try:
@@ -243,6 +247,8 @@ def live_browsers():
     """进程内还活着的浏览器实例数（>0 = 绝不能去杀 profile 相关进程）。"""
     with _live_lock:
         return _live_instances
+_shared_browser = None
+_shared_owner_thread = None
 _factory = None
 
 
@@ -278,36 +284,62 @@ def get_shared_browser():
     return _shared_browser
 
 
+def is_shared_browser_owner():
+    """当前线程是否持有活跃共享浏览器实例。"""
+    with _browser_lock:
+        return (
+            _shared_browser is not None
+            and _shared_browser.context is not None
+            and _shared_owner_thread == threading.get_ident()
+        )
+
+
 def get_browser():
-    """获取全局共享浏览器（懒启动，线程安全）。
+    """获取全局共享浏览器（懒启动，线程安全且绑定所有者线程）。
 
     headless 每次动态读取 config.BROWSER_HEADLESS——Web 控制台切换
     「调试/工作模式」后下一次任务启动即生效。
     锁内先 start() 成功才落盘 _shared_browser：并发调用时后到的线程
     不会拿半初始化实例（线上：并发启动互抢同一 profile，坏实例
-    context=None 永久复用于登录引导 → 'NoneType' new_page）。"""
-    global _shared_browser
+    context=None 永久复用于登录引导 → 'NoneType' new_page）。
+    若另一线程已持有活跃共享浏览器，直接抛出 ProfileBusy，避免跨线程
+    调用 Playwright sync API 引发 asyncio loop 崩溃。"""
+    global _shared_browser, _shared_owner_thread
+    tid = threading.get_ident()
     with _browser_lock:
-        if _shared_browser is None or _shared_browser.context is None:
-            from config import BROWSER_HEADLESS
-            candidate = create_browser(BROWSER_HEADLESS)
-            candidate.start()  # 失败抛异常，_shared_browser 保持 None 可重试
-            _shared_browser = candidate
-            log.info("browser_pool: 浏览器模式：%s",
-                     "无头（工作模式）" if BROWSER_HEADLESS
-                     else "前台（调试模式）")
+        if _shared_browser is not None and _shared_browser.context is not None:
+            if _shared_owner_thread not in (None, tid):
+                raise ProfileBusy("共享浏览器正被另一任务线程占用，请稍后重试")
+            if _shared_owner_thread is None:
+                _shared_owner_thread = tid
+            return _shared_browser
+        from config import BROWSER_HEADLESS
+        candidate = create_browser(BROWSER_HEADLESS)
+        candidate.start()  # 失败抛异常，_shared_browser 保持 None 可重试
+        _shared_browser = candidate
+        _shared_owner_thread = tid
+        log.info("browser_pool: 浏览器模式：%s",
+                 "无头（工作模式）" if BROWSER_HEADLESS
+                 else "前台（调试模式）")
         return _shared_browser
 
 
-def close_shared_browser():
+def close_shared_browser(only_if_owner=False):
     """关闭共享浏览器。
+
+    only_if_owner=True 时仅关闭由当前线程创建的共享实例，避免预检失败或
+    并发任务误关另一线程正在使用的浏览器。
 
     ★ 关闭动作放在 launch 锁**外面**（2026-09-26）：close() 会释放 profile
     生命周期租约，而 get_browser() 是「先拿 launch 锁、再拿租约」——如果这里
     在锁内关闭，就形成「锁→租约 / 租约→锁」的反向顺序，两边互等。
     """
-    global _shared_browser
+    global _shared_browser, _shared_owner_thread
+    tid = threading.get_ident()
     with _browser_lock:
+        if only_if_owner and _shared_owner_thread not in (None, tid):
+            return
         browser, _shared_browser = _shared_browser, None
+        _shared_owner_thread = None
     if browser is not None:
         browser.close()

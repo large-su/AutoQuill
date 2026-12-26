@@ -50,9 +50,12 @@ class DeepSeekAuthTest(unittest.TestCase):
                 self.assertNotIn("PRIVATE", str(caught.exception))
                 self.assertNotIn("重新登录", str(caught.exception))
 
-    def test_ip_restriction_is_not_an_account_ban(self):
+    def test_ip_restriction_is_rate_limit_not_an_account_ban(self):
         self.emit({"code": 40029})
-        self.observer.raise_if_rejected()
+        with self.assertRaises(WebRateLimited) as caught:
+            self.observer.raise_if_rejected()
+        self.assertNotIsInstance(caught.exception, WebAccountRestricted)
+        self.assertIn("40029", str(caught.exception))
 
     def test_interactive_login_ignores_initial_expiry_but_keeps_ban(self):
         self.observer = DeepSeekAuthObserver(self.page, ignore_auth_errors=True)

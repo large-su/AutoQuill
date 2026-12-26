@@ -457,6 +457,9 @@ class AutomationScheduler:
         if failed.get("dry_run"):
             # 演练绝不能经后台恢复升级为真实发布。
             return False
+        if failed.get("no_retry"):
+            # 禁止自动重试类故障（如网页生成超时/模型限额）冷却后也不自动探测重发。
+            return False
         cfg = (plan.get("tasks") or {}).get(task_type) or {}
         if not cfg.get("enabled"):
             return False
@@ -820,9 +823,13 @@ class AutomationScheduler:
                     self._fails[job["type"]] = 0
                     before = 0
                 else:
-                    self._update_failures(job["type"], job["status"], plan, day_data, day, job)
-                # 失败补位只能在熔断尚未开启时创建，不能绕过冷却窗口。
-                if (job["status"] == STATUS_FAILED and before + 1 < CIRCUIT_BREAK_AFTER
+                    self._update_failures(
+                        job["type"], job["status"], plan, day_data, day, job,
+                        no_retry=bool(result.get("no_retry")),
+                    )
+                # 失败补位只能在熔断尚未开启且非禁止重试类故障（如网页超时/限额/服务繁忙）时创建。
+                if (job["status"] == STATUS_FAILED and not result.get("no_retry")
+                        and before + 1 < CIRCUIT_BREAK_AFTER
                         and not self._circuit_open(job["type"], day_data, self._now())
                         and planner.plan_retry(self._now(), plan, day_data, job,
                                                RETRY_DELAY_MINUTES)):
@@ -852,7 +859,8 @@ class AutomationScheduler:
                 self._running_job = None
                 self._run_progress = None
 
-    def _update_failures(self, task_type, status, plan, day_data=None, day="", failed_job=None):
+    def _update_failures(self, task_type, status, plan, day_data=None, day="",
+                         failed_job=None, no_retry=False):
         """成功清零；连续技术失败到阈值 → 当日熔断，绝不修改用户计划。"""
         if status == STATUS_DONE:
             self._fails[task_type] = 0
@@ -872,6 +880,8 @@ class AutomationScheduler:
             # 只保存计划器恢复所需的字段，避免把运行中临时状态/大对象带进日文件。
             last_failed = {k: last_failed.get(k) for k in
                            ("key", "type", "params", "units", "dry_run", "manual")}
+            if no_retry:
+                last_failed["no_retry"] = True
             breakers[task_type] = {"failed_count": n,
                                    "opened_at": self._now().replace(microsecond=0).isoformat(),
                                    "until": until.replace(microsecond=0).isoformat(),

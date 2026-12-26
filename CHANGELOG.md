@@ -5,6 +5,33 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.7.1 — 2026-12-26
+
+### Added
+
+- **网页端全链路被动观测、快败与禁止误重试护栏（`web_drivers/deepseek_auth.py`、`web_drivers/deepseek.py`、`web_drivers/base.py`、`web_drivers/browser_pool.py`、`web_drivers/account_status.py`、`webui/run_manager.py`、`automation/executor.py`、`automation/scheduler.py`）**：
+  - 升级 `DeepSeekAuthObserver` 监听 `request` / `requestfailed` / `requestfinished`（关联轮次序号防止旧轮延迟事件串扰），被动识别官网风控与业务状态码：IP 限流 `40029`（`WebRateLimited`）、人机验证 `40303/40304` 与 AWS WAF `405/202` / Cloudflare `403/429` 网关验证头（`WebVerificationRequired`）、PoW 失败 `40300/40301`、`/api/v0/chat/completion` 业务码（`3/5/11/15` 及非 `0/22`）及 HTTP `5xx`（在 SSE/JSON 解析前即时快败），精准区分停用 `40012` 与禁言 `50006`；
+  - 新增 `WebGenerationTimeout` 与 75 秒首响应超时快败（`no_first_response`，叠加累计 `response_seen` 防中途闪空误判）、DeepSeek 发送确认检查 `_confirm_sent()`（严格受 `WEB_ALLOW_AUTOMATIC_RESEND` 约束且在途请求已发时不重复点击）以及页内 toast 异常识别（收紧中文正则，不把「人机验证成功」误判为拦截）；超时与未确认发送仅记录脱敏结构化诊断，绝不输出 Token、提示词或完整 URL；
+  - 新增任务级 `no_retry` 护栏并贯通 `Story Studio`（含首稿/修订超时）→ `TaskRunner`（含 watchdog 超时）→ `automation/executor.py` → `automation/scheduler.py` 与熔断恢复探测 `_schedule_circuit_probe()`：网页生成超时或模型限额不再盲目安排 20 分钟自动重试或冷却探测，而 `WebRateLimited` / `WebVerificationRequired` / `WebPromptNotConfirmed` / `WebAccountRestricted` / `WebLoginRequired` 透传并触发 `NeedHuman` 立即暂停。
+- **无编号完整长稿确定性分节补救（`core/zhihu_format.py`、`core/story_studio.py`）**：新增严格幂等的 `auto_insert_section_numbers()`，仅针对原始稿已满足篇幅底线、无硬伤且通篇漏写 `0` 个分节符的完整长稿，在精炼导语后按自然非对话段边界插入纯数字分节 `1`、`2`、`3`…（绝不改写正文、绝不垫高短稿绕过篇幅门禁、绝不丢失 API 已核实审稿问题、不干预半残分节稿），消除元宝 / DeepSeek 产出 3,400–4,800 字完整长稿因漏标纯数字分节被误杀的问题。
+- 新增 25 项 v6.7.1 专项与 Codex 审计反例回归测试（`tests/test_v671_web_resilience_and_format.py`），覆盖被动观测器、共享浏览器线程所有权、禁重发、全路径 `no_retry`、脱敏错误传播、验证状态映射、Cookie 净化、篇幅放宽、章节补救门禁与幂等单换行修复。
+
+### Changed
+
+- **单任务合并为单次浏览器生命周期与线程所有权保护（`web_drivers/__init__.py`、`web_drivers/browser_pool.py`、`web_drivers/account_status.py`、`web_drivers/text_chat.py`、`web_drivers/{deepseek,doubao,yuanbao,kimi,qianwen,chatglm,aizex}.py`、`webui/run_manager.py`、`webui/api_setup.py`、`automation/executor.py`）**：
+  - 任务前网页登录预检通过 `web_llm_logged_in(use_shared_browser=True)` 直接复用当前任务线程的共享浏览器上下文（对元宝 / DeepSeek / 豆包等七家驱动均生效），消除「预检冷启关一次 Edge、1 秒后正式执行再冷启第二次 Edge」的异常浏览器抖动，同时保持所有驱动单测入口可替换性；
+  - 共享浏览器与驱动单例登记所有者线程（`reset_driver` 默认 `only_if_owner=True`、`close_shared_browser(only_if_owner=True)`），阻止跨线程使用或误关其他任务线程的活跃浏览器；`/api/setup/status` 被动缓存 TTL 由 15s 提升至 120s 并同步记录 `challenge` / `rate_limited` 检查结果。
+- **浏览器 Cookie 净化与本机 Edge UA 版本对齐（`applications/zhihu_story/browser_session.py`、`applications/zhihu_story/browser_utils.py`）**：
+  - `load_storage_state()` 改为仅对未过期的知乎域 Cookie 兜底补缺并规范化 `expires=None/0`，彻底停止跨重启回填网页大模型站点临时会话 Cookie（如 `HWWAFSESID`、`HWWAFSESTIME`、`ds_session_id`、元宝会话 Cookie），读取现有 Cookie 失败时跳过补入并如实记录补入条数；
+  - 无头模式 `_CLEAN_EDGE_UA` 动态检测本机安装的 Edge 主版本号（自动对齐本机 Edge 版本），不再写死旧版 `Chrome/151`。
+- **放宽常规故事篇幅区间并强化漏分节修订提示（`core/story_length.py`、`core/story_studio.py`）**：常规故事篇幅策略调整为 `floor=3000`、`hard_floor=2600`、`ceiling=15000`、`target=(4500, 7500)`（显式篇幅题与 `<2600` 硬底线不变），避免 9,000–12,000 字优质长稿因旧 7,800 字上限被误杀，也避免 3,000–3,400 字紧凑好稿被误判偏短。
+
+### Fixed
+
+- **修复任务超时/模型无输出被伪装成「故事正文为空；常规故事不足2600字」质量错误及敏感上游正文透传风险（`core/story_studio.py`）**：新增 `_generation_failed_result()` 独立上报 `GENERATION_FAILED` 与脱敏原因（仅保留阶段、异常类型与 HTTP 状态码，不暴露上游原始响应正文）。
+- **修复知乎体排版在收引号后逗号处拆出孤立逗号段及句中误换行（`core/zhihu_format.py`）**：禁止在收引号后紧跟 `，,、；;：:。！？…` 时断段；将 `_merge_broken_single_newlines()` 前置于引号标准化并严格跳过 Markdown 标题/列表/引用/代码块与独立对话起始行，保证完整幂等。
+- **修复预检包装器吞掉 `WebRateLimited` / `WebVerificationRequired` 与通用账号检查将验证异常误归为 `unknown` 的缺陷（`web_drivers/__init__.py`、`web_drivers/account_status.py`、`webui/api_setup.py`）**。
+
 ## v6.7.0 — 2026-12-25
 
 ### Added

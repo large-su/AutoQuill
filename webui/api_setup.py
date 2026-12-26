@@ -34,7 +34,7 @@ _login_driver = ""
 # 反复拉起 Edge（_WEB_LLM_CACHE_TTL 秒内复用结果）。
 # ★ 按驱动名分别缓存（2026-09 修复）：DeepSeek 已登录 ≠ Doubao 已登录，
 # 切换网页版大模型后若沿用旧缓存会误放行（用户实测：切豆包不弹登录）。
-_WEB_LLM_CACHE_TTL = 15.0
+_WEB_LLM_CACHE_TTL = 120.0
 _web_llm_cache = {}           # {驱动名: {"ts": float, "ok": bool}}
 # 检查浏览器起不来/导航失败不等于退出登录。短时记住诊断，避免状态轮询反复
 # 拉起 Edge；与上面的登录事实缓存分开，不能覆盖最后一次明确判断结果。
@@ -106,7 +106,10 @@ def _web_llm_logged_in_cached(driver=None):
             ok = _web_llm_logged_in_for(key)
         except Exception as exc:
             from web_drivers.browser_pool import (
-                WebAccountRestricted, WebLoginCheckError, WebRateLimited,
+                WebAccountRestricted,
+                WebLoginCheckError,
+                WebRateLimited,
+                WebVerificationRequired,
             )
             if isinstance(exc, WebAccountRestricted):
                 from web_drivers import account_status
@@ -117,6 +120,12 @@ def _web_llm_logged_in_cached(driver=None):
             if isinstance(exc, WebRateLimited):
                 from web_drivers import account_status
                 account_status.remember_status(key, "rate_limited", str(exc))
+                _web_llm_cache[key] = {"ts": time.time(), "ok": False}
+                _web_llm_check_errors.pop(key, None)
+                return False
+            if isinstance(exc, WebVerificationRequired):
+                from web_drivers import account_status
+                account_status.remember_status(key, "challenge", str(exc))
                 _web_llm_cache[key] = {"ts": time.time(), "ok": False}
                 _web_llm_check_errors.pop(key, None)
                 return False
@@ -145,10 +154,9 @@ def _web_llm_logged_in_for(driver):
             return bool(mod.web_llm_logged_in())
     except Exception as exc:
         from web_drivers.browser_pool import (
-            WebLoginCheckError, WebAccountRestricted, WebRateLimited, WorkflowCancelled,
+            WebInteractionError, WorkflowCancelled, WebLoginCheckError,
         )
-        if isinstance(exc, (WebLoginCheckError, WebAccountRestricted,
-                            WebRateLimited, WorkflowCancelled)):
+        if isinstance(exc, (WebInteractionError, WorkflowCancelled)):
             raise
         raise WebLoginCheckError("网页登录状态暂时无法检测，请稍后重试。") from exc
 
@@ -457,6 +465,13 @@ def api_setup_web_account_check(spec: _WebAccountSpec):
             _web_llm_cache[spec.name] = {
                 "ts": time.time(), "ok": observed == "ready"}
             _web_llm_check_errors.pop(spec.name, None)
+    elif observed in ("challenge", "rate_limited"):
+        with _web_llm_cache_lock:
+            _web_llm_cache.pop(spec.name, None)
+            _web_llm_check_errors[spec.name] = {
+                "ts": time.time(),
+                "error": str((result or {}).get("message") or ""),
+            }
     response = dict(result or {})
     response.setdefault("provider", spec.name)
     response.setdefault("status", "unknown")

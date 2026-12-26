@@ -9,7 +9,10 @@
 # 主链路仅剩 DOM 驱动。
 # ============================================================
 
+import threading
+
 _driver_instance = None
+_driver_owner_thread = None
 
 # ---- 驱动注册表 ----
 # 格式：{ 名称: (模块路径, 类名) }
@@ -41,17 +44,31 @@ def _current_driver_module():
     return importlib.import_module(module_path)
 
 
-def web_llm_logged_in():
-    """当前网页版大模型是否已登录（按当前驱动分发）。"""
+def web_llm_logged_in(use_shared_browser=False):
+    """当前网页版大模型是否已登录（按当前驱动分发）。
+
+    use_shared_browser=True 时，优先经当前驱动模块的 web_llm_logged_in
+    在任务线程已持有（或将复用）的共享浏览器上下文内完成登录检查，
+    既避免单任务重复冷启浏览器，又完整保留各驱动入口的测试可替换性。
+    """
     try:
-        return bool(_current_driver_module().web_llm_logged_in())
+        mod = _current_driver_module()
+        if use_shared_browser:
+            try:
+                return bool(mod.web_llm_logged_in(use_shared_browser=True))
+            except TypeError:
+                return bool(mod.web_llm_logged_in())
+        return bool(mod.web_llm_logged_in())
     except Exception as exc:
         # 无法启动浏览器、导航失败等只能说明本次未能判定，不能伪装成
-        # "已登出"；调用方据此避免误导用户重新登录。
+        # "已登出"；所有显式网站状态（含 WebRateLimited / WebAccountRestricted /
+        # WebVerificationRequired / WebLoginRequired / WebLoginCheckError）必须原样透传。
         from web_drivers import browser_pool
-        if isinstance(exc, (browser_pool.WebLoginCheckError,
-                            browser_pool.WorkflowCancelled, browser_pool.WebLoginRequired)):
+        if isinstance(exc, (browser_pool.WebInteractionError,
+                            browser_pool.WorkflowCancelled)):
             raise
+        if isinstance(exc, browser_pool.ProfileBusy):
+            raise browser_pool.WebLoginCheckError(str(exc)) from exc
         raise browser_pool.WebLoginCheckError("网页登录检查暂不可用，请稍后重试") from exc
 
 
@@ -62,12 +79,18 @@ def login_web_flow(timeout=300):
 
 
 def get_driver():
-    """获取当前 Web 驱动实例（单例；受双路由隔离守卫保护）"""
+    """获取当前 Web 驱动实例（单例；受双路由隔离守卫与线程所有权保护）"""
     from core.llm_route import require_web_route
     require_web_route("获取网页模型驱动")
-    global _driver_instance
+    global _driver_instance, _driver_owner_thread
+    tid = threading.get_ident()
+    if _driver_instance is not None and _driver_owner_thread not in (None, tid):
+        if getattr(_driver_instance, "_page", None) is not None:
+            from web_drivers.browser_pool import ProfileBusy
+            raise ProfileBusy("网页模型会话正被另一任务线程使用，请稍后重试")
     if _driver_instance is None:
         _driver_instance = create_driver()
+        _driver_owner_thread = tid
 
     return _driver_instance
 
@@ -115,12 +138,15 @@ def generate_isolated(prompt):
             writer._adopt_pending_sessions(reviewer)
 
 
-def reset_driver(delete_session=False):
+def reset_driver(delete_session=False, only_if_owner=True):
     """关闭当前驱动会话并重置单例。
 
     v6.6 去风控默认：delete_session=False（关页保留平台历史，零自动删会话）。
+    v6.7.1 默认 only_if_owner=True，防止跨线程预检或清理误关另一线程持有的活跃驱动。
     """
-    global _driver_instance
+    global _driver_instance, _driver_owner_thread
+    if only_if_owner and _driver_instance is not None and _driver_owner_thread not in (None, threading.get_ident()):
+        return
     try:
         if _driver_instance:
             if delete_session:
@@ -131,3 +157,4 @@ def reset_driver(delete_session=False):
             _driver_instance.close_session()
     finally:
         _driver_instance = None
+        _driver_owner_thread = None

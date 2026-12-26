@@ -828,9 +828,11 @@ def _has_doubao_cookies(context):
     return bool(names & set(_DOUBAO_AUTH_COOKIE_NAMES))
 
 
-def web_llm_logged_in():
+def web_llm_logged_in(use_shared_browser=False):
     """Validate the Doubao account without confusing browser errors with logout."""
-    from web_drivers.account_status import logged_in
+    from web_drivers.account_status import logged_in, logged_in_shared
+    if use_shared_browser:
+        return logged_in_shared("Doubao")
     return logged_in("Doubao")
 
 

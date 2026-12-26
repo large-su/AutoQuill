@@ -50,13 +50,14 @@ _STATE_JS = r"""(name) => {
         .some(e => visible(e) && /^(退出登录|退出账号|登出|Log out|Sign out)$/.test((e.innerText || '').trim()));
     // Restriction evidence must be site UI, not a user prompt or generated story.
     const notices = [...document.querySelectorAll(
-        '[role="alert"],[role="dialog"],[class*="toast"],[class*="Toast"],.ant-message-notice-content,.t-message,.ban-container')]
+        '[role="alert"],[role="dialog"],[class*="toast"],[class*="Toast"],.ds-toast,.ds-toast__content,.ds-toast-container,.ant-message-notice-content,.t-message,.ban-container')]
         .filter(visible).map(e => (e.innerText || '').slice(0, 1200)).join('\n');
     const restricted = (name === 'ChatGLM' && any('.ban-container')) ||
-        /(?:账号|账户|帐号).{0,18}(?:封禁|封停|封号|禁用|限制使用|禁止使用|暂停服务)|(?:account).{0,30}(?:banned|suspended|disabled)/i.test(notices);
-    const rateLimited = /(?:操作|请求|发送|提问|访问).{0,8}(?:过于频繁|太频繁|太快|上限)|too many requests|rate limit/i.test(notices);
+        /(?:账号|账户|帐号).{0,24}(?:已被?停用|封禁|封停|封号|禁用|限制使用|禁止使用|暂停服务)|(?:account).{0,30}(?:banned|suspended|disabled)/i.test(notices);
+    const rateLimited = /请求频率过高|并发请求过多|发送消息的频率过快|(?:操作|请求|发送|提问|访问).{0,10}(?:过于频繁|太频繁|太快|上限)|too many requests|rate limit/i.test(notices);
     const challenge = any('iframe[src*="captcha"],iframe[src*="challenge"],#challenge-running,.tcaptcha-popup,.secsdk-captcha-drag-wrapper') ||
-        /^(Just a moment|安全验证|人机验证|滑动验证|滑块验证|访问验证)/i.test(document.title);
+        /^(Just a moment|安全验证|人机验证|滑动验证|滑块验证|访问验证)/i.test(document.title) ||
+        /人机验证失败|请完成安全验证|请完成人机验证|(?:需要|触发)人机验证|人机验证(?!成功|通过|已完成)/i.test(notices);
     let credential = false;
     if (name === 'DeepSeek') {
         try { const t = JSON.parse(localStorage.getItem('userToken') || 'null');
@@ -149,6 +150,8 @@ def inspect_account(name, context, page):
     if observer:
         try:
             observer.raise_if_rejected()
+        except pool.WebVerificationRequired as exc:
+            return remember_status(name, "challenge", str(exc))
         except pool.WebRateLimited as exc:
             return remember_status(name, "rate_limited", str(exc))
         except pool.WebAccountRestricted as exc:
@@ -189,8 +192,8 @@ def _visit(name, login, timeout, discover=False):
         with pool.create_browser(headless=not login) as browser:
             visited = True
             page = browser.context.new_page()
-            observe_account(name, page, login=login)
             try:
+                observe_account(name, page, login=login)
                 from playwright.sync_api import TimeoutError as NavigationTimeout
                 try:
                     if name != "Aizex":
@@ -249,11 +252,70 @@ def _visit(name, login, timeout, discover=False):
                     )
                 else:
                     route_metrics.record_login_check(provider=name, status=st)
-                if st == "rate_limited":
+                if st == "rate_limited" and name != "DeepSeek":
                     route_metrics.record_rate_limited(provider=name)
             except Exception:  # noqa: BLE001
                 pass
         pool._browser_lock.release()
+
+
+def _inspect_in_context(name, context, timeout=8):
+    """在已有浏览器上下文内开临时页完成登录态检查（不开关浏览器实例）。"""
+    url = _validate(name)
+    outcome = None
+    page = context.new_page()
+    try:
+        observe_account(name, page, login=False)
+        from playwright.sync_api import TimeoutError as NavigationTimeout
+        try:
+            if name != "Aizex":
+                page.goto(url, wait_until="domcontentloaded", timeout=20000)
+        except NavigationTimeout:
+            pass
+        if name == "Aizex":
+            from web_drivers.aizex import enter_chat
+            chat = enter_chat(context, page, login=False, timeout=10)
+            if chat is not page:
+                page.close()
+                page = chat
+        deadline = time.monotonic() + timeout
+        result = get_account_status(name)
+        while time.monotonic() < deadline:
+            pool._check_cancel()
+            result = inspect_account(name, context, page)
+            if result["status"] in ("ready", "restricted", "rate_limited", "logged_out", "challenge"):
+                outcome = result
+                return result
+            page.wait_for_timeout(500)
+        outcome = result
+        return result
+    except pool.WorkflowCancelled:
+        raise
+    except pool.WebLoginRequired as exc:
+        outcome = remember_status(name, "logged_out", str(exc))
+        return outcome
+    except Exception:
+        outcome = remember_status(name, "unknown")
+        return outcome
+    finally:
+        try:
+            page.close()
+        except Exception:
+            pass
+        try:
+            from core import route_metrics
+            st = (outcome or {}).get("status") or "unknown"
+            route_metrics.record_login_check(provider=name, status=st)
+            if st == "rate_limited" and name != "DeepSeek":
+                route_metrics.record_rate_limited(provider=name)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def check_account_in_shared(name, timeout=8):
+    """在任务线程的共享浏览器中检查登录态，避免任务前额外冷启关闭一次 Edge。"""
+    browser = pool.get_browser()
+    return _inspect_in_context(name, browser.context, timeout=timeout)
 
 
 def check_account(name, refresh=True):
@@ -265,8 +327,7 @@ def login_account(name, timeout=300):
     return result["status"] == "ready", result["message"]
 
 
-def logged_in(name):
-    result = check_account(name, refresh=False)
+def _result_to_logged_in(result):
     if result["status"] == "ready":
         return True
     if result["status"] == "logged_out":
@@ -278,3 +339,11 @@ def logged_in(name):
     if result["status"] == "challenge":
         raise pool.WebVerificationRequired(result["message"])
     raise pool.WebLoginCheckError(result["message"])
+
+
+def logged_in(name):
+    return _result_to_logged_in(check_account(name, refresh=False))
+
+
+def logged_in_shared(name):
+    return _result_to_logged_in(check_account_in_shared(name))

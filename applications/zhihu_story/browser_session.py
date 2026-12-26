@@ -321,17 +321,56 @@ class SessionMixin:
         try:
             live = {(c.get("name"), c.get("domain"), c.get("path"))
                     for c in self.context.cookies()}
-        except Exception:          # noqa: BLE001 取不到就按全量补（首次启动）
-            live = set()
-        missing = [c for c in saved
-                   if (c.get("name"), c.get("domain"), c.get("path")) not in live]
+        except Exception as exc:   # noqa: BLE001 读不到现有 cookie 时不盲目回填
+            log.warning("browser_adapter: 读取当前 profile cookie 失败，跳过快照补入（%s）",
+                        type(exc).__name__)
+            return False
+
+        now = time.time()
+
+        def _normalize_for_restore(cookie):
+            domain = str(cookie.get("domain") or "").lstrip(".").lower()
+            # v6.7.1：仅对知乎域兜底补缺，严禁跨重启回填网页模型站点的临时会话 Cookie
+            # （如 HWWAFSESID/HWWAFSESTIME/ds_session_id/元宝会话 Cookie）；
+            # 网页模型登录态与 localStorage 由持久化 profile 原生维护。
+            if not (domain == "zhihu.com" or domain.endswith(".zhihu.com")):
+                return None
+            clean = dict(cookie)
+            exp = clean.get("expires")
+            if exp is None or isinstance(exp, bool):
+                clean.pop("expires", None)
+            elif isinstance(exp, (int, float)):
+                if exp > 0 and exp <= now:
+                    return None
+                if exp <= 0:
+                    clean["expires"] = -1
+            else:
+                try:
+                    num_exp = float(exp)
+                except (TypeError, ValueError):
+                    clean.pop("expires", None)
+                else:
+                    if num_exp > 0 and num_exp <= now:
+                        return None
+                    clean["expires"] = -1 if num_exp <= 0 else num_exp
+            return clean
+
+        missing = []
+        for c in saved:
+            if (c.get("name"), c.get("domain"), c.get("path")) in live:
+                continue
+            normalized = _normalize_for_restore(c)
+            if normalized is not None:
+                missing.append(normalized)
+        added = 0
         for cookie in missing:
             try:
                 self.context.add_cookies([cookie])
+                added += 1
             except Exception as exc:  # noqa: BLE001 单条损坏不阻塞启动
                 log.warning("browser_adapter: 忽略无效登录态 cookie（%s）", type(exc).__name__)
-        log.info("browser_adapter: 已恢复登录态（文件 %d 条，补入 %d 条，"
-                 "profile 已有的不覆盖）", len(saved), len(missing))
+        log.info("browser_adapter: 已恢复知乎登录态（快照 %d 条，有效补入 %d 条，"
+                 "跳过非知乎/过期项，profile 已有的不覆盖）", len(saved), added)
         return True
 
     # ----------------------------------------------------------

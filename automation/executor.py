@@ -150,6 +150,8 @@ def _full_chain(job, should_stop=None, progress=None):
         "message": message,
         "artifacts": [story.get("md_path")] if story.get("md_path") else [],
     }
+    if st.get("no_retry"):
+        result["no_retry"] = True
     if qid:
         result["qid"] = qid
     return result
@@ -356,11 +358,17 @@ def _checkin(job, should_stop=None, progress=None):
             if active_route == "web":
                 try:
                     from web_drivers import reset_driver
-                    reset_driver(delete_session=False)
+                    try:
+                        reset_driver(delete_session=False, only_if_owner=True)
+                    except TypeError:
+                        reset_driver(delete_session=False)
                 except Exception:          # noqa: BLE001
                     pass
             try:
-                close_shared_browser()
+                try:
+                    close_shared_browser(only_if_owner=True)
+                except TypeError:
+                    close_shared_browser()
             except Exception:          # noqa: BLE001
                 pass
     ok = bool(r.get("ok"))
@@ -441,12 +449,18 @@ def _reply_comment(job, should_stop=None, progress=None):
         if active_route == "web":
             try:
                 from web_drivers import reset_driver
-                reset_driver(delete_session=False)
+                try:
+                    reset_driver(delete_session=False, only_if_owner=True)
+                except TypeError:
+                    reset_driver(delete_session=False)
             except Exception:          # noqa: BLE001
                 pass
         if b is not None:
             try:
-                close_shared_browser()
+                try:
+                    close_shared_browser(only_if_owner=True)
+                except TypeError:
+                    close_shared_browser()
             except Exception:          # noqa: BLE001
                 pass
     ok = bool(r.get("ok"))

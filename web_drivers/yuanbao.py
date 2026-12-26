@@ -22,5 +22,6 @@ class YuanbaoDriver(ConfiguredTextChatDriver):
         return self._visible(self.send_selectors)
 
 
-def web_llm_logged_in(): return generic_logged_in("Yuanbao", WEB_DRIVERS["Yuanbao"])
+def web_llm_logged_in(use_shared_browser=False):
+    return generic_logged_in("Yuanbao", WEB_DRIVERS["Yuanbao"], use_shared_browser=use_shared_browser)
 def login_web_flow(timeout=300): return generic_login("Yuanbao", timeout)

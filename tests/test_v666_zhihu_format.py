@@ -123,8 +123,8 @@ class ZhihuTypographyFormatterTest(unittest.TestCase):
 class StudioZhihuSpecIntegrationTest(unittest.TestCase):
     def test_studio_length_policy_and_prompts_embed_zhihu_spec(self):
         policy = resolve_studio_length_policy("有没有让人欲罢不能的悬疑故事？")
-        self.assertEqual(policy["target"], (4500, 6200))
-        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (3400, 2600, 7800))
+        self.assertEqual(policy["target"], (4500, 7500))
+        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (3000, 2600, 15000))
         self.assertEqual((policy["min_chapters"], policy["target_chapters"]), (4, 7))
 
         prompt = studio.build_web_single_pass_prompt("有没有让人毛骨悚然的灵异故事？")

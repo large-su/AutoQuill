@@ -265,10 +265,12 @@ def _outer_split_points(para):
             stack.pop()
             if not stack and ch in ("」", "』") and i > 0 and para[i - 1] in "。！？…":
                 rest = para[i + 1:].lstrip()
-                if rest and not (
-                    _MID_QUOTE_BEAT_RE.match(rest)
-                    or _SPEAKER_TAG_AFTER_QUOTE_RE.match(rest)
-                ):
+                if (rest
+                        and rest[0] not in "，,、；;：:。！？…"
+                        and not (
+                            _MID_QUOTE_BEAT_RE.match(rest)
+                            or _SPEAKER_TAG_AFTER_QUOTE_RE.match(rest)
+                        )):
                     points.append(i + 1)
             i += 1
             continue
@@ -322,11 +324,63 @@ def _split_one_paragraph(para, max_len=72, trigger_len=85):
     return [c for c in chunks if c]
 
 
+_CONTINUATION_TAIL_CHARS = ("，", ",", "、", "；", ";")
+_CONTINUATION_HEAD_CHARS = ("，", ",", "、", "；", ";", "：", ":", "。", "！", "？")
+_NON_JOIN_MARKDOWN_RE = re.compile(r"^(?:#{1,6}\s+|[-*+]\s+|\d+[.)、]\s+|>\s*|```|~~~)")
+_DIALOGUE_LINE_START_CHARS = ("「", "『", "“", "‘", '"', "【")
+
+
+def _merge_broken_single_newlines(raw_text):
+    """保守修复明显属于同一句的逗号后/标点前单换行。
+
+    严格保留：真实空行分段、章节编号、Markdown 标题/列表/引用/代码块与独立对话起始行。
+    """
+    blocks = re.split(r"\n[ \t\u3000]*\n+", raw_text)
+    merged_blocks = []
+    for block in blocks:
+        lines = [
+            ln.strip(" \t\u3000\u200b\u200c\u200d\ufeff")
+            for ln in block.split("\n")
+        ]
+        lines = [ln for ln in lines if ln]
+        if not lines:
+            continue
+        out = [lines[0]]
+        for nxt in lines[1:]:
+            prev = out[-1]
+            prev_is_meta = (
+                is_chapter_heading_line(prev)
+                or bool(_DECORATIVE_DIVIDER_RE.fullmatch(prev))
+                or bool(_NON_JOIN_MARKDOWN_RE.match(prev))
+            )
+            nxt_is_meta = (
+                is_chapter_heading_line(nxt)
+                or bool(_DECORATIVE_DIVIDER_RE.fullmatch(nxt))
+                or bool(_NON_JOIN_MARKDOWN_RE.match(nxt))
+                or nxt[0] in _DIALOGUE_LINE_START_CHARS
+            )
+            should_join = (
+                not prev_is_meta
+                and not nxt_is_meta
+                and (
+                    (prev.endswith(_CONTINUATION_TAIL_CHARS) and not prev.endswith(("」", "』", "”")))
+                    or nxt[0] in _CONTINUATION_HEAD_CHARS
+                )
+            )
+            if should_join:
+                out[-1] = prev + nxt
+            else:
+                out.append(nxt)
+        merged_blocks.append("\n".join(out))
+    return "\n\n".join(merged_blocks)
+
+
 def split_zhihu_paragraphs(text, max_len=72, trigger_len=85):
-    """知乎移动端排版：顶格去缩进、去装饰分隔线、每段空行隔开、拆超长砖墙段。"""
+    """知乎移动端排版：顶格去缩进、去装饰分隔线、修复句中误换行、每段空行隔开、拆超长砖墙段。"""
     if not text or not str(text).strip():
         return text
     raw = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    raw = _merge_broken_single_newlines(raw)
     out_paras = []
     for raw_line in raw.split("\n"):
         # 剥离全角缩进（\u3000）与普通空格，严格顶格写
@@ -339,6 +393,85 @@ def split_zhihu_paragraphs(text, max_len=72, trigger_len=85):
     return "\n\n".join(out_paras)
 
 
+def auto_insert_section_numbers(text, *, min_chars=3000, min_sections=5, max_sections=8):
+    """仅对「已完整成稿但通篇漏写分节编号（0 节）」的长故事做确定性兜底分节。
+
+    安全边界（宁缺毋滥、严格幂等）：
+      - 已有任意章节号（count > 0）或篇幅不足 min_chars 或段落不足 24 段时原样返回；
+      - 第 1 节放在前 ~100–200 字精炼导语之后，后续各节尽量落在非对话起的自然场景段边界；
+      - 绝不改写任何正文文字，仅插入纯数字独占一行 1、2、3…。
+    """
+    from core.story_text import count_chapter_headings
+
+    if not text or not str(text).strip():
+        return text
+    cleaned = str(text).strip()
+    if count_chapter_headings(cleaned) > 0:
+        return text
+    if len(cleaned) < int(min_chars or 3000):
+        return text
+    paras = [p.strip() for p in re.split(r"\n\s*\n+", cleaned) if p.strip()]
+    if len(paras) < 24:
+        return text
+
+    def _is_dialogue_start(p):
+        return bool(p) and p[0] in ("「", "『", "“", '"', "—")
+
+    # 1. 定位导语结束位置（目标 100–180 字，至少 2 段、最多 6 段）
+    lead_idx = None
+    lead_chars = 0
+    for idx in range(min(6, len(paras) - 18)):
+        lead_chars += len(re.sub(r"\s+", "", paras[idx]))
+        if idx >= 1 and lead_chars >= 95:
+            lead_idx = idx + 1
+            break
+    if lead_idx is None:
+        lead_idx = min(3, len(paras) - 18)
+
+    body = paras[lead_idx:]
+    body_lens = [len(re.sub(r"\s+", "", p)) for p in body]
+    total_body = sum(body_lens)
+    if total_body < 2400 or len(body) < 16:
+        return text
+
+    target_n = max(min_sections, min(max_sections, round(total_body / 750)))
+    target_n = min(target_n, max(4, len(body) // 4))
+    step = total_body / target_n
+
+    # 2. 在每个目标字数边界附近挑选最自然的非对话起段位置
+    cum = []
+    acc = 0
+    for ln in body_lens:
+        acc += ln
+        cum.append(acc)
+
+    cut_indices = [0]
+    for sec_i in range(1, target_n):
+        want = step * sec_i
+        prev_cut = cut_indices[-1]
+        min_idx = prev_cut + 3
+        max_idx = len(body) - 3 * (target_n - sec_i)
+        if min_idx > max_idx:
+            break
+        # 找离目标字数最近的候选，优先不以对话开头的自然叙事段
+        best_idx = min(range(min_idx, max_idx + 1), key=lambda k: abs(cum[k - 1] - want))
+        window = range(max(min_idx, best_idx - 2), min(max_idx, best_idx + 2) + 1)
+        non_dlg = [k for k in window if not _is_dialogue_start(body[k])]
+        if non_dlg:
+            best_idx = min(non_dlg, key=lambda k: abs(cum[k - 1] - want))
+        cut_indices.append(best_idx)
+
+    if len(cut_indices) < 4:
+        return text
+
+    out = list(paras[:lead_idx])
+    for sec_no, start_i in enumerate(cut_indices, 1):
+        end_i = cut_indices[sec_no] if sec_no < len(cut_indices) else len(body)
+        out.append(str(sec_no))
+        out.extend(body[start_i:end_i])
+    return "\n\n".join(out)
+
+
 def format_zhihu_story(text, *, max_para_len=72, trigger_para_len=85):
     """知乎体终稿标准化主入口（确定性、严格幂等、不掩盖元内容故障）。"""
     if not text or not str(text).strip():
@@ -349,6 +482,7 @@ def format_zhihu_story(text, *, max_para_len=72, trigger_para_len=85):
         return raw
     formatted = strip_structural_labels(raw)
     formatted = normalize_chapter_headings(formatted)
+    formatted = _merge_broken_single_newlines(formatted)
     formatted = convert_to_corner_quotes(formatted)
     formatted = trim_excess_em_dashes(formatted, max_outside=3)
     formatted = split_zhihu_paragraphs(

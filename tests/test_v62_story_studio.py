@@ -80,10 +80,10 @@ class ConfigAndLength(unittest.TestCase):
                               ("写一篇3000字的故事，前135字要有悬念", (2400, 3600))):
             self.assertEqual(explicit_bounds(title), result)
         policy = resolve_studio_length_policy("温情故事")
-        self.assertEqual(policy["target"], (4500, 6200))
+        self.assertEqual(policy["target"], (4500, 7500))
         self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"],
                           policy["min_chapters"], policy["target_chapters"]),
-                         (3400, 2600, 7800, 4, 7))
+                         (3000, 2600, 15000, 4, 7))
         self.assertTrue(resolve_studio_length_policy("最多1200字")["short_form"])
         self.assertIsNone(resolve_studio_length_policy("至少8000字")["ceiling"])
         for title, size, valid in (("4000-5000字", 4000, True), ("4000-5000字", 5001, False),
@@ -171,7 +171,7 @@ class CraftAndPrivacy(unittest.TestCase):
         self.assertTrue(check("", "题")["hard_issues"])
         self.assertTrue(check("甲" * 2599, "题")["hard_issues"])
         self.assertFalse(check("甲" * 2600, "题")["hard_issues"])
-        self.assertEqual(len(check("甲" * 3399, "题")["soft_issues"]), 2)
+        self.assertEqual(len(check("甲" * 2999, "题")["soft_issues"]), 2)
         self.assertTrue(check("写作计划：先安排人物冲突。\n" + STORY, "题")["hard_issues"])
         walls = "\n".join(["甲" * 200] * 3)
         self.assertTrue(check(walls, "最多1000字")["soft_issues"])

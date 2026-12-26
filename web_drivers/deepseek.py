@@ -242,20 +242,150 @@ class DeepSeekDriver(WebLLMDriver):
         log.info("web_drivers: prompt 已写入（%d 字符）", len(prompt))
         return self
 
+    def _check_page_error_notice(self, page=None):
+        """Inspect visible DeepSeek toast/alert notices for explicit rejections."""
+        target = page if page is not None else self._page
+        if target is None:
+            return
+        js = (
+            "() => {"
+            "  const visible = e => !!(e && (e.offsetWidth || e.offsetHeight) &&"
+            "      getComputedStyle(e).visibility !== 'hidden');"
+            "  const nodes = [...document.querySelectorAll("
+            "      '.ds-toast,.ds-toast__content,.ds-toast-container,[role=alert]')];"
+            "  return nodes.filter(visible)"
+            "      .map(e => (e.innerText || '').trim().slice(0, 300))"
+            "      .filter(Boolean).join('\\n');"
+            "}"
+        )
+        from web_drivers.browser_pool import safe_evaluate
+        notice = safe_evaluate(target, js)
+        if not isinstance(notice, str) or not notice.strip():
+            return
+        from web_drivers.browser_pool import (
+            WebAccountRestricted,
+            WebModelUnavailable,
+            WebRateLimited,
+            WebVerificationRequired,
+        )
+        from web_drivers.account_status import remember_status
+        if re.search(r"由于违规次数过多|账户已被停用|账号已被?停用|账号已被?封禁|已被?禁言", notice):
+            msg = "DeepSeek 页面提示账号受限或已停用，请到官网查看说明，或先在设置中切换其他模型"
+            remember_status("DeepSeek", "restricted", msg)
+            raise WebAccountRestricted(msg)
+        if re.search(r"请求过于频繁|操作过于频繁|请求频率过高|并发请求过多|发送消息的频率过快", notice):
+            msg = "DeepSeek 页面提示请求过于频繁，已自动停止发送以保护账号，请稍后再试"
+            remember_status("DeepSeek", "rate_limited", msg)
+            raise WebRateLimited(msg)
+        if re.search(r"请完成(?:安全|人机)验证|请求验证失败|人机验证失败|(?:需要|触发)人机验证|人机验证(?!成功|通过|已完成)", notice):
+            msg = "DeepSeek 页面提示需要完成人机/安全验证，已自动停止发送，请手动打开官网完成验证后再试"
+            remember_status("DeepSeek", "challenge", msg)
+            raise WebVerificationRequired(msg)
+        if re.search(r"服务器繁忙|服务器暂时不可用|当前聊天的人有点多|输入的信息过长|消息数量达到上限", notice):
+            if "过长" in notice:
+                raise WebModelUnavailable("DeepSeek 页面提示输入内容过长，未能提交")
+            if "上限" in notice:
+                raise WebModelUnavailable("DeepSeek 页面提示当前会话消息数已达上限")
+            raise WebModelUnavailable("DeepSeek 页面提示服务器繁忙或暂时不可用，已停止等待")
+
+    def _read_composer_text(self, page=None):
+        """Return current composer text when DOM is available, or None if unreadable."""
+        target = page if page is not None else self._page
+        if target is None:
+            return None
+        js = (
+            "(sels) => {"
+            "  for (const s of sels) {"
+            "    const el = document.querySelector(s);"
+            "    if (el) return String(el.value ?? el.innerText ?? '');"
+            "  }"
+            "  return null;"
+            "}"
+        )
+        from web_drivers.browser_pool import safe_evaluate
+        val = safe_evaluate(target, js, list(_INPUT_SELECTORS))
+        return val if isinstance(val, str) else None
+
+    def _confirm_sent(self, initial_draft, page=None):
+        """Verify within 10s that DeepSeek accepted the submission; avoid duplicate sends."""
+        from web_drivers.browser_pool import WebPromptNotConfirmed, _check_cancel
+        page = page if page is not None else self._page_instance()
+        observer = getattr(self, "_auth_observer", None)
+        started = time.monotonic()
+        deadline = started + 10.0
+        clicked_fallback = False
+
+        while time.monotonic() < deadline:
+            _check_cancel()
+            self._raise_if_logged_out(page)
+            if observer is not None:
+                observer.raise_if_generation_failed()
+            self._check_page_error_notice(page)
+
+            # Confirmed by network activity (in-flight or completed PoW / completion request)
+            if observer is not None and observer.has_submitted_request():
+                return
+            # Confirmed by generation control or new message
+            if self._stop_button_present():
+                return
+            probe = self._read_probe()
+            if isinstance(probe, dict) and (probe.get("main") or int(probe.get("think_len") or 0) > 0):
+                return
+            # Confirmed by composer cleared
+            current = self._read_composer_text(page)
+            if current is not None and not current.strip():
+                return
+
+            # Only try clicking the send button when WEB_ALLOW_AUTOMATIC_RESEND is
+            # explicitly enabled AND zero request has been dispatched in this turn.
+            if (self._auto_resend_enabled()
+                    and not clicked_fallback
+                    and time.monotonic() - started >= 3.0
+                    and current is not None
+                    and current.strip() == initial_draft.strip()
+                    and not (observer is not None and observer.has_submitted_request())):
+                clicked_fallback = True
+                sel, _ = self._probe_selectors(_SEND_SELECTORS, attr="tagName")
+                if sel:
+                    try:
+                        page.locator(sel).click(timeout=3000)
+                        log.info("web_drivers: Enter 后草稿仍未清空，已按配置补点一次发送按钮（%s）", sel)
+                    except Exception as exc:
+                        log.warning("web_drivers: 发送按钮补点失败：%s", type(exc).__name__)
+            try:
+                page.wait_for_timeout(250)
+            except Exception:
+                break
+
+        self._log_sanitized_timeout_diagnostics({"timeout_kind": "prompt_not_confirmed", "elapsed": time.monotonic() - started})
+        self._mark_session_broken()
+        raise WebPromptNotConfirmed(
+            "DeepSeek 未确认接收提示词（输入框草稿仍未提交），已停止发送以防重复提交"
+        )
+
     def send(self):
-        """发送：先给当前最后一条消息打锚点，再 Enter（兜底点发送按钮）。
+        """发送：先重置本轮观测并打锚点，再 Enter 提交并做有界提交确认。
 
         锚点必须在发送前打：改版后消息列表是虚拟列表，发送后 DOM 里会同时
         挂着上一轮回复，读取时靠锚点区分「本次新回复」与「旧回复」。
         """
         page = self._raise_if_logged_out()
+        observer = getattr(self, "_auth_observer", None)
+        if observer is not None and hasattr(observer, "reset_turn"):
+            observer.reset_turn()
         self._mark_reply_anchor()
+        draft_before = self._read_composer_text(page)
         # fill 已聚焦 textarea，Enter 即发送（DeepSeek 默认 Enter 发送）
         try:
             page.keyboard.press("Enter")
-            log.info("web_drivers: 已按 Enter 发送")
+            log.info("web_drivers: 已执行提交操作，等待网页确认")
+            if isinstance(draft_before, str) and draft_before.strip():
+                self._confirm_sent(draft_before, page=page)
             return self
         except Exception as exc:
+            from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
+            if isinstance(exc, (WebInteractionError, WorkflowCancelled)):
+                raise
             log.warning("web_drivers: Enter 发送失败：%s", exc)
             if not self._auto_resend_enabled():
                 from web_drivers.browser_pool import WebPromptNotConfirmed
@@ -268,15 +398,70 @@ class DeepSeekDriver(WebLLMDriver):
             try:
                 page.locator(sel).click()
                 log.info("web_drivers: 已点击发送按钮（%s）", sel)
+                if isinstance(draft_before, str) and draft_before.strip():
+                    self._confirm_sent(draft_before, page=page)
                 return self
             except Exception as exc:
+                from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
+                if isinstance(exc, (WebInteractionError, WorkflowCancelled)):
+                    raise
                 log.warning("web_drivers: 发送按钮点击失败：%s", exc)
         self._dump_page_state("发送失败（Enter 与按钮均不可用）")
         return self
 
+    def _log_sanitized_timeout_diagnostics(self, last_snapshot=None):
+        """Log redacted structured facts on timeout (no tokens, UUIDs, or content)."""
+        snap = last_snapshot or {}
+        page_kind = "unknown"
+        token_present = None
+        composer_visible = None
+        try:
+            page = self._page
+            if page is not None:
+                parsed = urlsplit(getattr(page, "url", "") or "")
+                path = (parsed.path or "").rstrip("/")
+                if parsed.netloc == "chat.deepseek.com":
+                    if path in ("/sign_in", "/sign-in", "/login"):
+                        page_kind = "sign_in"
+                    elif path == "/banned":
+                        page_kind = "banned"
+                    elif path == "" or path.startswith("/a/chat"):
+                        page_kind = "chat"
+                    else:
+                        page_kind = "other_deepseek"
+                from web_drivers.browser_pool import safe_evaluate
+                state = safe_evaluate(page, _LOGIN_STATE_JS)
+                if isinstance(state, dict):
+                    token_present = bool(state.get("ready")) or bool(self._auth_token())
+                    composer_visible = bool(state.get("ready"))
+        except Exception:
+            pass
+        observer = getattr(self, "_auth_observer", None)
+        turn = observer.turn_diagnostics() if (observer and hasattr(observer, "turn_diagnostics")) else {}
+        diag = {
+            "provider": "DeepSeek",
+            "timeout_kind": snap.get("timeout_kind") or "unknown",
+            "elapsed": round(float(snap.get("elapsed") or 0.0), 1),
+            "page_kind": page_kind,
+            "token_present": token_present,
+            "composer_visible": composer_visible,
+            "pow_seen": bool(turn.get("pow_seen")),
+            "completion_seen": bool(turn.get("completion_seen")),
+            "completion_http": turn.get("completion_http"),
+            "response_kind": turn.get("response_kind") or "",
+            "code": turn.get("code"),
+            "biz_code": turn.get("biz_code"),
+            "request_failed_path": turn.get("request_failed_path"),
+            "outcome": turn.get("outcome") or "",
+        }
+        log.warning("web_drivers: DeepSeek 脱敏诊断：%s", json.dumps(diag, ensure_ascii=False))
 
     def _generation_probe(self):
         self._raise_if_logged_out()
+        observer = getattr(self, "_auth_observer", None)
+        if observer is not None and hasattr(observer, "raise_if_generation_failed"):
+            observer.raise_if_generation_failed()
+        self._check_page_error_notice()
         probe = self._read_probe() or {}
         return {
             "text": probe.get("main") or "",
@@ -651,69 +836,62 @@ def _deepseek_login_state(page):
     return None
 
 
-def web_llm_logged_in():
-    """Check the actual chat UI; infrastructure failures are not a logout.
-
-    DeepSeek keeps its account token in localStorage. Tracking cookies and a
-    stable URL alone do not establish login. A navigation timeout can occur
-    after the chat is usable, so inspect the page before rejecting the check.
-    """
+def _check_deepseek_in_context(context):
+    """Inspect DeepSeek login readiness inside an existing browser context."""
     from web_drivers.browser_pool import (
-        _browser_lock, create_browser, live_browsers, profile_in_use,
-        WebLoginCheckError, WebLoginRequired, WebAccountRestricted,
-        WebRateLimited, WorkflowCancelled,
+        WebAccountRestricted,
+        WebLoginCheckError,
+        WebLoginRequired,
+        WebRateLimited,
+        WebVerificationRequired,
+        WorkflowCancelled,
+        _check_cancel,
     )
     from web_drivers.account_status import remember_status
-    if profile_in_use() or live_browsers() > 0:
-        remember_status("DeepSeek", "busy")
-        raise WebLoginCheckError("浏览器正在使用中，请在当前任务结束后检查")
+
     check_status = None
+    page = context.new_page()
     try:
-        with _browser_lock:
-            with create_browser(headless=True) as browser:
-                page = browser.context.new_page()
-                from web_drivers.deepseek_auth import DeepSeekAuthObserver
-                auth = DeepSeekAuthObserver(page)
-                try:
-                    from playwright.sync_api import TimeoutError as NavigationTimeout
-                    try:
-                        page.goto("https://chat.deepseek.com",
-                                  wait_until="domcontentloaded", timeout=20000)
-                    except NavigationTimeout:
-                        log.info("DeepSeek 导航等待超时，继续检查已渲染的聊天界面")
-                    deadline = time.monotonic() + 8
-                    while time.monotonic() < deadline:
-                        try:
-                            auth.raise_if_rejected()
-                        except WebRateLimited:
-                            check_status = "rate_limited"
-                            raise
-                        except WebAccountRestricted:
-                            check_status = "restricted"
-                            raise
-                        except WebLoginRequired:
-                            check_status = "logged_out"
-                            remember_status("DeepSeek", "logged_out")
-                            return False
-                        if urlsplit(page.url).path.rstrip("/") == "/banned":
-                            check_status = "restricted"
-                            raise WebAccountRestricted(remember_status(
-                                "DeepSeek", "restricted")["message"])
-                        state = _deepseek_login_state(page)
-                        if state is not None:
-                            check_status = "ready" if state else "logged_out"
-                            remember_status("DeepSeek", check_status)
-                            return state
-                        page.wait_for_timeout(250)
-                    check_status = "unknown"
-                    remember_status("DeepSeek", "unknown")
-                    raise WebLoginCheckError(
-                        "DeepSeek 页面尚未就绪，可能正在加载或验证；请稍后重试检测")
-                finally:
-                    try:
-                        page.close()
-                    except Exception:
-                        pass
+        from web_drivers.deepseek_auth import DeepSeekAuthObserver
+        auth = DeepSeekAuthObserver(page)
+        from playwright.sync_api import TimeoutError as NavigationTimeout
+        try:
+            page.goto("https://chat.deepseek.com",
+                      wait_until="domcontentloaded", timeout=20000)
+        except NavigationTimeout:
+            log.info("DeepSeek 导航等待超时，继续检查已渲染的聊天界面")
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            _check_cancel()
+            try:
+                auth.raise_if_rejected()
+            except WebRateLimited:
+                check_status = "rate_limited"
+                raise
+            except WebVerificationRequired:
+                check_status = "challenge"
+                raise
+            except WebAccountRestricted:
+                check_status = "restricted"
+                raise
+            except WebLoginRequired:
+                check_status = "logged_out"
+                remember_status("DeepSeek", "logged_out")
+                return False
+            if urlsplit(page.url).path.rstrip("/") == "/banned":
+                check_status = "restricted"
+                raise WebAccountRestricted(remember_status(
+                    "DeepSeek", "restricted")["message"])
+            state = _deepseek_login_state(page)
+            if state is not None:
+                check_status = "ready" if state else "logged_out"
+                remember_status("DeepSeek", check_status)
+                return state
+            page.wait_for_timeout(250)
+        check_status = "unknown"
+        remember_status("DeepSeek", "unknown")
+        raise WebLoginCheckError(
+            "DeepSeek 页面尚未就绪，可能正在加载或验证；请稍后重试检测")
     except (WebLoginCheckError, WebAccountRestricted, WebRateLimited, WorkflowCancelled):
         raise
     except Exception as exc:
@@ -724,12 +902,54 @@ def web_llm_logged_in():
             "DeepSeek 登录检查暂不可用（浏览器或网络异常），请稍后重试；"
             "这不表示账号已退出登录") from exc
     finally:
+        try:
+            page.close()
+        except Exception:
+            pass
         if check_status is not None:
             try:
                 from core import route_metrics
                 route_metrics.record_login_check(provider="DeepSeek", status=check_status)
             except Exception:  # noqa: BLE001
                 pass
+
+
+def web_llm_logged_in_shared():
+    """Check DeepSeek login inside the task thread's shared browser (zero extra Edge launch)."""
+    from web_drivers.browser_pool import get_browser
+    browser = get_browser()
+    return _check_deepseek_in_context(browser.context)
+
+
+def web_llm_logged_in(use_shared_browser=False):
+    """Check the actual chat UI; infrastructure failures are not a logout.
+
+    DeepSeek keeps its account token in localStorage. Tracking cookies and a
+    stable URL alone do not establish login. A navigation timeout can occur
+    after the chat is usable, so inspect the page before rejecting the check.
+    """
+    if use_shared_browser:
+        return web_llm_logged_in_shared()
+    from web_drivers.browser_pool import (
+        _browser_lock, create_browser, live_browsers, profile_in_use,
+        WebLoginCheckError, WebAccountRestricted, WebRateLimited, WorkflowCancelled,
+    )
+    from web_drivers.account_status import remember_status
+    if profile_in_use() or live_browsers() > 0:
+        remember_status("DeepSeek", "busy")
+        raise WebLoginCheckError("浏览器正在使用中，请在当前任务结束后检查")
+    try:
+        with _browser_lock:
+            with create_browser(headless=True) as browser:
+                return _check_deepseek_in_context(browser.context)
+    except (WebLoginCheckError, WebAccountRestricted, WebRateLimited, WorkflowCancelled):
+        raise
+    except Exception as exc:
+        log.warning("DeepSeek 登录检查暂不可用：%s", type(exc).__name__)
+        remember_status("DeepSeek", "unknown")
+        raise WebLoginCheckError(
+            "DeepSeek 登录检查暂不可用（浏览器或网络异常），请稍后重试；"
+            "这不表示账号已退出登录") from exc
 
 
 def login_deepseek_web_flow(timeout=300):

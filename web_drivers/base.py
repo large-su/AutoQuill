@@ -338,7 +338,7 @@ class WebLLMDriver:
         """
         self._generation_poll = {
             "started_at": time.time(), "previous": "", "previous_thinking": 0, "stable": 0,
-            "stop_seen": False,
+            "stop_seen": False, "response_seen": False,
         }
         self._last_generation_status = None
 
@@ -435,6 +435,10 @@ class WebLLMDriver:
         active = bool(facts.get("generating"))
         done = bool(facts.get("done"))
         tracker["stop_seen"] = tracker["stop_seen"] or active
+        tracker["response_seen"] = (
+            tracker.get("response_seen", False)
+            or bool(text or thinking or active or done)
+        )
         progressed = (text != tracker["previous"]
                       or thinking != tracker["previous_thinking"])
         if progressed:
@@ -445,21 +449,52 @@ class WebLLMDriver:
             tracker["stable"] += 1
         facts.update(text=text, thinking_chars=thinking, generating=active, done=done)
         completed = self._generation_completed(facts, tracker)
+        elapsed = now - tracker["started_at"]
+        first_limit_raw = self.config.get("first_response_timeout")
+        if first_limit_raw is None:
+            first_limit = 75.0 if (limit >= 120 and float(self.config.get("poll_interval") or 0) > 0) else 0.0
+        else:
+            first_limit = float(first_limit_raw or 0.0)
+        no_first_response = (
+            not completed
+            and not text
+            and not thinking
+            and not active
+            and not done
+            and not tracker["stop_seen"]
+            and not tracker["response_seen"]
+            and first_limit > 0
+            and elapsed >= first_limit
+        )
+        timeout_kind = None
         if completed:
             state = "completed"
-        elif now - tracker["started_at"] >= limit:
+        elif no_first_response:
             state = "failed"
+            timeout_kind = "no_first_response"
+        elif elapsed >= limit:
+            state = "failed"
+            timeout_kind = "deadline"
         elif text:
             state = "generating"
         elif thinking or active:
             state = "thinking"
         else:
             state = "waiting"
+        err_msg = None
+        if state == "failed":
+            if timeout_kind == "no_first_response":
+                err_msg = (
+                    f"{getattr(self, 'provider_name', type(self).__name__)} "
+                    f"发送后 {int(elapsed)}s 内无响应（正文 0 字、思考 0 字符），已提前停止等待"
+                )
+            else:
+                err_msg = f"生成超时（{int(limit)}s）"
         snapshot = {
                 "state": state, "text": text, "thinking_chars": thinking,
-                "error": (f"生成超时（{int(limit)}s）" if state == "failed" else None),
+                "error": err_msg, "timeout_kind": timeout_kind,
                 "progressed": progressed, "at": now,
-                "elapsed": now - tracker["started_at"]}
+                "elapsed": elapsed}
         from web_drivers.browser_pool import publish_generation_activity
         snapshot["driver_id"] = id(self)
         snapshot["deadline"] = tracker["started_at"] + limit
@@ -616,6 +651,18 @@ class WebLLMDriver:
                 log.warning("%s 本轮响应中断，保留诊断内容并在原模型重试一次",
                             getattr(self, 'provider_name', type(self).__name__))
 
+    def _log_sanitized_timeout_diagnostics(self, last_snapshot=None):
+        """Emit a redacted structured diagnostic summary on generation timeout."""
+        snap = last_snapshot or {}
+        log.warning(
+            "web_drivers: 生成未完成诊断（脱敏）：provider=%s timeout_kind=%s elapsed=%.0fs text_len=%d thinking=%d",
+            getattr(self, "provider_name", type(self).__name__),
+            snap.get("timeout_kind") or "unknown",
+            float(snap.get("elapsed") or 0.0),
+            len(snap.get("text") or ""),
+            int(snap.get("thinking_chars") or 0),
+        )
+
     def _generate_once(self, prompt, reuse_session=True):
         """完整生成流程（生命周期固定，子类复用）。
 
@@ -654,8 +701,13 @@ class WebLLMDriver:
             self._refresh_session_id()
             completed = self.wait_complete(max_wait=self.config.get("max_wait"))
             if not completed:
+                from web_drivers.browser_pool import WebGenerationTimeout
+                last = self.active_generation_status() or {}
+                self._log_sanitized_timeout_diagnostics(last)
                 self._mark_session_broken()
-                raise RuntimeError("网页模型生成未在期限内完成，未采用部分回复")
+                raise WebGenerationTimeout(
+                    last.get("error") or "网页模型生成未在期限内完成，未采用部分回复"
+                )
             self._refresh_session_id()
             self._after_wait_before_read()
             return self.read_result()

@@ -371,9 +371,11 @@ class ConfiguredTextChatDriver(WebLLMDriver):
                 }""")
 
 
-def generic_logged_in(provider_name, _config):
+def generic_logged_in(provider_name, _config, use_shared_browser=False):
     """Central account status owns profile locking and strict login evidence."""
-    from web_drivers.account_status import logged_in
+    from web_drivers.account_status import logged_in, logged_in_shared
+    if use_shared_browser:
+        return logged_in_shared(provider_name)
     return logged_in(provider_name)
 
 

@@ -56,5 +56,6 @@ class QianwenDriver(ConfiguredTextChatDriver):
         return super().input(text)
 
 
-def web_llm_logged_in(): return generic_logged_in("Qianwen", WEB_DRIVERS["Qianwen"])
+def web_llm_logged_in(use_shared_browser=False):
+    return generic_logged_in("Qianwen", WEB_DRIVERS["Qianwen"], use_shared_browser=use_shared_browser)
 def login_web_flow(timeout=300): return generic_login("Qianwen", timeout)
