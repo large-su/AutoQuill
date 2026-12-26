@@ -51,15 +51,16 @@ _REL_MONTH_RE = re.compile(r"(\d+)\s*个?月前")
 _REL_YEAR_RE = re.compile(r"(\d+)\s*年前")
 _TITLE_GOSSIP_RE = re.compile(r"真的出轨了吗|怎么看待.{0,12}(?:出轨|离婚|塌房|回应)")
 _TITLE_QUOTE_RE = re.compile(r"有哪些.{0,16}(?:句子|文案|语录|摘抄)")
-_TITLE_SHORT_EVAL_RE = re.compile(r"^(?:如何|怎么)评价[\u4e00-\u9fff]{2,6}[？?]?$")
+_TITLE_SHORT_EVAL_RE = re.compile(r"^(?:如何|怎么|怎样)(?:理性|客观|正确|看待并)?评价[\u4e00-\u9fff]{2,6}[？?]?$")
 
 _DEFAULT_TOPIC_STORY_TAGS = (
     "故事", "短篇故事", "原创故事", "知乎故事", "盐选故事", "知乎盐选", "睡前故事",
     "情感故事", "职场故事", "悬疑故事", "恐怖故事", "鬼故事", "灵异故事", "民俗故事",
     "脑洞故事", "治愈故事", "科幻故事", "小说", "短篇小说", "网络小说", "小说创作", "言情",
     "言情小说", "古言", "现言", "幻言", "古代言情", "现代言情", "奇幻小说", "推理小说", "悬疑小说", "同人",
-    "爽文", "甜文", "虐文", "沙雕文", "沙雕小说", "脑洞文", "大女主", "追妻火葬场", "先婚后爱", "破镜重圆",
-    "替身", "白月光", "宫斗", "宅斗", "重生", "穿越", "系统文", "修仙", "规则怪谈",
+    "爽文", "甜文", "甜宠文", "虐文", "沙雕文", "沙雕小说", "脑洞文", "现言脑洞", "古言脑洞",
+    "大女主", "大女主文", "追妻火葬场", "先婚后爱", "破镜重圆", "双男主", "双男主文",
+    "替身", "白月光", "宫斗", "宫斗文", "宅斗", "宅斗文", "重生", "重生文", "穿越", "系统文", "修仙", "规则怪谈",
     "都市传说", "脑洞", "逆袭", "打脸", "复仇", "大快人心", "逆风翻盘", "权谋", "古风", "志怪",
 )
 _DEFAULT_TOPIC_EXCLUDED_TAGS = (
@@ -935,13 +936,15 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
                             likes_gate_enabled: bool = True,
                             unknown_likes_policy: str = "drop",
                             story_filter_enabled: bool = True,
+                            require_story_tag: bool = False,
                             topics=None,
                             now: datetime.datetime | None = None) -> dict:
     """用问题页前几条可见回答实证「来这里的人是不是真看故事」。
 
     - 只要前几条可见回答里至少有 1 条通过「长度 + 年龄感知赞门槛 + 叙事故事判定」，
       该题即通过实证，并取其中最佳故事回答作为参考素材；
-    - 先检查官方标签，再独立验证每一条回答。
+    - 先检查官方标签，再独立验证每一条回答；当 `require_story_tag=True` 时，
+      仅放行 A 档明确故事标签（直接拒绝 B 档泛标签与无标签题）。
     """
     from core.topic_radar import is_narrative_story_reference
 
@@ -954,14 +957,22 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
         "topic_tier": tag_info["tier"], "tier": tag_info["tier"],
         "topics": tag_info["topics"], "topics_missing": tag_info["topics_missing"],
     }
+    tag_reject_reason = ""
     if tag_info["tier"] == "excluded":
+        tag_reject_reason = tag_info["reason"] or "excluded_tag"
+    elif require_story_tag and tag_info["tier"] != "story":
+        if tag_info["topics_missing"]:
+            tag_reject_reason = "missing_story_tag"
+        else:
+            tag_reject_reason = "broad_tag:" + tag_info["topics"][0]
+    if tag_reject_reason:
         answers_list = []
     else:
         answers_list = [a for a in (raw_answers or []) if isinstance(a, dict)]
     if not answers_list:
         return {
             **topic_meta, "verified": False,
-            "reject_reason": tag_info["reason"] or "no_visible_answers",
+            "reject_reason": tag_reject_reason or "no_visible_answers",
             "likes_rejected": 0, "narrative_rejected": 0,
             "short_rejected": 0, "inspected_count": 0,
         }

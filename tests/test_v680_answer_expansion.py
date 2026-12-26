@@ -325,10 +325,14 @@ class OfflineAnswerDomTest(unittest.TestCase):
         self.assertNotIn("绝对不能泄漏到正文的评论区文案", prim["answer"])
 
     def test_v681_logged_in_header_topic_pills_and_ad_exclusion(self):
-        # 登录态新版页头：即使存在空占位旧标签也会回落新版，并严格限定在问题标题前的主页头区域
+        # 登录态新版页头：顶部吸顶条 HEADER.LeanAppHeaderBar[role=banner] 藏着 h1[0] 且排在话题胶囊之前，
+        # 脚本必须跳过吸顶条 h1[0] 并锚定 .QuestionPage 内的主标题 h1[1]；同时空旧占位回落新版并排除无关区域。
         self.page.set_content("""
           <base href="https://www.zhihu.com/question/479596676">
-          <header class="AppHeader"><div class="Tag"><a class="TopicLink" href="//www.zhihu.com/topic/101">脑洞文</a></div></header>
+          <header class="LeanAppHeaderBar css-mv40fo" role="banner">
+            <div class="PageHeader"><h1 class="css-1bojrlv">有没有平平淡淡细水长流的古言小说？</h1></div>
+            <div class="Tag"><a class="TopicLink" href="//www.zhihu.com/topic/101">脑洞文</a></div>
+          </header>
           <nav><div class="Tag"><a class="TopicLink" href="//www.zhihu.com/topic/102">爽文</a></div></nav>
           <main class="App-main">
             <div class="QuestionPage">
@@ -344,7 +348,7 @@ class OfflineAnswerDomTest(unittest.TestCase):
               </div>
               <div class="QuestionAnswers-answers">
                 <div class="ContentItem AnswerItem" data-answer-id="801">
-                  <div class="RichContent"><div class="RichContent-inner">正文内容<div class="Tag"><a class="TopicLink" href="//www.zhihu.com/topic/999">明星</a></div></div></div>
+                  <div class="RichContent"><div class="RichContent-inner"><h1>回答内标题</h1>正文内容<div class="Tag"><a class="TopicLink" href="//www.zhihu.com/topic/999">明星</a></div></div></div>
                 </div>
               </div>
               <div class="RelatedQuestions"><div class="Tag"><a class="TopicLink" href="//www.zhihu.com/topic/666">悬疑</a></div></div>
@@ -357,6 +361,57 @@ class OfflineAnswerDomTest(unittest.TestCase):
             res = self.page.evaluate(script, 3) if script == _VISIBLE_ANSWERS_JS else self.page.evaluate(script)
             self.assertEqual(res["title"], "有没有平平淡淡细水长流的古言小说？")
             self.assertEqual(res["topics"], ["故事", "言情", "古言"])
+
+    def test_v682_actions_hot_comment_modifier_keeps_votes_and_overlay_expand(self):
+        # 登录态真机 638495499：操作栏同时挂 ContentItem-actions--hasHotComment，
+        # 不得把里面的 VoteButton（赞同 1.8 万）、评论数与「展开」按钮当成评论区排掉；
+        # 同时带 aria-label="发布于..." 的编辑时间优先读原始发布时间。
+        self.page.set_content("""
+          <base href="https://www.zhihu.com/question/638495499">
+          <script>
+            window.clicks = [];
+            document.addEventListener("click", e => {
+              const btn = e.target.closest("button");
+              if (!btn) return;
+              window.clicks.push(btn.id || btn.innerText.trim());
+              if (btn.id === "overlay-hot") {
+                btn.closest(".RichContent").classList.remove("is-collapsed");
+                btn.remove();
+              }
+            });
+          </script>
+          <main class="App-main"><div class="QuestionPage">
+            <div class="css-1esd2rv">
+              <div class="Tag"><span class="Tag-content"><a class="TopicLink" href="//www.zhihu.com/topic/1">双男主文</a></span></div>
+              <h1 class="css-16ekafs">求双男主文推荐。?</h1>
+            </div>
+            <div class="ContentItem AnswerItem" data-answer-id="63801">
+              <div class="ContentItem-time" aria-label="编辑于2026-12-25 23:03"><a aria-label="发布于2026-12-20 13:04" href="/question/638495499/answer/63801">编辑于2026-12-25 23:03</a></div>
+              <div class="RichContent KiurgCTCIJz2O3kQkipx is-collapsed RichContent--unescapable RichContent--hasHotComment">
+                <div class="RichContent-inner">这是带热评的万字热门故事正文。</div>
+                <div class="ContentItem-actions ContentItem-actions--hasHotComment gFmfpxXxmCOR0sWGQKB4">
+                  <button class="Button VoteButton" id="vote-hot" type="button">赞同 1.8 万</button>
+                  <button class="Button ContentItem-action" type="button">269 条评论</button>
+                  <button class="css-mwt3lq" id="overlay-hot" type="button" aria-label="展开" data-content-toggle-placement="overlay">展开</button>
+                </div>
+              </div>
+            </div>
+            <div class="ContentItem AnswerItem" data-answer-id="63802">
+              <div class="ContentItem-time" aria-label="发布于北京">发布于 2026-12-21</div>
+              <div class="RichContent"><div class="RichContent-inner">第二篇带非时间发布地点的回答正文。</div></div>
+            </div>
+          </div></main>""")
+        vis = self.page.evaluate(_VISIBLE_ANSWERS_JS, 3)
+        self.assertEqual(vis["topics"], ["双男主文"])
+        self.assertEqual(self.page.evaluate("clicks"), ["overlay-hot"])
+        self.assertEqual(len(vis["answers"]), 2)
+        row = vis["answers"][0]
+        self.assertEqual(row["expand_state"], "expanded")
+        self.assertEqual(row["footer"]["likes"], 18000)
+        self.assertEqual(row["footer"]["comments"], 269)
+        self.assertEqual(row["footer"]["publish_time"], "2026-12-20 13:04")
+        # 非时间戳 aria-label（如「发布于北京」）必须忽略并回退读取可见日期
+        self.assertEqual(vis["answers"][1]["footer"]["publish_time"], "2026-12-21")
 
     def test_v681_logged_in_overlay_expand_and_inline_linkcard_and_icon_retract(self):
         # 1) 登录态 2026 DOM：.RichContent.is-collapsed 内，.ContentItem-actions 里挂载 data-content-toggle-placement="overlay" 的「展开」按钮

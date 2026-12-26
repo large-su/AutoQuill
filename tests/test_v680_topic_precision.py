@@ -44,9 +44,10 @@ class TopicTagClassificationTest(unittest.TestCase):
         self.assertEqual(broad["tier"], "broad")
         self.assertTrue(broad["topics_missing"])
 
-        excluded = topic_selector.classify_question_topics([], title="如何评价黄渤？")
-        self.assertEqual(excluded["tier"], "excluded")
-        self.assertTrue(excluded["reason"].startswith("excluded_title:"))
+        for title in ("如何评价黄渤？", "如何理性评价许晴？", "怎么客观评价张三？"):
+            excluded = topic_selector.classify_question_topics([], title=title)
+            self.assertEqual(excluded["tier"], "excluded", title)
+            self.assertTrue(excluded["reason"].startswith("excluded_title:"))
 
     def test_full_config_and_missing_tag_guards(self):
         for tag in settings.TOPIC_STORY_TAGS:
@@ -160,6 +161,105 @@ class TopicVerificationPrecisionTest(unittest.TestCase):
         )
         self.assertFalse(non_story["verified"])
         self.assertIn("not_story", non_story["reject_reason"])
+
+    def test_v682_require_story_tag_rejects_broad_and_missing_tags_for_auto_and_relay(self):
+        # 1) B 档泛标签（如时间管理/早起）即便正文是高赞长叙事也被严格拒绝
+        broad_res = topic_selector.verify_question_answers(
+            {"title": "如何高效利用早起后时间？", "topics": ["时间管理", "早起"]},
+            [{"answer": _story_text(), "footer": {"likes": 1190}}],
+            min_answer_length=100, min_ref_chars=500, min_likes=200,
+            require_story_tag=True,
+        )
+        self.assertFalse(broad_res["verified"])
+        self.assertEqual(broad_res["topic_tier"], "broad")
+        self.assertEqual(broad_res["reject_reason"], "broad_tag:时间管理")
+
+        # 2) 未抓到官方标签（topics=[]）同样严格拒绝，杜绝无标签非故事题混入
+        missing_res = topic_selector.verify_question_answers(
+            {"title": "如何高效利用早起后时间？", "topics": []},
+            [{"answer": _story_text(), "footer": {"likes": 1190}}],
+            min_answer_length=100, min_ref_chars=500, min_likes=200,
+            require_story_tag=True,
+        )
+        self.assertFalse(missing_res["verified"])
+        self.assertEqual(missing_res["reject_reason"], "missing_story_tag")
+
+        # 3) A 档明确故事标签（含新增实测标签 大女主文 / 重生文 / 双男主文）正常通过
+        for tag in ("故事", "古言", "大女主文", "重生文", "双男主文"):
+            ok_res = topic_selector.verify_question_answers(
+                {"title": "有没有女主很清醒的文？", "topics": [tag]},
+                [{"answer": _story_text(), "footer": {"likes": 1200}}],
+                min_answer_length=100, min_ref_chars=500, min_likes=200,
+                require_story_tag=True,
+            )
+            self.assertTrue(ok_res["verified"], (tag, ok_res))
+            self.assertEqual(ok_res["topic_tier"], "story")
+
+        # 4) 默认配置 TOPIC_REQUIRE_STORY_TAG=True 在人工接力（auto_recommend=True）与全自动链路均生效
+        self.assertTrue(settings.TOPIC_REQUIRE_STORY_TAG)
+        for auto_rec in (True, False):
+            wf = ZhihuWorkflow(auto_recommend=auto_rec)
+            cands = [
+                {"qid": "91", "href": "https://www.zhihu.com/question/91",
+                 "title": "如何高效利用早起后时间？", "source": "author_pool"},
+                {"qid": "92", "href": "https://www.zhihu.com/question/92",
+                 "title": "有没有平平淡淡细水长流的古言小说？", "source": "radar",
+                 "daily_pv": 8500, "daily_new_answers": 1},
+            ]
+            extracted = [
+                {"q": cands[0], "can_answer": True, "title": cands[0]["title"],
+                 "topics": ["时间管理", "早起"],
+                 "answers": [{"answer": _story_text("清晨闹钟响起"), "footer": {"likes": 9999, "author_url": "https://www.zhihu.com/people/not-story/answers"}}]},
+                {"q": cands[1], "can_answer": True, "title": cands[1]["title"],
+                 "topics": ["故事", "古言"],
+                 "answers": [{"answer": _story_text("江南细雨"), "footer": {"likes": 1926, "author_url": "https://www.zhihu.com/people/story-ok/answers"}}]},
+            ]
+            with tempfile.TemporaryDirectory() as tmp:
+                with mock.patch.object(topic_selector, "_decisions_path", lambda: pathlib.Path(tmp) / "d.jsonl"), \
+                        mock.patch.object(topic_selector, "_authors_path", lambda: pathlib.Path(tmp) / "a.json"), \
+                        mock.patch.object(topic_ledger, "_ledger_path", lambda: pathlib.Path(tmp) / "l.jsonl"), \
+                        mock.patch.object(wf, "_select_batch", return_value=cands), \
+                        mock.patch.object(wf, "_extract_batch_parallel", return_value=extracted), \
+                        mock.patch.object(topic_selector, "record_verified_story_author") as rec_author:
+                    title, _ans, _footer, url, _rej = wf._extract_auto_parallel(mock.Mock(), set())
+            self.assertEqual(title, "有没有平平淡淡细水长流的古言小说？")
+            self.assertEqual(url, "https://www.zhihu.com/question/92")
+            self.assertEqual(wf.last_topic_meta["q_topic_tier"], "story")
+            rec_author.assert_called_once()
+            self.assertIn("story-ok", rec_author.call_args.args[0])
+
+        # 5) 即使 ENABLE_STORY_FILTER=False，只要 TOPIC_REQUIRE_STORY_TAG=True 仍拒绝泛标签/无标签题
+        wf_nofilter = ZhihuWorkflow(auto_recommend=False)
+        cands_nf = [{"qid": "93", "href": "https://www.zhihu.com/question/93",
+                     "title": "如何高效利用早起后时间？", "source": "author_pool"}]
+        extracted_nf = [{"q": cands_nf[0], "can_answer": True, "title": cands_nf[0]["title"],
+                         "topics": ["时间管理"],
+                         "answers": [{"answer": _story_text("早起"), "footer": {"likes": 9999}}]}]
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(topic_selector, "_decisions_path", lambda: pathlib.Path(tmp) / "d.jsonl"), \
+                    mock.patch.object(topic_ledger, "_ledger_path", lambda: pathlib.Path(tmp) / "l.jsonl"), \
+                    mock.patch("config.story.ENABLE_STORY_FILTER", False), \
+                    mock.patch.object(wf_nofilter, "_select_batch", return_value=cands_nf), \
+                    mock.patch.object(wf_nofilter, "_extract_batch_parallel", return_value=extracted_nf):
+                out_nf = wf_nofilter._extract_auto_parallel(mock.Mock(), set())
+        self.assertIsNone(out_nf[0])
+
+        # 6) 纯净模式 extract_content_clean 自动选题同样严格拦截非 A 档题，不进入最高赞兜底
+        wf_clean = ZhihuWorkflow()
+        b_clean = mock.Mock()
+        b_clean.page.url = "https://www.zhihu.com/question/94"
+        b_clean.check_answerable.return_value = (True, "")
+        b_clean.get_primary_answer.return_value = {
+            "title": "如何高效利用早起后时间？", "topics": ["时间管理", "早起"],
+            "answer": _story_text("早起"), "footer": {"likes": 9999},
+        }
+        with mock.patch.object(wf_clean, "_browser", return_value=b_clean), \
+                mock.patch.object(wf_clean, "select_topic_clean", return_value="https://www.zhihu.com/question/94"), \
+                mock.patch("config.story.QUESTION_SELECT_MODE", "manual"), \
+                mock.patch("config.story.QUESTION_SOURCE", "recommend"), \
+                mock.patch("config.story.MAX_TOPIC_RETRY", 1):
+            with self.assertRaisesRegex(RuntimeError, "标签被拒 2 次"):
+                wf_clean.extract_content_clean()
 
 
 class TierRankingTest(unittest.TestCase):

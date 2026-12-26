@@ -240,7 +240,7 @@ class ZhihuWorkflowV61Test(unittest.TestCase):
                 return True, ""
 
             def get_primary_answer(self, min_length=1):
-                return {"title": "题目", "answer": "长回答。" * 200,
+                return {"title": "题目", "topics": ["故事"], "answer": "长回答。" * 200,
                         "footer": {"likes": 300}}
 
         scan = mock.Mock(side_effect=AssertionError("不应扫描推荐页"))

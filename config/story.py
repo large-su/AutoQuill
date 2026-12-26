@@ -19,7 +19,7 @@ __all__ = [
     "TOPIC_AUTHOR_RECALL_ENABLE", "TOPIC_AUTHOR_SEEDS",
     "TOPIC_AUTHOR_CACHE_TTL_SECONDS", "TOPIC_AUTHOR_SCAN_PER_REFRESH",
     "TOPIC_SIMILARITY_NEAR_DUP", "TOPIC_SIMILARITY_TIE_BAND",
-    "TOPIC_STORY_TAGS", "TOPIC_EXCLUDED_TAGS",
+    "TOPIC_STORY_TAGS", "TOPIC_EXCLUDED_TAGS", "TOPIC_REQUIRE_STORY_TAG",
     "STORY_STUDIO_ENABLE", "STORY_STUDIO_HYBRID_API_AUX",
     "STORY_STUDIO_MAX_POLISH_ROUNDS", "STORY_STUDIO_DEADLINE_SECONDS",
     "STORY_STUDIO_MAX_WEB_SENDS", "STORY_QUALITY_GATE_ENABLE",
@@ -116,10 +116,13 @@ TOPIC_STORY_TAGS = (
     "情感故事", "职场故事", "悬疑故事", "恐怖故事", "鬼故事", "灵异故事", "民俗故事",
     "脑洞故事", "治愈故事", "科幻故事", "小说", "短篇小说", "网络小说", "小说创作", "言情",
     "言情小说", "古言", "现言", "幻言", "古代言情", "现代言情", "奇幻小说", "推理小说", "悬疑小说", "同人",
-    "爽文", "甜文", "虐文", "沙雕文", "沙雕小说", "脑洞文", "大女主", "追妻火葬场", "先婚后爱", "破镜重圆",
-    "替身", "白月光", "宫斗", "宅斗", "重生", "穿越", "系统文", "修仙", "规则怪谈",
+    "爽文", "甜文", "甜宠文", "虐文", "沙雕文", "沙雕小说", "脑洞文", "现言脑洞", "古言脑洞",
+    "大女主", "大女主文", "追妻火葬场", "先婚后爱", "破镜重圆", "双男主", "双男主文",
+    "替身", "白月光", "宫斗", "宫斗文", "宅斗", "宅斗文", "重生", "重生文", "穿越", "系统文", "修仙", "规则怪谈",
     "都市传说", "脑洞", "逆袭", "打脸", "复仇", "大快人心", "逆风翻盘", "权谋", "古风", "志怪",
 )
+# v6.8.2：人工接力与自动全链路统一严格限定 A 档明确故事标签（拒绝 B 档泛标签与无官方标签题）。
+TOPIC_REQUIRE_STORY_TAG = True
 TOPIC_EXCLUDED_TAGS = (
     "娱乐圈", "明星", "演员", "歌手", "网红", "综艺", "电影", "电视剧", "动漫", "八卦",
     "绯闻", "娱乐", "影视", "影视演员", "社会新闻", "时政", "国际政治", "财经", "股票", "基金",

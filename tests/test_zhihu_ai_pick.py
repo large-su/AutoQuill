@@ -40,10 +40,10 @@ class ZhihuAutoSelectSingleTest(unittest.TestCase):
         def extract(_browser, selected):
             self.assertEqual([card["href"] for card in selected], [cards[0]["href"], cards[1]["href"]])
             return [
-                dict(q=selected[0], title=selected[0]["title"],
+                dict(q=selected[0], title=selected[0]["title"], topics=["悬疑故事"],
                      answers=[{"answer": _story_ref("悬疑旧案"), "footer": {"likes": 220, "publish_time": "2024-01-01"}}],
                      can_answer=True),
-                dict(q=selected[1], title=selected[1]["title"],
+                dict(q=selected[1], title=selected[1]["title"], topics=["古言"],
                      answers=[{"answer": _story_ref("古代翻盘"), "footer": {"likes": 860, "publish_time": "2026-12-20"}}],
                      can_answer=True),
             ]

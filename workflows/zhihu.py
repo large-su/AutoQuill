@@ -744,6 +744,9 @@ class ZhihuWorkflow(WorkflowBase):
                 candidate_logs.append(base_log)
                 continue
 
+            require_story_tag = bool(
+                getattr(story_config, "TOPIC_REQUIRE_STORY_TAG", True)
+            )
             ver = topic_selector.verify_question_answers(
                 q,
                 raw_answers,
@@ -753,6 +756,7 @@ class ZhihuWorkflow(WorkflowBase):
                 likes_gate_enabled=ENABLE_MATERIAL_LIKES_GATE,
                 unknown_likes_policy=MATERIAL_UNKNOWN_LIKES_POLICY,
                 story_filter_enabled=ENABLE_STORY_FILTER,
+                require_story_tag=require_story_tag,
             )
             # 通过时记录实际入选回答；被拒时保留首条预览的诊断信息。
             evidence = ver.get("verification") or next((a for a in raw_answers if isinstance(a, dict)), {})
@@ -1153,15 +1157,21 @@ class ZhihuWorkflow(WorkflowBase):
         非空且未尝试过时直接打开提取，失败后再走原有纯净选题重试循环。
         默认 None，完全兼容旧无参调用。
         """
+        from config import story as story_config
         from config.story import (CLEAN_MIN_LIKES_FLOOR,
                                   MATERIAL_MIN_LIKES, MAX_TOPIC_RETRY,
-                                  MIN_ANSWER_LENGTH)
+                                  MIN_ANSWER_LENGTH, QUESTION_SOURCE)
         from applications.zhihu_story.browser_adapter import (
             normalize_question_url)
+        from core import topic_selector
 
         base_likes = int(MATERIAL_MIN_LIKES)
         floor_likes = min(int(CLEAN_MIN_LIKES_FLOOR), base_likes)
         min_len = int(MIN_ANSWER_LENGTH)
+        require_story_tag = bool(
+            (self.auto_recommend or QUESTION_SOURCE != "custom")
+            and getattr(story_config, "TOPIC_REQUIRE_STORY_TAG", True)
+        )
         log.info("=" * 50)
         log.info(f"步骤 2：纯净模式提取（长度 ≥ {min_len}；初始点赞 ≥ "
                  f"{base_likes}，逐轮放宽至 ≥ {floor_likes}）")
@@ -1169,6 +1179,7 @@ class ZhihuWorkflow(WorkflowBase):
 
         browser = self._browser()
         attempted = set()
+        tag_reject_count = 0
         length_reject_count = 0
         likes_reject_count = 0
         best_candidate = None   # 兜底：整轮所见「长度达标」的最高赞首答
@@ -1226,6 +1237,18 @@ class ZhihuWorkflow(WorkflowBase):
             final_url = normalize_question_url(browser.page.url) or url
             likes = footer.get("likes")
 
+            # ⓪ 严格 A 档官方故事标签门禁（在记录兜底候选之前拦截，杜绝非故事题混入兜底）
+            if require_story_tag:
+                tag_info = topic_selector.classify_question_topics(
+                    (data or {}).get("topics"), title=title)
+                if tag_info["tier"] != "story":
+                    tag_reject_count += 1
+                    why = tag_info["reason"] or (
+                        "missing_story_tag" if tag_info["topics_missing"]
+                        else f"broad_tag:{tag_info['topics'][0]}")
+                    log.warning(f"  纯净模式：非 A 档故事标签（{why}），重新选题")
+                    continue
+
             # ① 最短回答长度底线（先判长度，再判点赞）
             if len(answer) < min_len:
                 length_reject_count += 1
@@ -1268,8 +1291,8 @@ class ZhihuWorkflow(WorkflowBase):
 
         raise RuntimeError(
             f"纯净模式提取失败：重试 {MAX_TOPIC_RETRY + 1} 次未取得合格首答"
-            f"（长度被拒 {length_reject_count} 次、点赞被拒 "
-            f"{likes_reject_count} 次，最短回答要求 {min_len} 字）")
+            f"（标签被拒 {tag_reject_count} 次、长度被拒 {length_reject_count} 次、"
+            f"点赞被拒 {likes_reject_count} 次，最短回答要求 {min_len} 字）")
 
     # ============================================================
     # 步骤4：发布到知乎（DOM）
@@ -1489,6 +1512,9 @@ class ZhihuWorkflow(WorkflowBase):
                     if not (r["can_answer"] and title):
                         log.warning("    ✗ 不可回答或提取失败，跳过")
                         continue
+                    require_story_tag = bool(
+                        getattr(story_config, "TOPIC_REQUIRE_STORY_TAG", True)
+                    )
                     ver = topic_selector.verify_question_answers(
                         q,
                         raw_answers,
@@ -1498,6 +1524,7 @@ class ZhihuWorkflow(WorkflowBase):
                         likes_gate_enabled=ENABLE_MATERIAL_LIKES_GATE,
                         unknown_likes_policy=MATERIAL_UNKNOWN_LIKES_POLICY,
                         story_filter_enabled=ENABLE_STORY_FILTER,
+                        require_story_tag=require_story_tag,
                     )
                     if not ver["verified"]:
                         log.info(f"    ✗ 回答实证未过：{ver.get('reject_reason')}，跳过素材")

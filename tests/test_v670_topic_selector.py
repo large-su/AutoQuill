@@ -312,8 +312,10 @@ class AuthorPoolAndEndToEndWorkflowTest(unittest.TestCase):
             ]
             extracted = [
                 {"q": cands[0], "can_answer": True, "title": cands[0]["title"],
+                 "topics": ["小说"],
                  "answers": [{"answer": _booklist_text(), "footer": {"likes": 9000, "publish_time": "2026-12-20"}}]},
                 {"q": cands[1], "can_answer": True, "title": cands[1]["title"],
+                 "topics": ["恐怖故事"],
                  "answers": [{"answer": _story_text("窗外雨点敲在铁皮上"),
                               "footer": {"likes": 650, "publish_time": "2026-12-22",
                                          "author_url": "https://www.zhihu.com/people/horror-pro/answers"}}]},

@@ -190,9 +190,9 @@ def story_markdown_to_html(text):
 # 三个入口共用回答边界和点击白名单。首答就绪轮询与后续读取共用本页点击记录。
 _ANSWER_SCOPE_JS = r"""
   const roots = '.QuestionAnswer-content, .AnswerItem';
-  // 排除评论/弹窗/推荐/广告区；仅豁免知乎热评修饰符 .RichContent.RichContent--hasHotComment，
-  // 绝不豁免 data-ad / role="dialog" / CommentItem 等硬排除节点。
-  const outside = '[class*="comment" i]:not(.RichContent.RichContent--hasHotComment), ' +
+  // 排除评论/弹窗/推荐/广告区；仅豁免知乎热评修饰符 .RichContent--hasHotComment 与
+  // .ContentItem-actions--hasHotComment，绝不豁免 data-ad / role="dialog" / CommentItem 等硬排除节点。
+  const outside = '[class*="comment" i]:not(.RichContent.RichContent--hasHotComment):not(.ContentItem-actions.ContentItem-actions--hasHotComment), ' +
     '[class*="reply" i], [class*="replies" i], ' +
     'dialog, [role="dialog"], [class*="modal" i], [class*="dialog" i], ' +
     '[class*="recommend" i], .Ad, .Ads, .AdCard, [data-ad], [class*="advert" i], .Banner, .Promo';
@@ -269,6 +269,12 @@ _ANSWER_SCOPE_JS = r"""
     if (clicks.has(scope)) return clicks.get(scope);
     if (clicks.has(key)) return clicks.get(key);
     const timeEl = scope.querySelector('.ContentItem-time');
+    const pubLabelRe = /^发布于\s*(?:\d|刚刚|昨天|前天)/;
+    const pubLabel = [
+      timeEl?.getAttribute('aria-label') || '',
+      timeEl?.querySelector('a[aria-label]')?.getAttribute('aria-label') || '',
+    ].map(s => s.trim()).find(s => pubLabelRe.test(s)) || '';
+    const timeRaw = pubLabel || (timeEl?.textContent || '');
     const author = scope.querySelector('.AuthorInfo a[href*="/people/"], a.UserLink-link[href*="/people/"]') ||
       scope.querySelector('a[href*="/people/"]:not(.RichContent a)');
     const path = author?.getAttribute('href')?.match(/(\/people\/[^/?#]+)/);
@@ -276,7 +282,7 @@ _ANSWER_SCOPE_JS = r"""
     return {
       ...signals(scope), id, key, length: readBodyText(bodyOf(scope)).length,
       was_collapsed: !!rich?.matches('.is-collapsed, [aria-expanded="false"]'),
-      publish_time: timeEl?.textContent.trim().replace(/^发布于/, '').trim() || '',
+      publish_time: timeRaw.trim().replace(/^发布于/, '').trim() || '',
       answer_url: answerLink(scope)?.href || location.href,
       author_url: path ? 'https://www.zhihu.com' + path[1] + '/answers' : '',
       author_name: (author?.textContent || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim().slice(0, 40),
@@ -366,7 +372,10 @@ _EXPAND_FIRST_COLLAPSED_JS = r"""
 _READ_ANSWERS_JS = r"""
   const findNodes = (root, selector) => Array.from(root.querySelectorAll(selector));
 """ + _ANSWER_SCOPE_JS + r"""
-  const h1 = document.querySelector('h1.QuestionHeader-title, h1');
+  // 跳过顶部吸顶条 HEADER.LeanAppHeaderBar[role="banner"] 里的隐藏/吸顶 h1，精确定位主问题标题 h1。
+  const skipH1 = roots + ', .QuestionAnswers-answers, .RichContent, header:not(.QuestionHeader), [role="banner"], nav, footer';
+  const h1 = Array.from(document.querySelectorAll('h1.QuestionHeader-title, .QuestionPage h1, main h1, h1'))
+    .find(el => !el.closest(skipH1)) || document.querySelector('h1');
   const title = h1?.textContent.trim() || '';
   const legacyPills = Array.from(document.querySelectorAll(
     '.QuestionHeader-topics .TopicLink, .QuestionHeader-topics a[href*="/topic/"], .QuestionHeader-tags .Tag'));

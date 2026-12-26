@@ -2712,28 +2712,29 @@
       ],
       "writing_code_id": "00ab7c850851684ca9ca023ea3ab7b3333ccd659722b29675e7167ae6dbf5af8",
       "provenance": "git-tag",
-      "interval_end": "2026-12-26T05:48:43+00:00"
+      "interval_end": "2026-12-26T13:48:44+08:00"
     },
     {
       "version": "6.8.1",
       "tag": "v6.8.1",
-      "commit": null,
-      "source_commit": null,
+      "commit": "17a098aa02dc1fb7cccfc27955b0c9f9f20fcd78",
+      "source_commit": "17a098aa02dc1fb7cccfc27955b0c9f9f20fcd78",
       "parent": "95d4f13c7fefeaa262bd7f31206a3883f44df1ae",
       "date": "2026-12-26",
-      "released_at": "2026-12-26T05:48:43+00:00",
-      "release_time_source": "build-time-estimate",
+      "released_at": "2026-12-26T13:48:44+08:00",
+      "release_time_source": "git-commit",
       "summary": "v6.8.1: 修复人工接力写草稿误报、知乎登录态热评读空与标签失效，并加固剪贴板与发布确认防护",
       "summaries": [
         "v6.8.1: 修复人工接力写草稿误报、知乎登录态热评读空与标签失效，并加固剪贴板与发布确认防护"
       ],
-      "changed_file_count": 12,
+      "changed_file_count": 13,
       "changed_files": [
         "CHANGELOG.md",
         "README.md",
         "applications/zhihu_story/browser_utils.py",
         "applications/zhihu_story/browser_write.py",
         "config/story.py",
+        "core/evolution_history.json",
         "core/prompt_relay.py",
         "core/topic_selector.py",
         "core/version.py",
@@ -2748,6 +2749,46 @@
         "core/topic_selector.py"
       ],
       "writing_code_id": "e1bd77f0feae5f65fd665ebee5011d06cbc9194f3d7e537a6f8abddf762eba4f",
+      "provenance": "git-tag",
+      "interval_end": "2026-12-26T08:59:01+00:00"
+    },
+    {
+      "version": "6.8.2",
+      "tag": "v6.8.2",
+      "commit": null,
+      "source_commit": null,
+      "parent": "17a098aa02dc1fb7cccfc27955b0c9f9f20fcd78",
+      "date": "2026-12-26",
+      "released_at": "2026-12-26T08:59:01+00:00",
+      "release_time_source": "build-time-estimate",
+      "summary": "v6.8.2: 修复登录态吸顶双标题与热评操作栏 DOM 误杀，并统一收严为仅接受 A 档明确故事标签",
+      "summaries": [
+        "v6.8.2: 修复登录态吸顶双标题与热评操作栏 DOM 误杀，并统一收严为仅接受 A 档明确故事标签"
+      ],
+      "changed_file_count": 15,
+      "changed_files": [
+        "CHANGELOG.md",
+        "README.md",
+        "applications/zhihu_story/browser_utils.py",
+        "config/story.py",
+        "core/topic_selector.py",
+        "core/version.py",
+        "installer/AutoQuill.iss",
+        "tests/test_originality.py",
+        "tests/test_v61_pipeline_reliability.py",
+        "tests/test_v62_topic_radar.py",
+        "tests/test_v670_topic_selector.py",
+        "tests/test_v680_answer_expansion.py",
+        "tests/test_v680_topic_precision.py",
+        "tests/test_zhihu_ai_pick.py",
+        "workflows/zhihu.py"
+      ],
+      "change_kind": "mixed",
+      "writing_files_changed": [
+        "config/story.py",
+        "core/topic_selector.py"
+      ],
+      "writing_code_id": "d642adb95ac13e4f943e1595f66d6d947813f200ac5360a425fd348c56274c0f",
       "provenance": "working-tree",
       "pending": true,
       "interval_end": null

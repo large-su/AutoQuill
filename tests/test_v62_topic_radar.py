@@ -554,9 +554,11 @@ class WorkflowRadarV62Test(unittest.TestCase):
         aphorism_q = self._radar_candidate(2, "悬疑故事二", 95)
         results = [
             {"q": narrative_q, "title": narrative_q["title"],
+             "topics": ["悬疑故事"],
              "can_answer": True,
              "answer": _narrative_answer(), "footer": {"likes": 10}},
             {"q": aphorism_q, "title": aphorism_q["title"],
+             "topics": ["悬疑故事"],
              "can_answer": True,
              "answer": _aphorism_dump_answer(), "footer": {"likes": 9999}},
         ]
@@ -574,9 +576,9 @@ class WorkflowRadarV62Test(unittest.TestCase):
         q1 = self._radar_candidate(1, "悬疑故事一", 70)
         q2 = self._radar_candidate(2, "悬疑故事二", 95)
         results = [
-            {"q": q1, "title": q1["title"], "can_answer": True,
+            {"q": q1, "title": q1["title"], "topics": ["悬疑故事"], "can_answer": True,
              "answer": _book_list_answer(), "footer": {"likes": 10}},
-            {"q": q2, "title": q2["title"], "can_answer": True,
+            {"q": q2, "title": q2["title"], "topics": ["悬疑故事"], "can_answer": True,
              "answer": _aphorism_dump_answer(), "footer": {"likes": 9999}},
         ]
         out, _attempted = self._run_extract([q1, q2], results)
@@ -587,9 +589,9 @@ class WorkflowRadarV62Test(unittest.TestCase):
         q1 = {"title": "故事A", "href": "https://www.zhihu.com/question/1", "score": 1}
         q2 = {"title": "故事B", "href": "https://www.zhihu.com/question/2", "score": 2}
         results = [
-            {"q": q1, "title": "故事A", "can_answer": True,
+            {"q": q1, "title": "故事A", "topics": ["故事"], "can_answer": True,
              "answer": "短参考" * 30, "footer": {"likes": 10}},
-            {"q": q2, "title": "故事B", "can_answer": True,
+            {"q": q2, "title": "故事B", "topics": ["故事"], "can_answer": True,
              "answer": "短参考" * 30, "footer": {"likes": 80}},
         ]
         out, _attempted = self._run_extract(

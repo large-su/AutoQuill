@@ -5,6 +5,24 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.8.2 — 2026-12-26
+
+### Fixed
+
+- **修复知乎登录态顶部吸顶导航栏双 `<h1>` 导致官方话题标签仍全空（`applications/zhihu_story/browser_utils.py`）**：
+  - 知乎 2026 登录态页面在 `HEADER.LeanAppHeaderBar[role="banner"]` 中存在吸顶 `h1[0]` 且 DOM 顺序排在话题胶囊之前，导致原有 `h1` 选择器命中吸顶条而使 `inModernHeader` 全部落空；现显式跳过顶部吸顶条、导航、页脚及回答正文内 `h1`，精准锚定 `.QuestionPage` 主标题 `h1`，恢复登录态问题页官方话题胶囊 100% 正常读取。
+- **修复热评操作栏修饰符 `ContentItem-actions--hasHotComment` 误杀万赞故事点赞与展开按钮（`applications/zhihu_story/browser_utils.py`）**：
+  - `outside` 选择器补充精确豁免 `.ContentItem-actions.ContentItem-actions--hasHotComment`（仍严格保留 `data-ad`、`role="dialog"`、`Modal` 与独立评论区硬排除），恢复热门带热评故事题的 `.VoteButton`（如 `赞同 1.8 万`）、评论数与登录态底栏「展开」按钮识别，不再把高赞真故事题误判为 `low_likes:likes_unknown` 淘汰；
+  - 回答发布时间提取优先校验 `.ContentItem-time` 及其链接上满足 `/^发布于\s*(?:\d|刚刚|昨天|前天)/` 的原始发布时间戳 `aria-label`（忽略「发布于北京」等非时间标签及父级「编辑于」标签），无匹配时回落可见文本。
+
+### Changed
+
+- **人工接力与全自动撰写统一严格限定 A 档明确故事标签（`config/story.py`、`core/topic_selector.py`、`workflows/zhihu.py`）**：
+  - 新增默认开启配置 `TOPIC_REQUIRE_STORY_TAG = True`，`verify_question_answers()` 新增 `require_story_tag` 开关并在并行自动选题（`_extract_auto_parallel`）、批量素材采集（`collect_materials_batch`）及纯净模式非自选源（`extract_content_clean`）统一强制生效（独立于 `ENABLE_STORY_FILTER` 与 `QUESTION_SELECT_MODE`，且在记录兜底候选与作者反向采集前拦截）；
+  - B 档泛标签（如 `时间管理`、`早起`）与未读到官方标签的题目均直接拒绝（分别记 `broad_tag:<标签>` / `missing_story_tag`），彻底杜绝非故事干货、经验贴或人物评价题混入人工接力任务队列或自动撰写；
+  - 补充实机高频明确故事标签（`大女主文`、`重生文`、`双男主`、`双男主文`、`宅斗文`、`宫斗文`、`甜宠文`、`现言脑洞`、`古言脑洞`），并将无标签兜底评价正则扩展覆盖 `如何理性/客观评价XX`。
+- 补齐登录态吸顶双 `h1`、`ContentItem-actions--hasHotComment` 万赞读取、发布时间 `aria-label` 校验及全路径 A 档故事标签硬门禁回归测试（`tests/test_v680_answer_expansion.py`、`tests/test_v680_topic_precision.py`），并同步更新历史合成夹具的模拟话题标签。
+
 ## v6.8.1 — 2026-12-26
 
 ### Fixed

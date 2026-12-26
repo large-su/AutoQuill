@@ -301,6 +301,7 @@ class TestCleanExtract(unittest.TestCase):
         b.check_answerable = lambda: (True, "")
         b.get_primary_answer = lambda min_length=1: {
             "title": "测试问题",
+            "topics": ["故事"],
             "answer": _REF_TEXT,
             "footer": {"likes": likes},
         }
@@ -324,6 +325,7 @@ class TestCleanExtract(unittest.TestCase):
         b = self._fake_browser(999)
         b.get_primary_answer = lambda min_length=1: {
             "title": "太离谱的题",
+            "topics": ["故事"],
             "answer": "太短了。",
             "footer": {"likes": 999},
         }
@@ -383,6 +385,7 @@ class TestCleanExtract(unittest.TestCase):
         b.check_answerable = lambda: (True, "")
         b.get_primary_answer = lambda min_length=1: {
             "title": "题",
+            "topics": ["故事"],
             "answer": _REF_TEXT,
             "footer": {"likes": next(seq)},
         }
