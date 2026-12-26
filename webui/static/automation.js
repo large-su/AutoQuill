@@ -58,7 +58,7 @@ const AUTO_STATUS_COLOR = {
 // 编号 + 中文标签表达。形状按「动作性质」归类，新增单次任务按性质挑形状即可：
 //   菱形 = 回复 / 对话类 · 圆形 = 检查 / 巡检类 · 方形 = 生成 / 写入类 · 三角 = 对外发布类
 const SA_SHAPE = { reply_comment: "diamond", checkin: "circle",
-                   feedback_refresh: "circle" };
+                   feedback_refresh: "circle", prepare_relay: "square" };
 const SA_ROLE = [
   ["diamond", "回复 / 对话类"],
   ["circle", "检查 / 巡检类"],
@@ -67,7 +67,8 @@ const SA_ROLE = [
 ];
 const SA_STAGE_CHAR = { 1: "\u2460", 2: "\u2461", 3: "\u2462", 4: "\u2463" };
 const SA_STAGE_TEXT = { reply_comment: "先回复", checkin: "后检查",
-                        feedback_refresh: "每日内容快照" };
+                        feedback_refresh: "每日内容快照",
+                        prepare_relay: "人工接力备料" };
 
 function saShapeOf(t) { return SA_SHAPE[t] || "circle"; }
 function saColorOf(s) { return AUTO_STATUS_COLOR[s] || "#818cf8"; }
@@ -517,7 +518,9 @@ function renderAutoSingleAxis() {
     const mMin = autoMinutes(j.planned_at);
     const left = mMin >= 0 ? Math.max(1.5, Math.min(98.5, mMin / 1440 * 100)) : 50;
     const when = mMin >= 0 ? autoClock(j.planned_at) : "未排班";
-    const stage = j.type === "feedback_refresh" ? "↻" : (SA_STAGE_CHAR[j.stage] || (i + 1));
+    const stage = j.type === "feedback_refresh"
+      ? "↻"
+      : (j.type === "prepare_relay" ? "⚡" : (SA_STAGE_CHAR[j.stage] || (i + 1)));
     const title = j.label + " · " + saStatusText(j.status) + " · " + when
       + (j.note ? " · " + j.note : "");
     html += '<div class="tl-lane"><div class="tl-lane-label">' + esc(j.label)
@@ -746,7 +749,8 @@ function renderAutoTaskConfig() {
       html += "<div class=\"auto-task-ctl\">每天 <b>1</b> 次"
         + "　<span class=\"auto-hint\">（本身只有一次，无需设置次数与间隔）</span></div>";
     } else {
-      html += "<div class=\"auto-task-ctl\">每日 <input type=\"number\" data-role=\"cap\" min=\"0\" max=\"99\" value=\""
+      const maxCap = t === "prepare_relay" ? 3 : 99;
+      html += "<div class=\"auto-task-ctl\">每日 <input type=\"number\" data-role=\"cap\" min=\"0\" max=\"" + maxCap + "\" value=\""
         + (cfg.daily_cap || 0) + "\"> " + esc(m.unit);
       if (showGap) {
         html += "　最小间隔 <input type=\"number\" data-role=\"gap\" min=\"5\" max=\"720\" step=\"5\" value=\""

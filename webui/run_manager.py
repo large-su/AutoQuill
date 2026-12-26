@@ -144,9 +144,17 @@ class TaskRunner:
     def start(self, spec: _RunSpec, *, checkin_context=None, event=None):
         """Accept one run and return its handle for internal callers."""
         from core.llm_route import current_route
-        with self._lock:
+        from webui.browser_tasks import _ADMISSION_LOCK, busy_message
+        from web_drivers.browser_pool import profile_in_use
+        # 接力准入也会调用 status()。统一先取准入锁，再取运行器锁，直到线程启动。
+        with _ADMISSION_LOCK, self._lock:
             if self._thread and self._thread.is_alive():
                 raise HTTPException(409, "已有任务在运行")
+            busy = busy_message()
+            if busy:
+                raise HTTPException(409, busy)
+            if profile_in_use():
+                raise HTTPException(409, "浏览器正被其它任务占用，请稍后再试")
             self._run_seq += 1
             frozen_route = current_route()
             control = {

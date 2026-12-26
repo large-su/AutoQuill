@@ -19,6 +19,7 @@ __all__ = [
     "TOPIC_AUTHOR_RECALL_ENABLE", "TOPIC_AUTHOR_SEEDS",
     "TOPIC_AUTHOR_CACHE_TTL_SECONDS", "TOPIC_AUTHOR_SCAN_PER_REFRESH",
     "TOPIC_SIMILARITY_NEAR_DUP", "TOPIC_SIMILARITY_TIE_BAND",
+    "TOPIC_STORY_TAGS", "TOPIC_EXCLUDED_TAGS",
     "STORY_STUDIO_ENABLE", "STORY_STUDIO_HYBRID_API_AUX",
     "STORY_STUDIO_MAX_POLISH_ROUNDS", "STORY_STUDIO_DEADLINE_SECONDS",
     "STORY_STUDIO_MAX_WEB_SENDS", "STORY_QUALITY_GATE_ENABLE",
@@ -110,6 +111,22 @@ TOPIC_AUTHOR_CACHE_TTL_SECONDS = 21600
 TOPIC_AUTHOR_SCAN_PER_REFRESH = 2
 TOPIC_SIMILARITY_NEAR_DUP = 0.45
 TOPIC_SIMILARITY_TIE_BAND = 0.20
+TOPIC_STORY_TAGS = (
+    "故事", "短篇故事", "原创故事", "知乎故事", "盐选故事", "知乎盐选", "睡前故事",
+    "情感故事", "职场故事", "悬疑故事", "恐怖故事", "鬼故事", "灵异故事", "民俗故事",
+    "脑洞故事", "治愈故事", "科幻故事", "小说", "短篇小说", "网络小说", "言情",
+    "言情小说", "古言", "现言", "幻言", "奇幻小说", "推理小说", "悬疑小说", "同人",
+    "爽文", "甜文", "虐文", "沙雕文", "大女主", "追妻火葬场", "先婚后爱", "破镜重圆",
+    "替身", "白月光", "宫斗", "宅斗", "重生", "穿越", "系统文", "修仙", "规则怪谈",
+    "都市传说", "脑洞", "逆袭", "打脸", "复仇", "大快人心", "逆风翻盘", "权谋", "古风", "志怪",
+)
+TOPIC_EXCLUDED_TAGS = (
+    "娱乐圈", "明星", "演员", "歌手", "网红", "综艺", "电影", "电视剧", "动漫", "八卦",
+    "绯闻", "娱乐", "影视", "影视演员", "社会新闻", "时政", "国际政治", "财经", "股票", "基金",
+    "房地产", "数码", "手机", "电脑", "编程", "程序员", "人工智能", "游戏", "游戏攻略", "体育",
+    "足球", "篮球", "医学", "法律", "教育", "高考", "考研", "句子", "文案", "摘抄", "语录",
+    "壁纸", "头像", "表情包", "购物", "测评", "美食", "旅游", "历史人物",
+)
 
 STORY_STUDIO_ENABLE = True
 # 双路由严格隔离（v6.6）：网页模式与 API 模式完全分立，禁止隐式混用或静默降级。

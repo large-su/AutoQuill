@@ -1,5 +1,5 @@
 # ============================================================
-# core/topic_selector.py — 第一性原理选题决策引擎（v6.7.0）
+# core/topic_selector.py — 选题决策引擎（v6.8.0）
 #
 # 将原 8 层标题黑白名单 / 赛道权重 / 多重冷却 / 双重终选收束为
 # 三个正交原语（纯本地计算，0 额外 Web LLM 发送，0 模型 API 调用）：
@@ -7,8 +7,8 @@
 #   1. recall()  多源召回（热题雷达 + 创作中心推荐页 + 故事作者反向召回）
 #                仅排除：已答/草稿/不可答、have_answer、显式短篇幅微题
 #   2. verify()  回答实证（检查同一问题页前几条可见回答是否为真实高互动故事，
-#                年龄感知互动门槛取代随重试降标，零标题关键词猜词）
-#   3. select()  统一机会排序 + 单一本地字符 n-gram 去重 + 透明探索配额
+#                官方标签优先，缺失时仅拦截明确的八卦和摘抄题）
+#   3. select()  全局近重复过滤 → 故事标签优先 → 同层机会排序与探索配额
 #                + 决策遥测（topic_decisions.jsonl）
 # ============================================================
 
@@ -49,6 +49,26 @@ _REL_DAY_RE = re.compile(r"(\d+)\s*天前")
 _REL_WEEK_RE = re.compile(r"(\d+)\s*周前")
 _REL_MONTH_RE = re.compile(r"(\d+)\s*个?月前")
 _REL_YEAR_RE = re.compile(r"(\d+)\s*年前")
+_TITLE_GOSSIP_RE = re.compile(r"真的出轨了吗|怎么看待.{0,12}(?:出轨|离婚|塌房|回应)")
+_TITLE_QUOTE_RE = re.compile(r"有哪些.{0,16}(?:句子|文案|语录|摘抄)")
+_TITLE_SHORT_EVAL_RE = re.compile(r"^(?:如何|怎么)评价[\u4e00-\u9fff]{2,6}[？?]?$")
+
+_DEFAULT_TOPIC_STORY_TAGS = (
+    "故事", "短篇故事", "原创故事", "知乎故事", "盐选故事", "知乎盐选", "睡前故事",
+    "情感故事", "职场故事", "悬疑故事", "恐怖故事", "鬼故事", "灵异故事", "民俗故事",
+    "脑洞故事", "治愈故事", "科幻故事", "小说", "短篇小说", "网络小说", "言情",
+    "言情小说", "古言", "现言", "幻言", "奇幻小说", "推理小说", "悬疑小说", "同人",
+    "爽文", "甜文", "虐文", "沙雕文", "大女主", "追妻火葬场", "先婚后爱", "破镜重圆",
+    "替身", "白月光", "宫斗", "宅斗", "重生", "穿越", "系统文", "修仙", "规则怪谈",
+    "都市传说", "脑洞", "逆袭", "打脸", "复仇", "大快人心", "逆风翻盘", "权谋", "古风", "志怪",
+)
+_DEFAULT_TOPIC_EXCLUDED_TAGS = (
+    "娱乐圈", "明星", "演员", "歌手", "网红", "综艺", "电影", "电视剧", "动漫", "八卦",
+    "绯闻", "娱乐", "影视", "影视演员", "社会新闻", "时政", "国际政治", "财经", "股票", "基金",
+    "房地产", "数码", "手机", "电脑", "编程", "程序员", "人工智能", "游戏", "游戏攻略", "体育",
+    "足球", "篮球", "医学", "法律", "教育", "高考", "考研", "句子", "文案", "摘抄", "语录",
+    "壁纸", "头像", "表情包", "购物", "测评", "美食", "旅游", "历史人物",
+)
 
 
 def clear_caches():
@@ -62,6 +82,39 @@ def _story_cfg(name, default):
         return getattr(story_config, name, default)
     except Exception:
         return default
+
+
+def _normalized_topic_list(topics) -> list[str]:
+    """清除标签中的空白和零宽字符，按页面顺序去重。"""
+    values = [topics] if isinstance(topics, str) else (topics or ())
+    tags = (re.sub(r"[\s\u200b-\u200d\ufeff]+", "", str(raw or "")) for raw in values)
+    return list(dict.fromkeys(tag for tag in tags if tag))
+
+
+def classify_question_topics(topics, title="") -> dict:
+    """官方标签按整词判定。仅在页面没有标签时启用标题兜底。"""
+    normalized = _normalized_topic_list(topics)[:12]
+    story_tags = set(_normalized_topic_list(_story_cfg("TOPIC_STORY_TAGS", _DEFAULT_TOPIC_STORY_TAGS)))
+    excluded_tags = set(_normalized_topic_list(_story_cfg("TOPIC_EXCLUDED_TAGS", _DEFAULT_TOPIC_EXCLUDED_TAGS)))
+    matched_story = [tag for tag in normalized if tag in story_tags]
+    matched_excluded = [tag for tag in normalized if tag in excluded_tags]
+    tier, reason = "broad", ""
+    if matched_story:
+        tier = "story"
+    elif matched_excluded:
+        tier, reason = "excluded", "excluded_tag:" + matched_excluded[0]
+    elif not normalized:
+        clean_title = re.sub(r"[\s\u200b-\u200d\ufeff]+", "", str(title or ""))
+        if _TITLE_GOSSIP_RE.search(clean_title):
+            tier, reason = "excluded", "excluded_title:gossip"
+        elif _TITLE_QUOTE_RE.search(clean_title):
+            tier, reason = "excluded", "excluded_title:quote"
+        elif _TITLE_SHORT_EVAL_RE.match(clean_title) and not re.search(r"故事|小说|爽文", clean_title):
+            tier, reason = "excluded", "excluded_title:short_evaluation"
+    return {
+        "tier": tier, "reason": reason, "topics": normalized, "topics_missing": not normalized,
+        "matched_story": matched_story, "matched_excluded": matched_excluded,
+    }
 
 
 def _state_file(filename: str) -> pathlib.Path:
@@ -882,63 +935,78 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
                             likes_gate_enabled: bool = True,
                             unknown_likes_policy: str = "drop",
                             story_filter_enabled: bool = True,
+                            topics=None,
                             now: datetime.datetime | None = None) -> dict:
     """用问题页前几条可见回答实证「来这里的人是不是真看故事」。
 
     - 只要前几条可见回答里至少有 1 条通过「长度 + 年龄感知赞门槛 + 叙事故事判定」，
       该题即通过实证，并取其中最佳故事回答作为参考素材；
-    - 全为书单/教程/观点短评时明确淘汰（无需标题黑名单）。
+    - 先检查官方标签，再独立验证每一条回答。
     """
     from core.topic_radar import is_narrative_story_reference
 
-    answers_list = [a for a in (raw_answers or []) if isinstance(a, dict)]
+    question = question if isinstance(question, dict) else {}
+    tag_info = classify_question_topics(
+        question.get("topics") if topics is None else topics,
+        title=question.get("title") or "",
+    )
+    topic_meta = {
+        "topic_tier": tag_info["tier"], "tier": tag_info["tier"],
+        "topics": tag_info["topics"], "topics_missing": tag_info["topics_missing"],
+    }
+    if tag_info["tier"] == "excluded":
+        answers_list = []
+    else:
+        answers_list = [a for a in (raw_answers or []) if isinstance(a, dict)]
     if not answers_list:
         return {
-            "verified": False,
-            "reject_reason": "no_visible_answers",
-            "likes_rejected": 0,
-            "narrative_rejected": 0,
-            "short_rejected": 0,
-            "inspected_count": 0,
+            **topic_meta, "verified": False,
+            "reject_reason": tag_info["reason"] or "no_visible_answers",
+            "likes_rejected": 0, "narrative_rejected": 0,
+            "short_rejected": 0, "inspected_count": 0,
         }
 
+    min_length = max(1, int(min_answer_length))
+    min_ref = max(1, int(min_ref_chars))
     qualified = []
     short_rejected = 0
     likes_rejected = 0
     narrative_rejected = 0
     last_narrative_reason = ""
     last_like_reason = ""
+    last_short_limit = min_length
 
     for ans_item in answers_list:
         text = str(ans_item.get("answer") or "").strip()
         footer = ans_item.get("footer") if isinstance(ans_item.get("footer"), dict) else {}
-        if len(text) < max(1, int(min_answer_length)):
+        paid_preview = (ans_item.get("is_paid_yanxuan") is True
+                        and ans_item.get("expand_state") == "paid_preview")
+        effective_min_length = min(min_length, 300) if paid_preview else min_length
+        effective_min_ref = min(min_ref, 300) if paid_preview else min_ref
+        if len(text) < effective_min_length:
             short_rejected += 1
+            last_short_limit = effective_min_length
             continue
 
         likes = footer.get("likes")
         age_days = parse_publish_age_days(footer.get("publish_time"), now=now)
         req_likes = age_aware_min_likes(min_likes, age_days)
 
-        if likes_gate_enabled:
-            if likes is None:
-                if str(unknown_likes_policy or "drop").lower() != "keep":
-                    likes_rejected += 1
-                    last_like_reason = "likes_unknown"
-                    continue
-            else:
-                likes_val = _valid_nonneg_float(likes)
-                if likes_val is None:
-                    likes_rejected += 1
-                    last_like_reason = "likes_invalid"
-                    continue
-                if likes_val < req_likes:
-                    likes_rejected += 1
-                    last_like_reason = f"likes:{int(likes_val)}<{req_likes}"
-                    continue
+        # 付费预览使用较短的参考文本，必须有已知点赞和叙事证据。
+        keep_unknown = not paid_preview and str(unknown_likes_policy or "drop").lower() == "keep"
+        if (paid_preview or likes_gate_enabled) and not (likes is None and keep_unknown):
+            likes_val = _valid_nonneg_float(likes)
+            if likes_val is None:
+                likes_rejected += 1
+                last_like_reason = "likes_unknown" if likes is None else "likes_invalid"
+                continue
+            if likes_val < req_likes:
+                likes_rejected += 1
+                last_like_reason = f"likes:{int(likes_val)}<{req_likes}"
+                continue
 
-        if story_filter_enabled:
-            ok_story, reason = is_narrative_story_reference(text, min_chars=min_ref_chars)
+        if paid_preview or story_filter_enabled:
+            ok_story, reason = is_narrative_story_reference(text, min_chars=effective_min_ref)
             if not ok_story:
                 narrative_rejected += 1
                 last_narrative_reason = reason
@@ -946,12 +1014,16 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
 
         ans_rank = compute_explore_score(likes, age_days, verified_story_count=1)
         qualified.append({
+            **topic_meta,
             "answer": text,
             "footer": footer,
             "likes": likes,
             "age_days": age_days,
             "required_likes": req_likes,
             "answer_rank": ans_rank,
+            "is_paid_yanxuan": ans_item.get("is_paid_yanxuan") is True,
+            "has_fiction_disclaimer": ans_item.get("has_fiction_disclaimer") is True,
+            "expand_state": str(ans_item.get("expand_state") or "unknown"),
         })
 
     if not qualified:
@@ -960,7 +1032,7 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
         elif likes_rejected > 0:
             reason = f"low_likes:{last_like_reason or 'below_gate'}"
         else:
-            reason = f"too_short:<{min_answer_length}"
+            reason = f"too_short:<{last_short_limit}"
         return {
             "verified": False,
             "reject_reason": reason,
@@ -968,6 +1040,7 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
             "narrative_rejected": narrative_rejected,
             "short_rejected": short_rejected,
             "inspected_count": len(answers_list),
+            **topic_meta,
         }
 
     # 选互动与新鲜度综合最佳的合格故事回答作为参考素材（无赞数据时按字数兜底）
@@ -993,6 +1066,7 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
         "narrative_rejected": narrative_rejected,
         "short_rejected": short_rejected,
         "qualified_answers": qualified,
+        **topic_meta,
         "verification": {
             "verified_story_count": len(qualified),
             "inspected_count": len(answers_list),
@@ -1002,6 +1076,10 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
             "required_likes": best_ans.get("required_likes"),
             "author_url": (best_ans.get("footer") or {}).get("author_url") or "",
             "author_name": (best_ans.get("footer") or {}).get("author_name") or "",
+            **topic_meta,
+            "is_paid_yanxuan": best_ans.get("is_paid_yanxuan", False),
+            "has_fiction_disclaimer": best_ans.get("has_fiction_disclaimer", False),
+            "expand_state": best_ans.get("expand_state", "unknown"),
         },
     }
 
@@ -1031,9 +1109,7 @@ def select_best_verified(verified_items: list[dict], *,
     corpus = [t for t in list(recent_texts or []) + list(batch_texts or []) if str(t or "").strip()]
     med_new = pool_median_new_answers(verified_items)
 
-    radar_pool = []
-    explore_pool = []
-
+    radar_count = 0
     for idx, item in enumerate(verified_items):
         q = item.get("q") or {}
         ver = item.get("verification") or {}
@@ -1069,15 +1145,25 @@ def select_best_verified(verified_items: list[dict], *,
             "similarity": sim,
             "near_duplicate": near_dup,
             "fingerprint": fp,
+            "topic_tier": (ver.get("topic_tier") or ver.get("tier") or item.get("topic_tier")
+                           or item.get("tier") or q.get("topic_tier") or q.get("tier") or "broad"),
         }
         if opp_s is not None:
-            radar_pool.append(item)
-        else:
-            explore_pool.append(item)
+            radar_count += 1
 
-    def _pick_from_pool(pool: list[dict], score_key: str) -> dict:
-        non_dup = [it for it in pool if not it["_selection"]["near_duplicate"]]
-        active = non_dup if non_dup else pool
+    # 两池统一去重，全部近重复时才放回。故事优先级先于探索配额。
+    fresh_items = [it for it in verified_items if not it["_selection"]["near_duplicate"]]
+    active_items = fresh_items or verified_items
+    story_items = [it for it in active_items
+                   if it["_selection"]["topic_tier"] == "story"]
+    if story_items:
+        active_items = story_items
+    radar_pool = [it for it in active_items
+                  if it["_selection"]["opportunity_s"] is not None]
+    explore_pool = [it for it in active_items
+                    if it["_selection"]["opportunity_s"] is None]
+
+    def _pick_from_pool(active: list[dict], score_key: str) -> dict:
         top_score = max(float(it["_selection"][score_key] or 0.0) for it in active)
         floor = top_score * max(0.0, 1.0 - max(0.0, min(0.5, tie_band)))
         contenders = [
@@ -1103,7 +1189,7 @@ def select_best_verified(verified_items: list[dict], *,
         mode = "exploit_radar"
     elif explore_pool and not radar_pool:
         winner = _pick_from_pool(explore_pool, "explore_score")
-        mode = "fallback_explore"
+        mode = "explore_source" if radar_count else "fallback_explore"
     else:
         history = list(decision_history or [])
         consecutive_radar = 0
@@ -1112,11 +1198,7 @@ def select_best_verified(verified_items: list[dict], *,
                 consecutive_radar += 1
             else:
                 break
-        all_radar_dup = all(it["_selection"]["near_duplicate"] for it in radar_pool)
-        has_fresh_explore = any(not it["_selection"]["near_duplicate"] for it in explore_pool)
-        due_explore = explore_every_n > 0 and consecutive_radar >= (explore_every_n - 1)
-        # 探索配额到期时仅当存在非重复探索候选（或雷达池本身也全近重复）才切探索，避免强选重复题
-        if (due_explore and (has_fresh_explore or all_radar_dup)) or (all_radar_dup and has_fresh_explore):
+        if explore_every_n > 0 and consecutive_radar >= (explore_every_n - 1):
             winner = _pick_from_pool(explore_pool, "explore_score")
             mode = "explore_source"
         else:
@@ -1127,12 +1209,13 @@ def select_best_verified(verified_items: list[dict], *,
     summary = {
         "decision_mode": mode,
         "verified_count": len(verified_items),
-        "radar_verified_count": len(radar_pool),
-        "explore_verified_count": len(explore_pool),
+        "radar_verified_count": radar_count,
+        "explore_verified_count": len(verified_items) - radar_count,
         "selected_opportunity_s": sel["opportunity_s"],
         "selected_explore_score": sel["explore_score"],
         "selected_similarity": sel["similarity"],
         "selected_near_duplicate": sel["near_duplicate"],
+        "selected_topic_tier": sel["topic_tier"],
     }
     return winner, summary
 
@@ -1147,8 +1230,8 @@ def rank_candidates_unified(candidates: list[dict], *,
     from core.topic_radar import is_narrative_story_reference
 
     items = [c for c in (candidates or []) if isinstance(c, dict)]
-    if len(items) <= 1:
-        return items
+    if not items:
+        return []
 
     wrapped = []
     for pos, cand in enumerate(items):
@@ -1163,7 +1246,15 @@ def rank_candidates_unified(candidates: list[dict], *,
         # 绝不把旧启发式 opportunity_score 冒充为新版实时 PV 机会分 opportunity_s：
         # 无真实 daily_pv 的候选统一归入探索池按真实点赞与新鲜度排序。
         existing_ver = cand.get("verification") if isinstance(cand.get("verification"), dict) else {}
-        ver_meta = {
+        tag_info = classify_question_topics(
+            q.get("topics") or existing_ver.get("topics"), q.get("title") or "",
+        )
+        if tag_info["tier"] == "excluded":
+            continue
+        tier = (existing_ver.get("topic_tier") or existing_ver.get("tier")
+                or cand.get("topic_tier") or cand.get("tier") or tag_info["tier"])
+        ver_meta = dict(existing_ver)
+        ver_meta.update({
             "verified_story_count": int(existing_ver.get("verified_story_count") or 1),
             "best_answer_likes": (
                 existing_ver.get("best_answer_likes")
@@ -1175,7 +1266,10 @@ def rank_candidates_unified(candidates: list[dict], *,
                 if existing_ver.get("best_answer_age_days") is not None
                 else age_days
             ),
-        }
+            "topic_tier": tier, "tier": tier,
+            "topics": existing_ver.get("topics", tag_info["topics"]),
+            "topics_missing": existing_ver.get("topics_missing", tag_info["topics_missing"]),
+        })
         wrapped.append({
             "q": q,
             "title": str(cand.get("title") or "").strip(),
@@ -1186,21 +1280,22 @@ def rank_candidates_unified(candidates: list[dict], *,
             "_orig_pos": pos,
         })
 
+    if len(wrapped) <= 1:
+        return [w["_orig_cand"] for w in wrapped]
+
     # 已验证候选直接排序；未验证的裸列表优先保留通过完整叙事体实证或长正文候选
-    already_verified = all(isinstance(c.get("verification"), dict) for c in items)
-    if already_verified:
-        remaining = list(wrapped)
-    else:
+    def _verified(w):
+        return isinstance(w["_orig_cand"].get("verification"), dict)
+
+    remaining = wrapped
+    if not all(map(_verified, wrapped)):
         min_ref = int(_story_cfg("TOPIC_RADAR_MIN_REF_CHARS", 1200) or 1200)
         narrative_only = [
             w for w in wrapped
-            if w["answer"] and is_narrative_story_reference(w["answer"], min_chars=min(min_ref, 300))[0]
+            if _verified(w) or (w["answer"] and is_narrative_story_reference(
+                w["answer"], min_chars=min(min_ref, 300))[0])
         ]
-        if narrative_only:
-            remaining = list(narrative_only)
-        else:
-            long_only = [w for w in wrapped if len(w["answer"]) >= 300]
-            remaining = list(long_only if long_only else wrapped)
+        remaining = narrative_only or [w for w in wrapped if len(w["answer"]) >= 300] or wrapped
 
     base_recent = list(recent_texts) if recent_texts is not None else load_recent_fingerprints(12)
     hist = list(decision_history) if decision_history is not None else load_recent_decision_modes(12)
@@ -1328,6 +1423,7 @@ def record_topic_decision(*, recall_counts: dict | None,
     winner_q = (winner or {}).get("q") or {}
     winner_title = (winner or {}).get("title") or winner_q.get("title") or ""
     winner_sel = (winner or {}).get("_selection") or {}
+    winner_ver = (winner or {}).get("verification") or {}
     winner_qid = _canonical_qid(winner_q.get("qid") or winner_q.get("href"))
     track = classify_track(winner_title) if (classify_track and winner_title) else ""
 
@@ -1343,6 +1439,12 @@ def record_topic_decision(*, recall_counts: dict | None,
         "selected_opportunity_s": summary.get("selected_opportunity_s"),
         "selected_explore_score": summary.get("selected_explore_score"),
         "selected_similarity": summary.get("selected_similarity"),
+        "selected_topics": winner_ver.get("topics") or winner_q.get("topics") or [],
+        "selected_topic_tier": (winner_ver.get("topic_tier")
+                                or winner_sel.get("topic_tier") or winner_q.get("topic_tier")
+                                or ("broad" if winner else None)),
+        "selected_expand_state": winner_ver.get("expand_state") or "unknown",
+        "selected_paid_yanxuan": bool(winner_ver.get("is_paid_yanxuan")),
         "selected_fingerprint": str(winner_sel.get("fingerprint") or winner_title)[:180],
         "candidates": candidate_logs,
     }

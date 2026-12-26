@@ -15,12 +15,14 @@ import json
 import logging
 import pathlib
 import re
+import threading
 
 from core import paths
 
 log = logging.getLogger(__name__)
 
 _MAX_AGE_DAYS = 90
+_RECORD_LOCK = threading.Lock()
 
 
 def _ledger_path():
@@ -37,6 +39,16 @@ def canonical_qid(qid_or_url):
     return m.group(1) if m else ""
 
 
+def _records(stream):
+    for line in stream:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict):
+            yield rec
+
+
 def _iter_recent_records(max_age_days=_MAX_AGE_DAYS, path=None):
     """产出近期台账记录（损坏行跳过）；读取失败按空处理。"""
     fp = pathlib.Path(path) if path is not None else _ledger_path()
@@ -46,16 +58,7 @@ def _iter_recent_records(max_age_days=_MAX_AGE_DAYS, path=None):
               - datetime.timedelta(days=max_age_days)).isoformat()
     try:
         with open(fp, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue  # 损坏行跳过
-                if not isinstance(rec, dict):
-                    continue
+            for rec in _records(f):
                 if str(rec.get("date") or "") >= cutoff:
                     yield rec
     except OSError:
@@ -85,7 +88,7 @@ def is_published(qid_or_url, max_age_days=_MAX_AGE_DAYS, path=None):
 
 
 def record(url, title="", meta=None):
-    """追加一条发布记录；写失败仅告警不抛出（不影响发布结果）。
+    """追加发布记录。带会话号的人工接力需要确认落账，其他来源写失败仅告警。
 
     meta 可选字段（有值才落账）：aid / genre / story_file / session_id / source，
     稿件特征 chars / chapters / mode，题目侧信号 q_score / q_followers /
@@ -107,21 +110,34 @@ def record(url, title="", meta=None):
                     "q_new_pv", "q_daily_pv", "q_opportunity_score",
                     "q_opportunity_s", "q_decision_mode", "q_ref_likes",
                     "q_ref_age_days", "q_source_pool", "q_new_answers",
-                    "q_track"):
+                    "q_track", "q_topics", "q_topic_tier", "q_expand_state",
+                    "q_paid_yanxuan"):
             val = meta.get(key)
             if val is not None and val != "":
-                rec[key] = str(val)
+                rec[key] = val if key == "q_topics" and isinstance(val, list) else str(val)
     try:
         from core.version import VERSION
         rec["version"] = VERSION
     except Exception:
         pass
     fp = _ledger_path()
+    relay = rec.get("source") == "manual_relay" and rec.get("session_id")
     try:
         fp.parent.mkdir(parents=True, exist_ok=True)
-        with open(fp, "a", encoding="utf-8") as f:
+        with _RECORD_LOCK, open(fp, "a+" if relay else "a", encoding="utf-8") as f:
+            if relay:
+                # 重试可能晚于常规选题去重窗口。查重与追加共用同一临界区。
+                qid = canonical_qid(url)
+                f.seek(0)
+                for row in _records(f):
+                    if (row.get("source") == "manual_relay"
+                            and str(row.get("session_id")) == rec["session_id"]
+                            and qid and qid == canonical_qid(row.get("url") or row.get("qid"))):
+                        return
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
+        if relay:
+            raise
         log.warning("已发布台账写入失败（不影响本次发布）", exc_info=True)
 
 

@@ -65,6 +65,7 @@ from .api_feedback import router as feedback_router
 from .evolution_api import router as evolution_router
 from .automation_api import router as automation_router
 from .launcher_api import router as launcher_router
+from .relay_api import router as relay_router
 from .run_manager import runner  # noqa: F401  (供存量扩展引用)
 
 
@@ -165,6 +166,16 @@ def _static_automation_js():
     return FileResponse(str(p), media_type="application/javascript")
 
 
+@app.get("/relay.js")
+def _static_relay_js():
+    """人工接力前端单独加载，避免缓存旧接口契约。"""
+    p = Path(__file__).resolve().parent / "static" / "relay.js"
+    if not p.is_file():
+        raise HTTPException(404, "relay.js 未找到")
+    return FileResponse(str(p), media_type="application/javascript",
+                        headers={"Cache-Control": "no-store"})
+
+
 
 # —— P0 拆分：业务路由按域装配（实现见各 api_*.py / run_manager.py）
 from webui.dashboard_api import register_dashboard
@@ -178,6 +189,7 @@ app.include_router(feedback_router)
 app.include_router(evolution_router)
 app.include_router(automation_router)
 app.include_router(launcher_router)
+app.include_router(relay_router)
 app.include_router(update_router)
 
 # —— 兼容门面：历史调用方(tests/外部脚本)习惯 webui.server.X 直接取用

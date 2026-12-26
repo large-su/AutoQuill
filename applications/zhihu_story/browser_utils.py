@@ -184,39 +184,163 @@ def story_markdown_to_html(text):
     return "".join(blocks)
 
 
-# 展开第一个回答的「阅读全文」：只处理首答容器内的折叠按钮，
-# 不能展开所有回答（后面的回答不属于本次提取目标）
+# 三个入口共用回答边界和点击白名单。首答就绪轮询与后续读取共用本页点击记录。
+_ANSWER_SCOPE_JS = r"""
+  const roots = '.QuestionAnswer-content, .AnswerItem';
+  const outside = '[class*="comment" i], [class*="reply" i], [class*="replies" i], ' +
+    'dialog, [role="dialog"], [class*="modal" i], [class*="dialog" i], ' +
+    '[class*="recommend" i], .Ad, .Ads, .AdCard, [data-ad], [class*="advert" i], .Banner, .Promo';
+  const visible = el => !!el && el.isConnected && el.getClientRects().length > 0 &&
+    !el.closest('[hidden], [inert], [aria-hidden="true"]') &&
+    el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true});
+  const compact = s => (s || '').replace(/[\s\u200b-\u200d\ufeff]/g, '');
+  const rootOf = el => el.closest(roots);
+  const own = (scope, el) => el && rootOf(el) === scope && !el.closest(outside);
+  const richOf = scope => {
+    const rich = scope.querySelector('.RichContent');
+    return own(scope, rich) ? rich : null;
+  };
+  const bodyOf = scope => {
+    const root = richOf(scope) || scope;
+    const body = root.querySelector('.RichContent-inner') || root.querySelector('.RichText');
+    return own(scope, body) ? body : null;
+  };
+  const answerLink = scope => scope.querySelector('.ContentItem-time a[href*="/answer/"], ' +
+    'a.ContentItem-time[href*="/answer/"], a.answerpermalink, .ContentItem-actions a[href*="/answer/"]') ||
+    scope.querySelector('a[href*="/answer/"]:not(.RichContent a)');
+  const answerId = scope => scope.getAttribute('data-answer-id') ||
+    scope.getAttribute('data-zop')?.match(/"itemId"\s*:\s*"?(\d+)/)?.[1] ||
+    (answerLink(scope)?.href || '').match(/\/answer\/(\d+)/)?.[1] || '';
+  const paidContainer = '.PaidAnswer, .PaidPreview, [class*="Paid" i], ' +
+    '[class*="Paywall" i], [class*="Vip" i], [class*="Member" i]';
+  const signals = scope => {
+    const has = (selector, pattern) => findNodes(scope, selector).some(el =>
+      own(scope, el) && visible(el) && (!pattern || pattern.test(compact(el.innerText))));
+    // 会员徽标不代表正文付费。只有明确的付费卡片、预览或专栏提示才算盐选信号。
+    const paywall = has('[class*="PaidPreview" i], .PaidAnswer-preview, [class*="Paywall" i], a[href*="/market/paid_column/"]') ||
+      has('button, a, span, [class*="paid" i], [class*="yanxuan" i], .RichContent > div',
+          /^(?:开通盐选会员|付费专栏|盐选会员专享)/);
+    return {
+      paywall,
+      is_paid_yanxuan: paywall || scope.matches('.PaidAnswer, .PaidPreview, [class*="Paywall" i]') ||
+        has('[class*="PaidAnswer"], [class*="PaidColumn"], [class*="YanxuanCard"], a[href*="/market/paid_column/"]') ||
+        has('a, span, .RichContent > div, [class*="yanxuan" i]', /^盐选专栏/),
+      has_fiction_disclaimer: has('[class*="badge" i], [class*="notice" i], [class*="disclaimer" i], ' +
+        '[class*="label" i], [class*="tag" i], [class*="fiction" i], [role="note"]', /虚构创作/),
+    };
+  };
+  const historyKey = Symbol.for('autoquill.answerExpansions');
+  const clicks = document[historyKey] ||= new Map();
+  const snapshot = (scope, index = 0) => {
+    const id = answerId(scope);
+    // 缺少永久链接时，首答轮询也不能在节点被替换后反复点同一位置。
+    const key = id || location.href + '#slot:' + index;
+    if (clicks.has(scope)) return clicks.get(scope);
+    if (clicks.has(key)) return clicks.get(key);
+    const timeEl = scope.querySelector('.ContentItem-time');
+    const author = scope.querySelector('.AuthorInfo a[href*="/people/"], a.UserLink-link[href*="/people/"]') ||
+      scope.querySelector('a[href*="/people/"]:not(.RichContent a)');
+    const path = author?.getAttribute('href')?.match(/(\/people\/[^/?#]+)/);
+    return {
+      ...signals(scope), id, key, length: bodyOf(scope)?.innerText.length || 0,
+      publish_time: timeEl?.textContent.trim().replace(/^发布于/, '').trim() || '',
+      answer_url: answerLink(scope)?.href || location.href,
+      author_url: path ? 'https://www.zhihu.com' + path[1] + '/answers' : '',
+      author_name: (author?.textContent || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim().slice(0, 40),
+    };
+  };
+"""
+
+_ANSWER_EXPAND_JS = r"""
+  const normal = '.RichContent-collapsedText, button.ContentItem-more, button.ContentItem-rightButton';
+  const forbidden = 'a[href], [href], [role="link"], [data-href], [data-url], [target], ' +
+    '[disabled], [aria-disabled="true"], [aria-expanded="true"], [aria-haspopup], form, ' +
+    '.ContentItem-actions, [class*="purchase" i], [class*="upsell" i], [class*="paywall" i], ' +
+    '[class*="buy" i], [class*="subscribe" i], [class*="unlock" i], [class*="cta" i], ' +
+    '[onclick*="location" i], [onclick*="window.open" i], [class*="promotion" i], ' +
+    '[class*="member" i], [class*="paybutton" i], [class*="paidcolumn" i]';
+  const expandText = /^(?:阅读全文|展开阅读全文|继续阅读|展开全文)$/;
+  const blocked = /购买|开通|付费|解锁|会员|登录|下载|App|收起/i;
+  const actionRisk = /purchase|buy|pay|vip|unlock|member/i;
+  const hasPurchaseAction = el => [
+    el.getAttribute('data-action'), el.getAttribute('class'), el.getAttribute('aria-label')
+  ].some(value => actionRisk.test(value || ''));
+  const expand = (scope, before, el) => {
+    const rich = richOf(scope);
+    if (!rich || !el || clicks.has(before.key) || !own(scope, el) ||
+        el.closest('.RichContent') !== rich) return false;
+    // 折叠文案常嵌在真正的按钮里，先核对整个按钮，避免只读到 CTA 中的局部文案。
+    const btn = el.closest('button, [role="button"]') || el;
+    if (!rich.contains(btn) || !visible(btn) || btn.closest(forbidden) || el.closest(paidContainer) ||
+        hasPurchaseAction(btn) || hasPurchaseAction(el) ||
+        btn.querySelector('a[href]') || btn.matches(':disabled, a, [type="submit"]') ||
+        getComputedStyle(btn).pointerEvents === 'none') return false;
+    const body = bodyOf(scope);
+    for (let parent = btn.parentElement; parent && parent !== scope; parent = parent.parentElement) {
+      if (hasPurchaseAction(parent)) return false;
+      if (parent === rich || parent.contains(body)) continue;
+      if (rich.contains(parent) && blocked.test(compact(parent.innerText))) return false;
+    }
+    const text = compact(btn.innerText);
+    if (blocked.test(compact(btn.textContent + (btn.title || '') + (btn.getAttribute('aria-label') || '')))) return false;
+    if (!expandText.test(text)) return false;
+    if (!btn.matches('button, [role="button"]') &&
+        !(btn.matches(normal) && /^(?:阅读全文|展开阅读全文)$/.test(text))) return false;
+    clicks.set(scope, before);
+    clicks.set(before.key, before);
+    btn.click();
+    return true;
+  };
+"""
+
+# 就绪阶段只检查首答，不扫描其余回答。
 _EXPAND_FIRST_COLLAPSED_JS = r"""
 () => {
-  const scope = document.querySelector('.QuestionAnswer-content, .AnswerItem');
-  const btn = scope ? scope.querySelector('.RichContent-collapsedText') : null;
-  if (btn) btn.click();
-  return true;
+  // 只在首答内部查找所有信号，跳过排在可见徽标前的隐藏副本。
+  const findNodes = (root, selector) =>
+    Array.from(root.getElementsByTagName('*')).filter(el => el.matches(selector));
+""" + _ANSWER_SCOPE_JS + _ANSWER_EXPAND_JS + r"""
+  const first = document.querySelector('.QuestionAnswer-content, .AnswerItem');
+  if (!first || first.closest(outside)) return false;
+  const scope = first.matches('.AnswerItem') ? first : first.querySelector('.AnswerItem') || first;
+  const rich = richOf(scope);
+  if (!rich) return false;
+  const btn = rich.querySelector('.RichContent-collapsedText') ||
+    rich.querySelector('button.ContentItem-more, button.ContentItem-rightButton') ||
+    rich.querySelector('button, [role="button"]');
+  return expand(scope, snapshot(scope), btn);
 }
 """
 
-# 首答提取（问题页）：返回 标题/正文/互动/时间，全部来自 DOM 文本
-_PRIMARY_ANSWER_JS = r"""
-async () => {
-  const containers = Array.from(document.querySelectorAll('.QuestionAnswer-content, .AnswerItem'));
-  const scope = containers[0] || document;
-  // 发布时间先于展开读取：点击"阅读全文"会触发 DOM 重排，
-  // 重排后时间元素可能脱离 scope 导致查询落空（实测问题）
-  const timeEl = document.querySelector(
-    '.QuestionAnswer-content .ContentItem-time, .AnswerItem .ContentItem-time, .ContentItem-time');
-  // 长答案默认折叠：先点开"阅读全文"再提取完整正文
-  const expandBtn = scope.querySelector('.RichContent-collapsedText');
-  if (expandBtn) {
-    expandBtn.click();
-    await new Promise(r => setTimeout(r, 800));
+# 首答与多答走同一条读取路径。先为所有候选保存时间和作者，再并行等待各自正文稳定。
+_READ_ANSWERS_JS = r"""
+  const findNodes = (root, selector) => Array.from(root.querySelectorAll(selector));
+""" + _ANSWER_SCOPE_JS + r"""
+  const title = document.querySelector('h1.QuestionHeader-title, h1')?.textContent.trim() || '';
+  const pills = document.querySelectorAll('.QuestionHeader-topics .TopicLink, .QuestionHeader-topics a[href*="/topic/"], .QuestionHeader-tags .Tag');
+  const topics = [...new Set(Array.from(pills, el => compact(el.textContent)).filter(Boolean))].slice(0, 12);
+  const containers = [];
+  const seenIds = new Set();
+  for (const scope of document.querySelectorAll(roots)) {
+    if (!visible(scope) || scope.closest(outside) ||
+        (scope.matches('.QuestionAnswer-content') && scope.querySelector('.AnswerItem')) ||
+        containers.some(parent => parent.contains(scope))) continue;
+    const id = answerId(scope);
+    if (id && seenIds.has(id)) continue;
+    if (id) seenIds.add(id);
+    containers.push(scope);
+    if (containers.length === limit) break;
   }
-  const titleEl = document.querySelector('h1.QuestionHeader-title, h1');
-  const title = titleEl ? titleEl.textContent.trim() : '';
-  const answerEl = scope.querySelector('.RichContent-inner, .RichText');
-  let answer = '';
-  // innerText 保留段落级换行（textContent 会拼掉），与采集库格式一致；
-  // 知乎正文常带零宽空格（段落级布局符），注入 prompt 前必须剥离
-  if (answerEl) answer = answerEl.innerText.trim().replace(/\n{3,}/g, '\n\n').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
+  const preTimes = containers.map(snapshot);
+""" + _ANSWER_EXPAND_JS + r"""
+  const controls = rich => rich ? Array.from(rich.querySelectorAll(normal + ', button, [role="button"], a[href]')) : [];
+  const locate = (original, id) => {
+    // 重排有时仅移除带 permalink 的时间节点，此时仍可使用原回答节点。
+    if (original.isConnected && (!id || !answerId(original) || answerId(original) === id)) return original;
+    if (!id) return null;
+    return Array.from(document.querySelectorAll(roots)).find(el =>
+      !el.closest(outside) && !el.querySelector('.AnswerItem') && answerId(el) === id);
+  };
   const clean = s => (s || '').replace(/[^\w一-龥 .\-]/g, ' ').replace(/\s+/g, ' ').trim();
   // 统一互动数字解析（与推荐页 numOf 同口径）：支持「1.2 万」「1.2万」
   // 「1,234」「1234」。clean() 会把逗号替换成空格，故这里先归一空白再解析。
@@ -228,110 +352,42 @@ async () => {
     if (isNaN(n)) return null;
     return Math.round(n * (mm[2] ? 1e4 : 1));
   };
-  const allBtns = Array.from(scope.querySelectorAll('.ContentItem-actions button, .ContentItem-actions span'));
-  const labels = allBtns.map(el => clean(el.textContent)).filter(Boolean);
-  const likesEl = scope.querySelector('.VoteButton');
-  const likes = likesEl ? parseNum(likesEl.textContent) : null;
-  const commentsMatch = labels.find(l => l.includes('条评论'));
-  const commentsNum = commentsMatch ? parseNum(commentsMatch) : null;
-  const comments = commentsMatch ? (commentsNum === null ? 0 : commentsNum) : null;
-  const numeric = labels
-    .filter(l => /^\d[\d,.\s]*万?$/.test(l))
-    .map(l => parseNum(l))
-    .filter(n => n !== null);
-  const others = numeric.filter(n => n !== likes);
-  const collects = others.length > 0 ? others[0] : null;
-  const hearts = others.length > 1 ? others[1] : null;
-  const publishTime = timeEl ? timeEl.textContent.trim().replace(/^发布于/, '').trim() : '';
-  const answerLink = scope.querySelector('a[href*="/answer/"]');
-  const answerUrl = answerLink ? answerLink.href : location.href;
-  return { title, answer, footer: { likes, comments, collects, hearts, publish_time: publishTime, answer_url: answerUrl } };
-}
-"""
 
-# 多回答提取（问题页，零额外开页）：读取当前已打开页面前 maxAnswers 条可见回答，
-# 供 v6.7 回答实证 verify() 验证「这里到底有没有真实高互动故事回答」并顺手采集公开作者链接。
-_VISIBLE_ANSWERS_JS = r"""
-async (maxAnswers) => {
-  const limit = Math.max(1, Math.min(5, Number(maxAnswers) || 3));
-  const rawContainers = Array.from(document.querySelectorAll('.QuestionAnswer-content, .AnswerItem'));
-  // 先去重嵌套容器及重复回答 ID，再截取前 limit 个独立回答（防 [A, A, B, C] 丢掉 C）
-  const containers = [];
-  const seenIds = new Set();
-  for (const el of rawContainers) {
-    if (containers.some(parent => parent.contains(el) || el.contains(parent))) continue;
-    const linkEl = el.querySelector('a[href*="/answer/"]');
-    const aidMatch = linkEl ? (linkEl.href || '').match(/\/answer\/(\d+)/) : null;
-    const aidKey = aidMatch ? ('aid:' + aidMatch[1]) : null;
-    if (aidKey && seenIds.has(aidKey)) continue;
-    if (aidKey) seenIds.add(aidKey);
-    containers.push(el);
-    if (containers.length >= limit) break;
-  }
-  const titleEl = document.querySelector('h1.QuestionHeader-title, h1');
-  const title = titleEl ? titleEl.textContent.trim() : '';
-  if (!containers.length) {
-    return { title, answers: [] };
-  }
-  // 先读发布时间再展开，避免 DOM 重排导致时间节点丢失
-  const preTimes = containers.map(scope => {
-    const timeEl = scope.querySelector('.ContentItem-time');
-    return timeEl ? timeEl.textContent.trim().replace(/^发布于/, '').trim() : '';
-  });
-  let expandedAny = false;
-  for (const scope of containers) {
-    const btn = scope.querySelector('.RichContent-collapsedText');
-    if (btn) {
-      try { btn.click(); expandedAny = true; } catch (e) {}
-    }
-  }
-  if (expandedAny) {
-    // 有界正文稳定检测（最多 ~3s，相邻两次读取总字数不变即提前返回），兼顾慢加载与速度
-    const totalLen = () => containers.reduce((sum, scope) => {
-      const el = scope.querySelector('.RichContent-inner, .RichText');
-      return sum + (el ? (el.innerText || '').length : 0);
-    }, 0);
-    let prev = totalLen();
-    let stable = 0;
-    for (let step = 0; step < 8; step++) {
-      await new Promise(r => setTimeout(r, 350));
-      const cur = totalLen();
-      if (cur > 0 && cur === prev) {
-        stable += 1;
+  const read = async (original, i) => {
+    const before = preTimes[i];
+    let scope = locate(original, before.id);
+    if (!scope) return null;
+    const clicked = controls(richOf(scope)).some(el => !el.matches('a') && expand(scope, before, el));
+    if (clicked) {
+      let prev = before.length, stable = 0;
+      for (let step = 0; step < 10; step++) {
+        await new Promise(r => setTimeout(r, 350));
+        scope = locate(original, before.id);
+        const len = scope ? bodyOf(scope)?.innerText.length || 0 : 0;
+        stable = len && len !== before.length && len === prev ? stable + 1 : 0;
         if (stable >= 2) break;
-      } else {
-        stable = 0;
+        prev = len;
       }
-      prev = cur;
     }
-  }
-  const clean = s => (s || '').replace(/[^\w一-龥 .\-]/g, ' ').replace(/\s+/g, ' ').trim();
-  const parseNum = s => {
-    const text = (s || '').replace(/,/g, '').replace(/\s+/g, '');
-    const mm = text.match(/(\d+(?:\.\d+)?)(万)?/);
-    if (!mm) return null;
-    const n = parseFloat(mm[1]);
-    if (isNaN(n)) return null;
-    return Math.round(n * (mm[2] ? 1e4 : 1));
-  };
-  const answers = [];
-  const seenAnswers = new Set();
-  for (let i = 0; i < containers.length; i++) {
-    const scope = containers[i];
-    const answerLink = scope.querySelector('a[href*="/answer/"]');
-    const answerUrl = answerLink ? answerLink.href : location.href;
-    const aidMatch = (answerUrl || '').match(/\/answer\/(\d+)/);
-    const dedupKey = aidMatch ? ('aid:' + aidMatch[1]) : ('idx:' + i);
-    if (seenAnswers.has(dedupKey)) continue;
-    seenAnswers.add(dedupKey);
-    const answerEl = scope.querySelector('.RichContent-inner, .RichText');
-    let answer = '';
-    if (answerEl) {
-      answer = answerEl.innerText.trim().replace(/\n{3,}/g, '\n\n').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
-    }
+    if (!scope || !scope.isConnected) return null;
+    const answerEl = bodyOf(scope);
+    const answer = (answerEl?.innerText || '').replace(/\n{3,}/g, '\n\n').replace(/[\u200b-\u200d\ufeff]/g, '').trim();
+    const after = signals(scope);
+    const paid = before.is_paid_yanxuan || after.is_paid_yanxuan;
+    const rich = richOf(scope);
+    const buttons = controls(rich).filter(el => own(scope, el) && visible(el) &&
+      !el.closest('.ContentItem-actions') && el.closest('.RichContent') === rich);
+    const collapsed = rich?.matches('.is-collapsed, [aria-expanded="false"]') ||
+      buttons.some(el => expandText.test(compact(el.innerText)) ||
+        (el.matches(normal) && !/收起/.test(el.innerText)));
+    const grew = clicks.has(before.key) && (answerEl?.innerText.length || 0) > before.length;
+    const open = buttons.some(el => /^收起(?:全文)?$/.test(compact(el.innerText)));
+    const full = answer && !collapsed && !after.paywall &&
+      (grew || open || (!paid && !clicks.has(before.key)));
+    const expand_state = full ? 'expanded' : (paid ? 'paid_preview' : 'unknown');
     const allBtns = Array.from(scope.querySelectorAll('.ContentItem-actions button, .ContentItem-actions span'));
-    const labels = allBtns.map(el => clean(el.textContent)).filter(Boolean);
-    const likesEl = scope.querySelector('.VoteButton');
+    const labels = allBtns.filter(el => own(scope, el)).map(el => clean(el.textContent)).filter(Boolean);
+    const likesEl = findNodes(scope, '.VoteButton').find(el => own(scope, el));
     const likes = likesEl ? parseNum(likesEl.textContent) : null;
     const commentsMatch = labels.find(l => l.includes('条评论'));
     const commentsNum = commentsMatch ? parseNum(commentsMatch) : null;
@@ -343,32 +399,29 @@ async (maxAnswers) => {
     const others = numeric.filter(n => n !== likes);
     const collects = others.length > 0 ? others[0] : null;
     const hearts = others.length > 1 ? others[1] : null;
-    let publishTime = preTimes[i] || '';
-    if (!publishTime) {
-      const timeEl = scope.querySelector('.ContentItem-time');
-      publishTime = timeEl ? timeEl.textContent.trim().replace(/^发布于/, '').trim() : '';
-    }
-    const authorLink = scope.querySelector('.AuthorInfo a[href*="/people/"], a.UserLink-link[href*="/people/"], a[href*="/people/"]');
-    let authorUrl = '';
-    let authorName = '';
-    if (authorLink) {
-      const rawHref = authorLink.getAttribute('href') || '';
-      const pm = rawHref.match(/(?:https?:\/\/[^/]+)?(\/people\/[^/?#]+)/);
-      if (pm) authorUrl = 'https://www.zhihu.com' + pm[1] + '/answers';
-      authorName = (authorLink.textContent || '').replace(/[\u200b-\u200d\ufeff]/g, '').trim().slice(0, 40);
-    }
-    answers.push({
-      answer,
+    return {
+      answer, is_paid_yanxuan: paid, expand_state,
+      has_fiction_disclaimer: before.has_fiction_disclaimer || after.has_fiction_disclaimer,
       footer: {
         likes, comments, collects, hearts,
-        publish_time: publishTime,
-        answer_url: answerUrl,
-        author_url: authorUrl,
-        author_name: authorName,
+        publish_time: before.publish_time || scope.querySelector('.ContentItem-time')?.innerText.trim() || '',
+        answer_url: before.answer_url, author_url: before.author_url, author_name: before.author_name,
       },
-    });
-  }
-  return { title, answers };
+    };
+  };
+  const answers = (await Promise.all(containers.map(read))).filter(Boolean);
+"""
+
+_PRIMARY_ANSWER_JS = "async () => { const limit = 1;" + _READ_ANSWERS_JS + r"""
+  return { title, topics, ...(answers[0] || {answer: '', footer: {}, expand_state: 'unknown'}) };
+}
+"""
+
+_VISIBLE_ANSWERS_JS = r"""
+async (maxAnswers) => {
+  const limit = Math.max(1, Math.min(5, Number(maxAnswers) || 3));
+""" + _READ_ANSWERS_JS + r"""
+  return { title, topics, answers };
 }
 """
 

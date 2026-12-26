@@ -5,6 +5,24 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.8.0 — 2026-12-26
+
+### Added
+
+- **知乎官方话题标签精准门禁与盐选会员折叠回答安全展开（`applications/zhihu_story/browser_utils.py`、`browser_dom.py`、`config/story.py`、`core/topic_selector.py`、`core/topic_ledger.py`、`workflows/zhihu.py`）**：
+  - **问题页官方话题标签提取与 A/B 分层优中选优（0 大模型调用）**：在打开候选问题页时零额外开销提取顶部官方话题标签（`.QuestionHeader-topics`）与逐回答元信号（`is_paid_yanxuan`、`has_fiction_disclaimer`、`expand_state`）；新增 `classify_question_topics()` 与可配置标签集 `TOPIC_STORY_TAGS` / `TOPIC_EXCLUDED_TAGS`（精确词集匹配、强故事标签优先于附带排除标签），直接一票否决娱乐八卦、明星人物评价、影视综艺、语录摘抄等非故事题（含作者反向召回 `author_pool` 全渠道同口径拦截，杜绝再选出《马蓉》《黄渤》《句子》类非故事题）；**保留** `情感`/`婚姻`/`职场`/`悬疑` 等泛标签进入展开实证（不第一轮一刀切误杀），并在终选 `select_best_verified()` 中跨池按「全局近重复过滤 → A 档明确故事标签优先于 B 档泛标签 → 实时流量机会分 `S` / 探索配额」优中选优；
+  - **盐选会员折叠回答安全展开与双层 300 字预览阈值**：升级 `_EXPAND_FIRST_COLLAPSED_JS`、`_PRIMARY_ANSWER_JS`、`_VISIBLE_ANSWERS_JS` 为统一受限展开逻辑，安全兼容普通长答与盐选可展开正文（严格限定在单条回答 `.RichContent` 内、拦截购买/开通会员/付费预览容器与祖先 `data-action` 属性、避开评论区与外部链接、每条回答至多点一次、展开后按回答 ID 防 DOM 重排回查），同时针对仍停留在盐选付费预览卡片（`is_paid_yanxuan=True` 且 `expand_state="paid_preview"`）的回答按双层 300 字门槛放行（仍严验年龄感知赞门槛与完整叙事证据），不再误杀日增十万 PV 的高热盐选故事题；决策遥测 `topic_decisions.jsonl` 与 `topic_ledger` 同步记录 `topics`、`topic_tier`、`expand_state` 与 `is_paid_yanxuan`。
+- **独立「人工接力 / Prompt 工作台（Prompt Relay）」模块（`core/prompt_relay.py`、`webui/relay_api.py`、`webui/static/relay.js`、`webui/static/index.html`、`webui/static/style.css`、`webui/server.py`、`webui/browser_tasks.py`、`webui/run_manager.py`、`applications/zhihu_story/browser_write.py`、`core/story_studio.py`）**：
+  - **三步极简人工接力闭环（备料与体检全程 0 大模型调用）**：在控制台左侧模式切换新增独立「人工接力」工作台——①「⚡ 一键备料」（1–3 篇）自动复用精准话题标签选题与 `build_web_single_pass_prompt()` 封装完整盐选级 Prompt 卡片，持久化至 `data/state/relay_tasks.json`（满 50 张时仅安全淘汰已归档/已存草稿卡片，绝不静默删掉待处理或已修改稿件）；②「一键复制 Prompt」交由你自行在 Gemini Pro 等任意网页模型创作；③粘贴回正文后秒级完成本地知乎体排版（直角引号、纯数字分节与安全分节补救）+ 本地体检，有问题时自动生成可一键复制的同会话修订指令，确认后一键写入知乎草稿箱并无缝接入现有定时「发布草稿」；
+  - **严格草稿安全、剪贴板竞争防护与幂等落账**：写入前双重校验知乎服务端草稿与编辑器未同步内容（发现已有其他人工草稿立即中止并报冲突，绝不覆盖；发现同指纹草稿幂等复用）、以 Markdown 渲染后 HTML 一致计算全文指纹校验落盘、采用捕获阶段 `paste` 事件守卫防止外部修改系统剪贴板导致误贴错误正文、采用按卡片与修订号固定的 `.md` 文件名与按 `manual_relay + session_id + qid` 去重的台账记录保证故障恢复零重复落账，归属演进链路记为 `channel="manual_relay"`；前后端全链路维护任务修订号 `revision` 并发保护、切卡本地编辑缓存与空正文/脏正文禁存保护。
+- **可选自动化「人工接力备料」定时任务（`automation/model.py`、`automation/planner.py`、`automation/executor.py`、`webui/static/automation.js`）**：新增 `prepare_relay`（默认关闭、不改变旧用户升级后的 `plan_fingerprint` 避免中途重排、每日配额上限 3 篇、零大模型路由依赖、拒绝 `dry_run` 防演练建卡、部分完成按实产篇数记账）。
+- 新增 81 项 v6.8.0 专项回归与离线无头浏览器 DOM 验证（`tests/test_v680_topic_precision.py`、`tests/test_v680_answer_expansion.py`、`tests/test_prompt_relay.py`、`tests/test_relay_api.py`、`tests/test_automation_relay.py`），覆盖标签门禁与跨池排序、盐选安全展开与付费拦截、剪贴板防竞争、版本并发与故障幂等、浏览器统一准入互斥及自动化计划指纹兼容。
+
+### Changed
+
+- `webui/browser_tasks.py` 与 `webui/run_manager.py` 接入统一原子任务准入锁（`try_acquire_browser_task` / `release_browser_task`），确保人工接力备料/存草稿与工作台 `TaskRunner`、自动化任务严格互斥，杜绝并发抢占浏览器 profile。
+- `applications/zhihu_story/browser_write.py` 的 `get_draft_content()` 支持 `raise_on_error=True`，明确区分「服务端无草稿」与「草稿查询失败」。
+
 ## v6.7.1 — 2026-12-26
 
 ### Added

@@ -51,6 +51,11 @@ PAIR_FAILED_SKIP_NOTE = "配对的撰写未产出新草稿，本次跳过（不�
 
 def plan_fingerprint(plan) -> str:
     """影响排班的字段指纹（变了就重排未执行部分）。"""
+    tasks = dict(plan.get("tasks") or {})
+    # v6.8 新增但默认关闭的接力备料不能改变旧计划的哈希，避免升级当天
+    # 重排仍待执行的写作和发布作业。
+    if not (tasks.get("prepare_relay") or {}).get("enabled"):
+        tasks.pop("prepare_relay", None)
     key = {
         # 排班算法版本：算法改了要 +1，否则「今天已经排过」的旧时间轴不会被重排
         # （v2 = 2026-09-19 改成「时段内铺开」+ 上限公式；
@@ -66,9 +71,8 @@ def plan_fingerprint(plan) -> str:
         "catch_up": plan.get("catch_up"),
         "pair_write_publish": bool(plan.get("pair_write_publish", True)),
         "tasks": {t: {k: v for k, v in (cfg or {}).items() if k != "params"}
-                  for t, cfg in (plan.get("tasks") or {}).items()},
-        "params": {t: (cfg or {}).get("params")
-                   for t, cfg in (plan.get("tasks") or {}).items()},
+                  for t, cfg in tasks.items()},
+        "params": {t: (cfg or {}).get("params") for t, cfg in tasks.items()},
     }
     return hashlib.sha1(
         json.dumps(key, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -539,6 +543,7 @@ def _build_schedule(day, plan, schedule=None, counters=None, not_before=None):
         meta = TASK_TYPES[task_type]
         cfg = (plan.get("tasks") or {}).get(task_type) or {}
         cap = int(cfg.get("daily_cap") or 0)
+        cap = min(cap, int(meta.get("max_cap", cap)))
         if not (cfg.get("enabled") and meta["implemented"] and cap > 0):
             continue
         # 每日固定任务有自己的语义：每天一个确定的幂等键，在用户设定时刻

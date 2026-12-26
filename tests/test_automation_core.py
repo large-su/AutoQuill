@@ -205,8 +205,8 @@ class PlannerTest(unittest.TestCase):
         再登记——这里只放已经在 executor 里有处理器的类型。
         """
         self.assertEqual(sorted(TASK_TYPES),
-                         ["checkin", "feedback_refresh", "full_chain", "publish_drafts",
-                          "reply_comment"])
+                         ["checkin", "feedback_refresh", "full_chain", "prepare_relay",
+                          "publish_drafts", "reply_comment"])
         from automation.executor import _HANDLERS
         self.assertEqual(sorted(_HANDLERS), sorted(TASK_TYPES),
                          "登记的每个类型都必须有执行器处理器")
@@ -225,8 +225,8 @@ class PlannerTest(unittest.TestCase):
                             "full_chain": {"enabled": True, "daily_cap": 2}}}
         plan = normalize_plan(legacy)
         self.assertEqual(sorted(plan["tasks"]),
-                         ["checkin", "feedback_refresh", "full_chain", "publish_drafts",
-                          "reply_comment"])
+                         ["checkin", "feedback_refresh", "full_chain", "prepare_relay",
+                          "publish_drafts", "reply_comment"])
         self.assertEqual(plan["tasks"]["full_chain"]["daily_cap"], 2)
         day = planner.materialize_day(self.now, plan, {}, {})
         self.assertFalse([j for j in day["schedule"]
@@ -866,8 +866,8 @@ class AutomationApiTest(unittest.TestCase):
         """目录里只有能跑的任务（UI 泳道/配置表据此渲染，不留空泳道）。"""
         d = self.client.get("/api/automation/types").json()
         ids = sorted(t["id"] for t in d["types"])
-        self.assertEqual(ids, ["checkin", "feedback_refresh", "full_chain", "publish_drafts",
-                               "reply_comment"])
+        self.assertEqual(ids, ["checkin", "feedback_refresh", "full_chain", "prepare_relay",
+                               "publish_drafts", "reply_comment"])
         self.assertTrue(all(t["implemented"] for t in d["types"]))
 
     def test_plan_saved_and_normalized(self):
@@ -880,8 +880,8 @@ class AutomationApiTest(unittest.TestCase):
         self.assertEqual(plan["window"]["start"], "09:00")
         self.assertEqual(plan["tasks"]["full_chain"]["daily_cap"], 5)
         self.assertEqual(sorted(plan["tasks"]),
-                         ["checkin", "feedback_refresh", "full_chain", "publish_drafts",
-                          "reply_comment"])
+                         ["checkin", "feedback_refresh", "full_chain", "prepare_relay",
+                          "publish_drafts", "reply_comment"])
 
     def test_start_stop_toggles_enabled(self):
         # 全部任务关闭 → start 后调度线程起来也不会执行任何作业

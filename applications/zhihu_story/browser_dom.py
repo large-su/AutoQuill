@@ -30,6 +30,17 @@ from .browser_utils import (
 )
 
 
+def _answer_fields(item):
+    """首答和多答共用同一组回答级字段，标签则只属于问题。"""
+    return {
+        "answer": (item.get("answer") or "").strip(),
+        "footer": item.get("footer") or {},
+        "is_paid_yanxuan": item.get("is_paid_yanxuan") is True,
+        "has_fiction_disclaimer": item.get("has_fiction_disclaimer") is True,
+        "expand_state": item.get("expand_state") or "unknown",
+    }
+
+
 class DomReadMixin:
 
     def open_recommend_page(self, url=None):
@@ -207,7 +218,8 @@ class DomReadMixin:
         last_len, stable = 0, 0
         while time.time() < deadline:
             _check_cancel()
-            self._safe_evaluate(_EXPAND_FIRST_COLLAPSED_JS)
+            if self._safe_evaluate(_EXPAND_FIRST_COLLAPSED_JS):
+                stable = 0
             self.page.wait_for_timeout(700)
             cur = self._answer_text_len()
             if cur > 0 and cur == last_len:
@@ -242,8 +254,8 @@ class DomReadMixin:
                 if len(answer) >= min_length:
                     return {
                         "title": (data.get("title") or "").strip(),
-                        "answer": answer,
-                        "footer": data.get("footer") or {},
+                        "topics": data.get("topics") or [],
+                        **_answer_fields(data),
                     }
                 log.warning("browser_adapter: 首答过短（%d 字），重试",
                             len(answer))
@@ -276,13 +288,11 @@ class DomReadMixin:
                             continue
                         ans = (item.get("answer") or "").strip()
                         if len(ans) >= max(1, int(min_length or 1)):
-                            valid.append({
-                                "answer": ans,
-                                "footer": item.get("footer") or {},
-                            })
+                            valid.append(_answer_fields(item))
                 if valid:
                     return {
                         "title": (data.get("title") or "").strip(),
+                        "topics": data.get("topics") or [],
                         "answers": valid,
                     }
             if attempt < retries:
@@ -340,8 +350,8 @@ class DomReadMixin:
             return None
         return {
             "title": (data.get("title") or "").strip(),
-            "answer": answer,
-            "footer": data.get("footer") or {},
+            "topics": data.get("topics") or [],
+            **_answer_fields(data),
         }
 
     # ----------------------------------------------------------

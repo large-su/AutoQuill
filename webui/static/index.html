@@ -419,6 +419,44 @@
         </div>
       </div>
     </div>
+
+    <!-- 模式：人工接力（一键备料 → 外部模型创作 → 本地排版存草稿） -->
+    <div class="mode-pane" id="pane-relay" hidden>
+      <div class="card">
+        <h2><span class="badge">⚡</span>一键备料</h2>
+        <div class="auto-hint">全程 <b>0 大模型调用</b>：自动完成知乎话题标签精准选题、盐选全文采样与 Prompt 封装，生成待写卡片供你复制到 Gemini 等网页模型创作。</div>
+        <div class="relay-prep-row">
+          <label class="relay-prep-cnt">本次备料
+            <select id="relayPrepCount">
+              <option value="1" selected>1 篇</option>
+              <option value="2">2 篇</option>
+              <option value="3">3 篇</option>
+            </select>
+          </label>
+          <button class="btn primary" id="btnRelayPrepare" style="flex:1">⚡ 一键备料</button>
+        </div>
+        <div class="dash-progress" id="relayPrepProgress" hidden>
+          <div class="dp-bar"><i class="dp-fill indet" id="relayPrepFill"></i></div>
+          <div class="dp-text" id="relayPrepText">正在选题与封装 Prompt…</div>
+        </div>
+        <div class="relay-inline-msg" id="relayPrepMsg"></div>
+      </div>
+
+      <div class="card relay-queue-card">
+        <div class="relay-queue-head">
+          <h2 style="margin-bottom:0"><span class="badge">▤</span>任务卡队列</h2>
+          <button class="btn ghost sm" id="btnRelayRefresh" title="刷新任务卡列表">↻</button>
+        </div>
+        <div class="relay-filter-tabs" id="relayFilterTabs">
+          <button class="chip-btn sel" data-filter="pending">待创作 <span id="relayCntPending">0</span></button>
+          <button class="chip-btn" data-filter="saved">已存草稿 <span id="relayCntSaved">0</span></button>
+          <button class="chip-btn" data-filter="all">全部 <span id="relayCntAll">0</span></button>
+        </div>
+        <div class="relay-queue-list" id="relayQueueList">
+          <div class="empty-note">暂无待写任务卡，点上方「一键备料」开始</div>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- 中列：日志 -->
@@ -544,6 +582,97 @@
         <div id="autoHistoryList" class="auto-hist-list">
           <div class="empty-note">今天还没有执行记录</div>
         </div>
+      </div>
+    </div>
+
+    <!-- 人工接力：三步工作台（复制 Prompt → 粘贴成稿 → 排版存草稿） -->
+    <div class="card relay-card" id="relayCard">
+      <div class="dash-head">
+        <h2><span class="badge">⚡</span>人工接力工作台</h2>
+        <div class="dash-pills">
+          <span class="dash-pill" id="relayPillZero">0 大模型调用</span>
+          <span class="dash-pill" id="relayPillPending">待创作 · 0</span>
+          <span class="dash-pill" id="relayPillSaved">已存草稿 · 0</span>
+        </div>
+      </div>
+      <div class="relay-banner" id="relayGlobalNotice" hidden></div>
+      <div class="relay-empty" id="relayEmptyState">
+        <div class="relay-empty-title">把确定性重活交给 AutoQuill，把创作交给你的顶级网页模型</div>
+        <div class="relay-steps-guide">
+          <div class="rs-item"><span class="rs-n">1</span><div><b>一键备料（0 模型调用）</b><p>自动走知乎话题标签硬筛 + 盐选全文展开采样 + 机会分排序，直接拼好盐选级单次成稿 Prompt。</p></div></div>
+          <div class="rs-item"><span class="rs-n">2</span><div><b>复制到 Gemini / 任意网页模型</b><p>由你本人直接在 Gemini Pro 等网页端操作消耗个人会员额度，避免自动化脚本触发模型网页端风控与验证码。</p></div></div>
+          <div class="rs-item"><span class="rs-n">3</span><div><b>粘贴回本地排版并写入知乎草稿箱</b><p>瞬间完成直角引号、纯数字分节与本地体检；确认无冲突后写入知乎草稿，无缝衔接定时「发布草稿」。</p></div></div>
+        </div>
+      </div>
+      <div class="relay-workspace" id="relayWorkspace" hidden>
+        <div class="relay-detail-head">
+          <div class="relay-detail-main">
+            <div class="relay-detail-title-row">
+              <span class="relay-status-tag" id="relayDetailStatus">待创作</span>
+              <a class="relay-detail-title" id="relayDetailTitle" href="#" target="_blank" rel="noopener"></a>
+            </div>
+            <div class="relay-topic-pills" id="relayDetailTopics"></div>
+            <div class="relay-detail-metrics" id="relayDetailMetrics"></div>
+          </div>
+          <div class="relay-detail-ops">
+            <button class="btn ghost sm" id="btnRelayDiscard" title="归档此任务卡并释放该题目">归档</button>
+            <button class="btn ghost sm danger-text" id="btnRelayDelete" title="删除此任务卡">删除</button>
+          </div>
+        </div>
+
+        <section class="relay-step-box">
+          <div class="relay-step-head">
+            <span class="relay-step-num">1</span>
+            <b>复制完整 Prompt 去 Gemini / 网页模型生成</b>
+            <span class="relay-step-meta" id="relayPromptChars"></span>
+            <button class="btn primary sm" id="btnRelayCopyPrompt" style="margin-left:auto">📋 一键复制 Prompt</button>
+          </div>
+          <details id="relayPromptDetails">
+            <summary>查看完整 Prompt 原文（已融合知乎体规范、去量化红线与文风签名）</summary>
+            <pre class="relay-pre" id="relayPromptBody"></pre>
+          </details>
+        </section>
+
+        <section class="relay-step-box">
+          <div class="relay-step-head">
+            <span class="relay-step-num">2</span>
+            <b>粘贴模型生成的故事正文</b>
+            <span class="relay-step-meta" id="relayInputChars">0 字</span>
+            <button class="btn ghost sm" id="btnRelayClearStory" style="margin-left:auto">清空</button>
+            <button class="btn primary sm" id="btnRelayCheck">✨ 本地排版与体检</button>
+          </div>
+          <textarea class="relay-textarea" id="relayStoryInput" rows="10"
+                    placeholder="把 Gemini 或其他模型生成的完整故事粘贴到这里，然后点「本地排版与体检」…"></textarea>
+        </section>
+
+        <section class="relay-step-box" id="relayStep3Box">
+          <div class="relay-step-head">
+            <span class="relay-step-num">3</span>
+            <b>排版体检与写入知乎草稿箱</b>
+            <span class="relay-check-badge" id="relayCheckBadge">待粘贴体检</span>
+          </div>
+          <div class="relay-check-summary" id="relayCheckSummary"></div>
+          <div class="relay-issues-wrap" id="relayIssuesWrap" hidden></div>
+          <div class="relay-rev-box" id="relayRevBox" hidden>
+            <div class="relay-rev-head">
+              <span>已按体检项自动生成同会话修订指令（直接贴回同一个 Gemini 对话即可修改）：</span>
+              <button class="btn ghost sm" id="btnRelayCopyRev">📋 复制修订指令</button>
+            </div>
+            <details>
+              <summary>展开修订指令原文</summary>
+              <pre class="relay-pre" id="relayRevBody"></pre>
+            </details>
+          </div>
+          <details id="relayPreviewDetails" hidden>
+            <summary>预览知乎体排版后终稿（已标准化直角引号、移动端短段与纯数字分节）</summary>
+            <pre class="relay-pre relay-story-preview" id="relayPreviewBody"></pre>
+          </details>
+          <div class="relay-save-bar">
+            <button class="btn primary" id="btnRelaySaveDraft" disabled>📤 写入知乎草稿箱</button>
+            <button class="btn ghost" id="btnRelayForceSave" hidden>仍写入知乎草稿（忽略质量提醒）</button>
+            <span class="relay-save-msg" id="relaySaveMsg"></span>
+          </div>
+        </section>
       </div>
     </div>
 
@@ -867,5 +996,6 @@
 <script src="app.js"></script>
 <script src="automation.js"></script>
 <script src="evolution.js"></script>
+<script src="relay.js"></script>
 </body>
 </html>

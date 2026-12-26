@@ -327,7 +327,11 @@ def _genre_craft_cue(title):
     )
 
 
-def deterministic_studio_check(story, title, ref_answer=""):
+def structural_issues(soft):
+    return [issue for issue in soft if issue.startswith(("常规故事篇幅偏离", "章节不足"))]
+
+
+def deterministic_studio_check(story, title, ref_answer="", *, raw_length=None):
     text = (story or "").strip()
     policy = resolve_studio_length_policy(title)
     formatted = format_zhihu_story(text) if text else ""
@@ -373,9 +377,11 @@ def deterministic_studio_check(story, title, ref_answer=""):
     if _BAD_OPENING.match(opening) and not (required and opening.startswith(required)):
         hard.append("删除格言、荐书说明或标签，直接从现场起笔")
     if not policy["explicit"]:
-        if len(text) < policy["hard_floor"]:
+        # 自动排版及分节会增加换行和数字，不能靠这些字符达到原稿下限。
+        length = min(len(text), raw_length) if raw_length is not None else len(text)
+        if length < policy["hard_floor"]:
             hard.append("常规故事不足2600字，补全主角选择与结局")
-        if not policy["floor"] <= len(text) <= policy["ceiling"]:
+        if length < policy["floor"] or len(text) > policy["ceiling"]:
             soft.append(f"常规故事篇幅偏离{policy['floor']}～{policy['ceiling']}字")
         if chapters < policy["min_chapters"]:
             soft.append("章节不足4节，按事件发展分节")
@@ -977,8 +983,7 @@ class _Candidate:
         # requirements rather than one reviewer's subjective preference.
         # Keep them as soft issues for review feedback, but when the gate is
         # enabled a final candidate that still violates them must not publish.
-        self.structural = [issue for issue in self.soft
-                           if issue.startswith(("常规故事篇幅偏离", "章节不足"))]
+        self.structural = structural_issues(self.soft)
         self.review = (calls.review(title, self.story) or {}) if run_remote_review else {}
         self.scores = self.review.get("scores", {})
         self.total = self.review.get("total")
@@ -1085,6 +1090,15 @@ def _generation_failed_result(calls, *, local_only):
     )
 
 
+def rescue_missing_sections(title, story, raw_length):
+    """原稿达到常规下限且完全没有章节时才允许本地补号。"""
+    from core.zhihu_format import auto_insert_section_numbers
+    policy = resolve_studio_length_policy(title)
+    if policy["explicit"] or raw_length < policy["floor"] or count_chapter_headings(story):
+        return story
+    return auto_insert_section_numbers(story, min_chars=policy["floor"]) or story
+
+
 def _try_rescue_unnumbered_sections(calls, title, ref_answer, best, *, run_remote_review):
     """对「原始稿已满足篇幅门槛且无硬伤，仅通篇漏写 0 个分节符」的长故事补插纯数字分节。"""
     if not best or not best.story or best.hard:
@@ -1095,18 +1109,7 @@ def _try_rescue_unnumbered_sections(calls, title, ref_answer, best, *, run_remot
     # 严禁通过排版空行或补插章节号把原本篇幅不足的稿件「垫高」绕过篇幅门禁
     if any(issue.startswith("常规故事篇幅偏离") for issue in structural):
         return best
-    if count_chapter_headings(best.story) != 0:
-        return best
-    policy = resolve_studio_length_policy(title)
-    if policy.get("explicit"):
-        return best
-    floor = int(policy.get("floor") or 3000)
-    if getattr(best, "raw_len", len(best.story)) < floor:
-        return best
-    from core.zhihu_format import auto_insert_section_numbers
-    rescued = auto_insert_section_numbers(
-        best.story, min_chars=floor,
-    )
+    rescued = rescue_missing_sections(title, best.story, getattr(best, "raw_len", len(best.story)))
     if not rescued or rescued == best.story:
         return best
     candidate = _Candidate(
@@ -1130,6 +1133,16 @@ def _try_rescue_unnumbered_sections(calls, title, ref_answer, best, *, run_remot
     return best
 
 
+def local_prompt_context(author=None, author_profile=None):
+    """只读取本地创作资料，不创建模型调用器。"""
+    if author_profile is None and author:
+        from story_generation import _load_author_profile_or_none
+        author_profile = author if isinstance(author, dict) else _load_author_profile_or_none(author)
+    names = recent_character_names() if settings.RECENT_NAMES_AVOID_ENABLE else []
+    return dict(author_profile=author_profile, recent_names=names,
+                diversity_prompt=DiversityLedger().recent_avoid_prompt())
+
+
 def run_story_studio(title, ref_answer="", author=None, *, author_profile=None):
     """Run one independent slot. Retain the winning manuscript and its writer.
 
@@ -1140,19 +1153,12 @@ def run_story_studio(title, ref_answer="", author=None, *, author_profile=None):
       绝不触碰任何网页模型驱动。
     """
     calls = _StudioCalls()
-    if author_profile is None and author:
-        from story_generation import _load_author_profile_or_none
-        author_profile = author if isinstance(author, dict) else _load_author_profile_or_none(author)
-    names = recent_character_names() if settings.RECENT_NAMES_AVOID_ENABLE else []
-    diversity = DiversityLedger().recent_avoid_prompt()
+    context = local_prompt_context(author, author_profile)
 
     if calls.web:
         log.info("Studio 通道：纯网页轻量化单会话模式（单页 ≤%d 次发送，零多开、零自动删会话、零 API）",
                  calls._web_send_budget())
-        draft_prompt = build_web_single_pass_prompt(
-            title, author_profile=author_profile, recent_names=names,
-            diversity_prompt=diversity, ref_answer=ref_answer,
-        )
+        draft_prompt = build_web_single_pass_prompt(title, ref_answer=ref_answer, **context)
         raw_draft = calls.send("single_draft", draft_prompt)
         if not raw_draft:
             return _generation_failed_result(calls, local_only=True)
@@ -1186,6 +1192,8 @@ def run_story_studio(title, ref_answer="", author=None, *, author_profile=None):
         return best.result(calls, polished)
 
     log.info("Studio 通道：纯 API 独立复核模式（零网页驱动访问）")
+    author_profile, names = context["author_profile"], context["recent_names"]
+    diversity = context["diversity_prompt"]
     plan = calls.send("architect", build_architect_prompt(title, names, diversity, ref_answer=ref_answer))
     prompt = build_draft_prompt(title, parse_spine_markdown(plan), author_profile, names)
     raw_draft = calls.send("draft", prompt)

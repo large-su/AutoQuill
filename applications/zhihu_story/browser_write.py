@@ -71,22 +71,40 @@ def _publish_verdict(*, clicked_ok, click_reason, url="", draft_pending=None,
             "detail": "点击「发布回答」没能确认：%s" % (click_reason or "未知原因")}
 
 
+class DraftConflict(RuntimeError):
+    """检查后服务器草稿发生改变，停止编辑。"""
+
+
+def guarded_draft_text(html):
+    """空段落可以写入。只有插图、视频等非文本内容的人工稿也必须保护。"""
+    if not isinstance(html, str):
+        raise RuntimeError("无法确认知乎服务端草稿内容，已停止写入")
+    text = story_html_to_text(html)
+    if not text and re.search(r"<(?:img|video|audio|iframe|figure|object|embed|table|svg|hr)\b", html, re.I):
+        raise DraftConflict("草稿包含非文本内容，已停止写入")
+    return text
+
+
 class WriteActionsMixin:
 
-    def get_draft_content(self, question_id=None):
+    def get_draft_content(self, question_id=None, *, raise_on_error=False):
         """拉取服务端草稿正文（content 字段在响应顶层）。
 
         前端「草稿已保存」toast 在程序化上传后可能不出现、导入面板
         ModalLoading 也可能卡住（知乎前端缺陷），服务端草稿是否落盘
         以本 API 为准——发布成功判定都走这里。"""
         qid = question_id or self._extract_question_id()
-        if not qid:
-            return ""
-        return self._safe_evaluate(
+        result = self._safe_evaluate(
             """(qid) => fetch('/api/v4/questions/' + qid + '/draft',
-                            {credentials: 'include'})
+                            {credentials: 'include', cache: 'no-store'})
                 .then(r => r.ok ? r.json() : null)
-                .then(d => (d && d.content) || '')""", qid) or ""
+                .then(d => d && typeof d.content === 'string' ? d.content : null)""",
+            qid) if qid else None
+        if isinstance(result, str):
+            return result
+        if raise_on_error:
+            raise RuntimeError("无法确认知乎服务端草稿内容，已停止写入，请稍后重试")
+        return ""
 
     def wait_draft_content(self, marker, timeout=30):
         """轮询草稿 API 直到服务端草稿包含 marker 片段（保存确认）。
@@ -859,7 +877,7 @@ class WriteActionsMixin:
         return _finish(verdict["ok"], self.page.url or "", detail,
                        certain=verdict["certain"])
 
-    def publish_story(self, story, question_url=None, max_wait=60):
+    def publish_story(self, story, question_url=None, max_wait=60, *, require_empty=False):
         """发布（编辑器写回答通道）：打开编辑器 → 清空旧草稿 → 富文本粘贴。
 
         写入通道：md → HTML 转换 + 剪贴板富文本 + 真实 Ctrl+V。知乎
@@ -902,26 +920,39 @@ class WriteActionsMixin:
         except Exception:
             raise RuntimeError("编辑器未出现")
 
-        # 清空旧草稿：编辑器打开时自动加载已有草稿，先全选删除，
-        # 避免新故事与旧内容拼接
-        self._safe_evaluate("() => { document.execCommand('selectAll'); }")
-        self.page.keyboard.press("Delete")
-        self.page.wait_for_timeout(400)
-
-        editor = self.page.locator(
-            '.AnswerForm-editor [contenteditable="true"], '
-            '[contenteditable="true"]').first
+        if require_empty:
+            # 打开编辑器期间用户可能在其他端修改了草稿，粘贴前再次核对。
+            qid = self._extract_question_id(question_url)
+            if not qid or qid != self._extract_question_id():
+                raise RuntimeError("当前问题与接力卡片不一致，已停止写入")
+            if guarded_draft_text(self.get_draft_content(qid, raise_on_error=True)):
+                raise DraftConflict("知乎服务端该问题已存在其他草稿，为避免覆盖人工草稿已自动停止写入")
+            # 接力只向空的回答编辑器粘贴，绝不全选删除尚未同步的本地输入。
+            editor = self.page.locator(
+                '.AnswerForm-editor [contenteditable="true"], '
+                '.AnswerForm-editor[contenteditable="true"]').first
+            if guarded_draft_text(editor.inner_html(timeout=5000)):
+                raise DraftConflict("回答编辑器已有内容，已停止写入")
+        else:
+            # 旧流程允许替换已有草稿。
+            self._safe_evaluate("() => { document.execCommand('selectAll'); }")
+            self.page.keyboard.press("Delete")
+            self.page.wait_for_timeout(400)
+            editor = self.page.locator(
+                '.AnswerForm-editor [contenteditable="true"], '
+                '[contenteditable="true"]').first
         from core.zhihu_format import format_zhihu_story
         formatted = format_zhihu_story(story)
         plain = clean_story_markdown(formatted)
-        self._paste_rich(editor, story_markdown_to_html(formatted), plain)
+        self._paste_rich(editor, story_markdown_to_html(formatted), plain,
+                         **({"require_empty": True} if require_empty else {}))
 
         marker = build_draft_marker(plain or "")
         if not marker:
             raise RuntimeError("故事内容为空，拒绝发布")
         return self.wait_draft_content(marker, timeout=max_wait)
 
-    def _paste_rich(self, editor, html, plain):
+    def _paste_rich(self, editor, html, plain, *, require_empty=False):
         """剪贴板富文本 + 真实 Ctrl+V 写入编辑器。
 
         Draft.js 编辑器只把「粘贴事件」当富文本处理（fill 纯文本写入
@@ -932,22 +963,73 @@ class WriteActionsMixin:
             if origin:
                 self.page.context.grant_permissions(
                     ["clipboard-read", "clipboard-write"], origin=origin.group(1))
-            self._safe_evaluate(
+            copied = self._safe_evaluate(
                 """([h, p]) => navigator.clipboard.write([
                     new ClipboardItem({
                       'text/html': new Blob([h], {type: 'text/html'}),
                       'text/plain': new Blob([p], {type: 'text/plain'})
                     })
                   ]).then(() => true)""", [html, plain])
+            if require_empty and copied is not True:
+                raise RuntimeError("剪贴板写入未确认")
             self.page.wait_for_timeout(800)
         except Exception:
+            if require_empty:
+                # 接力禁止降级到会整体覆盖编辑器内容的 fill。
+                raise
             # 剪贴板不可用（权限/环境）时降级纯文本，保证流程不断
             log.warning("browser_adapter: 剪贴板富文本写入失败，"
                         "降级纯文本写入")
             editor.fill(plain)
             return
         editor.focus()
-        self.page.keyboard.press("Control+V")
+        if require_empty and guarded_draft_text(editor.inner_html(timeout=5000)):
+            raise DraftConflict("回答编辑器已有内容，已停止写入")
+        if not require_empty:
+            self.page.keyboard.press("Control+V")
+            return
+
+        # 只在接力写稿时拦截粘贴事件。安装失败时禁止按键，未收到事件也不能确认成功。
+        from web_drivers.browser_pool import session_cleanup
+        installed = self._safe_evaluate(
+            """(expected) => {
+              const normalize = value => String(value || '').replace(/\\r\\n/g, '\\n');
+              const old = window.__aqPasteGuardListener;
+              if (old) document.removeEventListener('paste', old, true);
+              const listener = event => {
+                let actual;
+                try { actual = normalize(event.clipboardData.getData('text/plain')); }
+                catch (_) { actual = null; }
+                if (actual !== normalize(expected)) {
+                  event.preventDefault();
+                  event.stopImmediatePropagation();
+                  window.__aqPasteGuard = {ok: false, reason: 'clipboard_changed'};
+                } else {
+                  window.__aqPasteGuard = {ok: true};
+                }
+                window.__aqPasteGuardListener = null;
+              };
+              window.__aqPasteGuard = {ok: false, reason: 'paste_not_observed'};
+              window.__aqPasteGuardListener = listener;
+              document.addEventListener('paste', listener, {capture: true, once: true});
+              return true;
+            }""", plain)
+        try:
+            if installed is not True:
+                raise RuntimeError("未能安装剪贴板校验，已停止粘贴，请重试")
+            self.page.keyboard.press("Control+V")
+        finally:
+            with session_cleanup():
+                guard_ok = self._safe_evaluate(
+                    """() => {
+                      const listener = window.__aqPasteGuardListener;
+                      if (listener) document.removeEventListener('paste', listener, true);
+                      window.__aqPasteGuardListener = null;
+                      return window.__aqPasteGuard?.ok === true;
+                    }""")
+        if guard_ok is not True:
+            raise RuntimeError(
+                "写入期间系统剪贴板已被外部修改，已阻止错误内容粘贴，请重试")
 
     # ----------------------------------------------------------
     # 语义接口：批量采集

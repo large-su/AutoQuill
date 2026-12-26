@@ -30,13 +30,25 @@ from workflows.base import WorkflowBase
 log = logging.getLogger(__name__)
 
 
+def _verification_input(result):
+    """多答与旧首答接口在此合流，以问题页实际标题和标签为准。"""
+    q = dict(result.get("q") or {})
+    q["title"] = result.get("title") or q.get("title") or ""
+    q["topics"] = result.get("topics", q.get("topics")) or []
+    answers = result.get("answers")
+    if not isinstance(answers, list) or not answers:
+        answers = [result] if (result.get("answer") or "").strip() else []
+    return q, answers
+
+
 class ZhihuWorkflow(WorkflowBase):
     """知乎平台工作流：浏览器操作全部走 DOM 通道。"""
 
     name = "zhihu"
 
-    def __init__(self):
+    def __init__(self, *, auto_recommend=False):
         from config.story import AUTHOR_PROFILE
+        self.auto_recommend = auto_recommend
         # 作者技能注入：生成时把该作者的蒸馏技能 profile 注入 prompt
         self.author = AUTHOR_PROFILE or None
 
@@ -50,7 +62,8 @@ class ZhihuWorkflow(WorkflowBase):
 
     def _require_login(self, browser):
         if not browser.is_logged_in():
-            raise RuntimeError(
+            from applications.zhihu_story.browser_adapter import ZhihuLoginRequired
+            raise ZhihuLoginRequired(
                 "知乎登录态失效或尚未登录。\n"
                 "请点击控制台右上角「设置」→「登录知乎」完成登录后再运行。")
 
@@ -95,14 +108,13 @@ class ZhihuWorkflow(WorkflowBase):
         """选题候选池 URL：跟随设置里的选题来源（默认推荐话题）。"""
         from config.story import (QUESTION_SOURCE, ZHIHU_INVITED_URL,
                                   ZHIHU_RECOMMEND_URL)
-        if QUESTION_SOURCE == "invited":
+        if not self.auto_recommend and QUESTION_SOURCE == "invited":
             return ZHIHU_INVITED_URL
         return ZHIHU_RECOMMEND_URL
 
-    @staticmethod
-    def _parallel_selection_enabled():
+    def _parallel_selection_enabled(self):
         from config.story import QUESTION_SELECT_MODE, QUESTION_SOURCE
-        return QUESTION_SELECT_MODE == "auto" and QUESTION_SOURCE != "custom"
+        return self.auto_recommend or (QUESTION_SELECT_MODE == "auto" and QUESTION_SOURCE != "custom")
 
     def _classic_material(self):
         if self._parallel_selection_enabled():
@@ -130,7 +142,8 @@ class ZhihuWorkflow(WorkflowBase):
                 # 直接给可执行的结论——别用「页面结构可能变了」这种模糊话
                 # 让用户连撞两轮（2026-09-23 用户实测：日志只说解析为空，
                 # 真正原因是会话已登出）
-                raise RuntimeError(
+                from applications.zhihu_story.browser_adapter import ZhihuLoginRequired
+                raise ZhihuLoginRequired(
                     "知乎登录态失效（候选页被重定向到登录页）。\n"
                     "请点击控制台右上角「设置」→「知乎账号」→「重新登录知乎」"
                     "完成登录后再运行。")
@@ -308,6 +321,10 @@ class ZhihuWorkflow(WorkflowBase):
             "q_ref_likes": ver.get("best_answer_likes"),
             "q_ref_age_days": ver.get("best_answer_age_days"),
             "q_source_pool": question.get("source") or question.get("radar_source"),
+            "q_topics": ver.get("topics", question.get("topics")) or [],
+            "q_topic_tier": ver.get("topic_tier") or question.get("topic_tier") or "broad",
+            "q_expand_state": ver.get("expand_state") or "unknown",
+            "q_paid_yanxuan": ver.get("is_paid_yanxuan") is True,
             "q_new_answers": new_answers,
             "q_track": track,
         }
@@ -383,7 +400,7 @@ class ZhihuWorkflow(WorkflowBase):
         question_source = getattr(story_config, "QUESTION_SOURCE", "recommend")
         micro_skip = bool(getattr(story_config, "MICRO_STORY_AUTO_SKIP", True))
 
-        is_recommend_auto = (
+        is_recommend_auto = self.auto_recommend or (
             select_mode == "auto" and question_source not in ("custom", "invited")
         )
         radar_enabled = bool(
@@ -617,10 +634,8 @@ class ZhihuWorkflow(WorkflowBase):
                         if isinstance(data, dict) and (data.get("answer") or "").strip():
                             extracted = {
                                 "title": (data.get("title") or "").strip(),
-                                "answers": [{
-                                    "answer": data.get("answer") or "",
-                                    "footer": data.get("footer") or {},
-                                }],
+                                "topics": data.get("topics") or [],
+                                "answers": [data],
                             }
                     answers_list = [
                         a for a in ((extracted or {}).get("answers") or [])
@@ -639,6 +654,7 @@ class ZhihuWorkflow(WorkflowBase):
                         "can_answer": True,
                         "reason": "",
                         "title": ((extracted or {}).get("title") or q.get("title") or "").strip(),
+                        "topics": extracted.get("topics", q.get("topics")) or [],
                         "answers": answers_list,
                         "answer": first_ans["answer"],
                         "footer": first_ans.get("footer") or {},
@@ -676,7 +692,7 @@ class ZhihuWorkflow(WorkflowBase):
 
         1. recall()：多源召回（热题雷达 + 推荐页 DOM + 作者池），默认分配 3 实时 + 2 探索开页；
         2. verify()：逐题检查可答性与前几条可见回答，用「年龄感知赞门槛 + 叙事故事实证」
-           淘汰书单/教程/干货讨论（无标题猜词、无随重试自动降标）；
+           先检查官方标签，再淘汰书单、教程和干货讨论；
         3. select()：唯一终选函数，按 S = daily_pv / sqrt(1 + daily_new_answers)、探索配额
            与单一本地字符 n-gram 去重选出最优 1 题，并把本轮所有候选与淘汰原因写入遥测日志。
         """
@@ -705,13 +721,17 @@ class ZhihuWorkflow(WorkflowBase):
         candidate_logs = []
 
         for r in results:
-            q = r.get("q") or {}
-            q_title = r.get("title") or q.get("title") or ""
+            q, raw_answers = _verification_input(r)
+            q_title = q["title"]
             q_qid = q.get("qid") or topic_selector._canonical_qid(q.get("href"))
             base_log = {
                 "qid": q_qid,
                 "title": q_title[:80],
                 "source": q.get("source") or q.get("radar_source") or "",
+                "topics": q["topics"],
+                "topic_tier": None,
+                "expand_state": "unknown",
+                "is_paid_yanxuan": False,
                 "daily_pv": q.get("daily_pv"),
                 "daily_new_answers": topic_selector._extract_daily_new_answers(q),
                 "opportunity_s": q.get("opportunity_s"),
@@ -724,13 +744,6 @@ class ZhihuWorkflow(WorkflowBase):
                 candidate_logs.append(base_log)
                 continue
 
-            raw_answers = r.get("answers")
-            if not isinstance(raw_answers, list) or not raw_answers:
-                if (r.get("answer") or "").strip():
-                    raw_answers = [{"answer": r["answer"], "footer": r.get("footer") or {}}]
-                else:
-                    raw_answers = []
-
             ver = topic_selector.verify_question_answers(
                 q,
                 raw_answers,
@@ -740,6 +753,16 @@ class ZhihuWorkflow(WorkflowBase):
                 likes_gate_enabled=ENABLE_MATERIAL_LIKES_GATE,
                 unknown_likes_policy=MATERIAL_UNKNOWN_LIKES_POLICY,
                 story_filter_enabled=ENABLE_STORY_FILTER,
+            )
+            # 通过时记录实际入选回答；被拒时保留首条预览的诊断信息。
+            evidence = ver.get("verification") or next((a for a in raw_answers if isinstance(a, dict)), {})
+            base_log.update(
+                topics=ver.get("topics", q["topics"]),
+                topic_tier=ver.get("topic_tier", "broad"),
+                topics_missing=ver.get("topics_missing", not q["topics"]),
+                expand_state=evidence.get("expand_state") or "unknown",
+                is_paid_yanxuan=evidence.get("is_paid_yanxuan") is True,
+                has_fiction_disclaimer=evidence.get("has_fiction_disclaimer") is True,
             )
             if not ver["verified"]:
                 if ver.get("likes_rejected") or ver.get("narrative_rejected"):
@@ -1252,7 +1275,7 @@ class ZhihuWorkflow(WorkflowBase):
     # 步骤4：发布到知乎（DOM）
     # ============================================================
 
-    def publish(self, story, title, url, md_path=None):
+    def publish(self, story, title, url, md_path=None, *, guarded=False):
         """DOM 发布：写回答 → 编辑器直接写入故事全文。
 
         ★ 不采用导入文档上传：上传 API 全 200 但服务端草稿不更新
@@ -1277,12 +1300,15 @@ class ZhihuWorkflow(WorkflowBase):
         # 一次性定位到目标 URL（幂等跳过只用于提取环节的重进）
         browser.open_question(url, force=True)
 
-        saved = browser.publish_story(story, question_url=url)
+        saved = browser.publish_story(story, question_url=url, **({"require_empty": True} if guarded else {}))
         if not saved:
             raise RuntimeError(
                 "编辑器写入后服务端草稿未在等待窗口内确认"
                 "（请打开浏览器人工确认草稿后手动发布）")
         log.info("  服务端草稿已确认（编辑器写入通道）")
+        if guarded:
+            # 接力调用方先复读服务端全文，再与已存在同稿的恢复路径统一关联演进记录。
+            return md_abs_path
         try:
             from core import evolution
             from applications.zhihu_story.browser_utils import story_markdown_to_html
@@ -1458,15 +1484,11 @@ class ZhihuWorkflow(WorkflowBase):
                                     f"{MAX_TOTAL_ATTEMPTS}，停止采集")
                         break
 
-                    q = r["q"]
-                    title = r.get("title") or q.get("title") or ""
+                    q, raw_answers = _verification_input(r)
+                    title = q["title"]
                     if not (r["can_answer"] and title):
                         log.warning("    ✗ 不可回答或提取失败，跳过")
                         continue
-                    raw_answers = r.get("answers") or (
-                        [{"answer": r.get("answer") or "", "footer": r.get("footer") or {}}]
-                        if (r.get("answer") or "").strip() else []
-                    )
                     ver = topic_selector.verify_question_answers(
                         q,
                         raw_answers,

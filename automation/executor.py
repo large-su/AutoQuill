@@ -6,6 +6,7 @@
   - publish_drafts（M2）→ applications/zhihu_story 的草稿发布能力；
   - checkin / reply_comment → 已有打卡巡检、评论回复能力；
   - feedback_refresh → 已发布内容看板刷新和逐作品反馈观测。
+  - prepare_relay → 人工接力选题和提示词封装。
   登记表里没有的类型返回「未知任务类型」，不假装成功。
 
 异常语义（调度器据此决策，不混为一谈）：
@@ -13,6 +14,7 @@
   NeedHuman     登录失效 / 通道未配置 / 验证码 → 暂停全部自动化并通知用户。
 """
 
+import datetime
 import logging
 import time
 
@@ -556,12 +558,89 @@ def _feedback_refresh(job, should_stop=None, progress=None):
             "message": message, "artifacts": artifacts}
 
 
+def _prepare_relay(job, should_stop=None, progress=None):
+    """定时准备人工接力卡。只做选题和提示词封装，不发送模型请求。"""
+    if job.get("dry_run"):
+        return {"ok": False, "units": 0, "status": STATUS_SKIPPED,
+                "message": "人工接力备料不支持演练，未创建卡片", "artifacts": []}
+
+    params = job.get("params") or {}
+    # ``count=0`` is an intentional no-op, not a missing value that should
+    # fall back to the materialized job units.
+    requested_raw = params["count"] if "count" in params else job.get("units", 0)
+    requested = min(3, max(0, int(requested_raw or 0)))
+    if requested <= 0:
+        return {"ok": False, "units": 0, "status": STATUS_SKIPPED,
+                "message": "人工接力备料配额为 0", "artifacts": []}
+
+    from core import prompt_relay
+    from web_drivers.browser_pool import ProfileBusy, WorkflowCancelled
+    from webui.browser_tasks import (
+        _RELAY_PREPARE, release_browser_task, try_acquire_browser_task,
+    )
+
+    def report(payload):
+        _RELAY_PREPARE.update(progress=payload["message"], count=payload["count"])
+        if progress:
+            progress(payload)
+
+    acquired, note = try_acquire_browser_task(
+        _RELAY_PREPARE, initial_updates={"progress": "定时准备人工接力素材…",
+                                        "count": 0, "target": requested, "task_id": ""})
+    if not acquired:
+        raise BrowserBusy(note or "浏览器正被其它任务占用")
+
+    status, message, count, need_login = "error", "", 0, False
+    try:
+        # 先获得席位再读取，避免漏算刚刚在手动任务中创建的卡片。
+        today = datetime.date.today().isoformat()
+        pending = sum(row.get("status") in prompt_relay.PENDING_STATES
+                      and str(row.get("created_at") or "").startswith(today)
+                      for row in prompt_relay.list_relay_tasks())
+        needed = requested - pending
+        if needed <= 0:
+            status = "done"
+            message = "今日已有 %d 张待写人工接力卡，未重复准备" % pending
+            return {"ok": True, "units": 0, "status": STATUS_DONE,
+                    "message": message, "artifacts": []}
+
+        _RELAY_PREPARE.update(target=needed)
+        result = prompt_relay.prepare_relay_tasks(
+            count=needed, prepared_by="automation", should_stop=should_stop, progress=report)
+        ids = [row["id"] for row in result["created"]]
+        count = len(ids)
+        status = "done" if count else "error"
+        message = "已准备 %d 张人工接力卡" % count
+        if result.get("error"):
+            message += "，" + result["error"]
+        return {"ok": bool(count), "units": count, "status": STATUS_DONE if count else STATUS_FAILED,
+                "message": message, "artifacts": ids}
+    except WorkflowCancelled:
+        status, message = "done", "自动化已停止，当前作业已取消"
+        return {"ok": False, "units": 0, "status": STATUS_SKIPPED,
+                "message": message, "artifacts": []}
+    except ProfileBusy as exc:
+        message = str(exc)
+        raise BrowserBusy(message) from exc
+    except Exception as exc:
+        message = str(exc)
+        if prompt_relay.is_zhihu_login_error(exc):
+            need_login = True
+            raise NeedHuman(message) from exc
+        raise
+    finally:
+        release_browser_task(_RELAY_PREPARE, status=status, updates={
+            "progress": message, "count": count, "need_login": need_login,
+            "error": message if status == "error" else ""})
+
+
 _HANDLERS = {
     "full_chain": _full_chain,
     "publish_drafts": _publish_drafts,
     "checkin": _checkin,
     "reply_comment": _reply_comment,
     "feedback_refresh": _feedback_refresh,
+    "prepare_relay": _prepare_relay,
 }
 
 

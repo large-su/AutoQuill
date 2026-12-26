@@ -101,6 +101,19 @@ TASK_TYPES = {
         "params": {},
         "cap_fixed": True,
     },
+    "prepare_relay": {
+        "label": "人工接力备料",
+        "unit": "篇",
+        "lane": 5,
+        "implemented": True,
+        "default_cap": 1,
+        "max_cap": 3,
+        "job_mode": "single",
+        "axis": "single",
+        "default_window": {"start": "08:00", "end": "12:00"},
+        "desc": "定时完成精准选题与 Prompt 封装，生成待写卡片（0 大模型调用），等待你复制到外部模型创作",
+        "params": {},
+    },
 }
 
 # 执行顺序上的偏好（同一分钟到点时按此排序）：
@@ -108,7 +121,7 @@ TASK_TYPES = {
 # ★ 打卡检查排在最后不是"顺手"，是语义：它要确认的是"今天该做的都做完了没"。
 #   真正的保障是 planner 的「阶段闸门」（single_stage），这里只是同刻排序的兜底。
 TASK_PRIORITY = {"publish_drafts": 0, "full_chain": 1, "reply_comment": 2,
-                 "checkin": 3, "feedback_refresh": 4}
+                 "checkin": 3, "feedback_refresh": 4, "prepare_relay": 5}
 
 # 全局去碰撞：任意两个作业至少隔开的分钟数（避免同一分钟挤成一堆）
 DECOLLISION_MINUTES = 15
@@ -163,6 +176,8 @@ def _norm_task(task_type, raw):
         cap = max(0, int(cap))
     except (TypeError, ValueError):
         cap = meta["default_cap"]
+    if task_type == "prepare_relay":
+        cap = min(int(meta.get("max_cap", 3)), cap)
     params = copy.deepcopy(meta["params"])
     if isinstance(raw.get("params"), dict):
         params.update(raw["params"])
