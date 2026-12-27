@@ -12,7 +12,7 @@ import threading
 from applications.zhihu_story.browser_utils import (
     normalize_question_url, page_needs_login, story_markdown_to_html,
 )
-from core import evolution, feedback_loop, paths, story_studio, topic_ledger, topic_selector
+from core import evolution, feedback_loop, paths, reference_corpus, story_studio, topic_ledger, topic_selector
 from core.llm_route import route_scope
 from core.story_text import ensure_story_content, story_content_issues
 from core.zhihu_format import format_zhihu_story, zhihu_format_audit
@@ -143,12 +143,18 @@ def _browser_scope(event, should_stop, *, auto_recommend=False):
             close_shared_browser(only_if_owner=True)
 
 
-def _new_card(wf, title, answer, footer, url, prepared_by):
+def _new_card(wf, title, answer, footer, url, prepared_by, *, include_ref_excerpt=False):
     meta = getattr(wf, "last_topic_meta", None) or {}
     author = wf.author or ""
     likes = meta.get("q_ref_likes")
+    eff_likes = likes if likes is not None else footer.get("likes")
+    use_excerpt = bool(include_ref_excerpt)
     prompt = story_studio.build_web_single_pass_prompt(
-        title, ref_answer=answer, **story_studio.local_prompt_context(author))
+        title, ref_answer=answer, include_ref_excerpt=use_excerpt,
+        **story_studio.local_prompt_context(author))
+    # 静默沉淀高质量参考回答到本地去重资产库，零额外请求、绝不阻断备料
+    reference_corpus.record_zhihu_reference(
+        title, answer, url=url, likes=eff_likes, footer=footer)
     now = _now()
     return dict(
         id=f"rel_{datetime.now():%Y%m%d_%H%M%S}_{secrets.token_hex(4)}",
@@ -157,8 +163,9 @@ def _new_card(wf, title, answer, footer, url, prepared_by):
         track=meta.get("q_track") or "", source=meta.get("q_source_pool") or "",
         decision_mode=meta.get("q_decision_mode") or "", daily_pv=meta.get("q_daily_pv"),
         daily_new_answers=meta.get("q_new_answers"), opportunity_s=meta.get("q_opportunity_s"),
-        ref_likes=likes if likes is not None else footer.get("likes"), ref_chars=len(answer),
-        author_profile=author, prompt=prompt, reference_answer=answer, topic_meta=meta,
+        ref_likes=eff_likes, ref_chars=len(answer),
+        author_profile=author, include_ref_excerpt=use_excerpt,
+        prompt=prompt, reference_answer=answer, topic_meta=meta,
         raw_story="", formatted_story="", check_result=None, revision_prompt="",
         revision=1, md_path="", save_note="", prepared_by=prepared_by,
         created_at=now, updated_at=now, saved_at="")
@@ -183,7 +190,8 @@ def _insert(card):
         _write(cards)
 
 
-def prepare_relay_tasks(count=1, *, prepared_by="manual", should_stop=None, progress=None):
+def prepare_relay_tasks(count=1, *, prepared_by="manual", should_stop=None, progress=None,
+                        include_ref_excerpt=False):
     if type(count) is not int or not 1 <= count <= 3:
         raise ValueError("备料数量必须是 1 至 3 的整数")
     if prepared_by not in ("manual", "automation"):
@@ -209,7 +217,9 @@ def prepare_relay_tasks(count=1, *, prepared_by="manual", should_stop=None, prog
                     raise ValueError("没有提取到完整的问题与参考回答")
                 if url in avoid or topic_ledger.canonical_qid(url) in avoid:
                     raise RelayConflict("该问题已有卡片或草稿")
-                card = _new_card(wf, title, answer, footer or {}, url, prepared_by)
+                card = _new_card(
+                    wf, title, answer, footer or {}, url, prepared_by,
+                    include_ref_excerpt=bool(include_ref_excerpt))
                 _insert(card)
                 created.append(card)
                 avoid.update((url, card["qid"]))
@@ -221,6 +231,33 @@ def prepare_relay_tasks(count=1, *, prepared_by="manual", should_stop=None, prog
                 error = str(exc) or "接力备料失败"
                 break
     return dict(ok=bool(created), created=created, count=len(created), requested=count, error=error)
+
+
+def rebuild_relay_prompt(task_id, *, include_ref_excerpt=None, expected_revision=None):
+    """纯本地重装卡片 Prompt（零浏览器、零大模型），用于即时切换前 200 字参考切片或升级新版提示词。"""
+    with _LOCK:
+        cards = _read()
+        card = _find(cards, task_id)
+        _assert_editable(card, revision=expected_revision)
+        use_excerpt = (
+            bool(card.get("include_ref_excerpt"))
+            if include_ref_excerpt is None
+            else bool(include_ref_excerpt)
+        )
+        prompt = story_studio.build_web_single_pass_prompt(
+            card["title"],
+            ref_answer=card.get("reference_answer") or "",
+            include_ref_excerpt=use_excerpt,
+            **story_studio.local_prompt_context(card.get("author_profile") or ""),
+        )
+        card.update(
+            include_ref_excerpt=use_excerpt,
+            prompt=prompt,
+            revision=card["revision"] + 1,
+            updated_at=_now(),
+        )
+        _write(cards)
+        return card
 
 
 def _validate_story(raw):

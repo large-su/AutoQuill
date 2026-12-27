@@ -36,6 +36,7 @@ data/drafts_*.json
 # 个人资产（作者蒸馏档案、元学习知识库——只留本地，不入库）
 data/authors/
 data/meta/
+data/reference_corpus/
 
 # 运行产物
 logs/
@@ -63,6 +64,8 @@ data/state/funnel_metrics.json.*.tmp
 data/state/route_metrics.json
 data/state/route_metrics.tmp
 data/state/route_metrics.json.*.tmp
+data/state/relay_tasks.json
+data/state/relay_tasks.json.tmp
 
 # Python
 __pycache__/

@@ -123,12 +123,12 @@ class ZhihuTypographyFormatterTest(unittest.TestCase):
 class StudioZhihuSpecIntegrationTest(unittest.TestCase):
     def test_studio_length_policy_and_prompts_embed_zhihu_spec(self):
         policy = resolve_studio_length_policy("有没有让人欲罢不能的悬疑故事？")
-        self.assertEqual(policy["target"], (4500, 7500))
+        self.assertEqual(policy["target"], (4000, 5200))
         self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (3000, 2600, 15000))
-        self.assertEqual((policy["min_chapters"], policy["target_chapters"]), (4, 7))
+        self.assertEqual((policy["min_chapters"], policy["target_chapters"]), (4, 5))
 
         prompt = studio.build_web_single_pass_prompt("有没有让人毛骨悚然的灵异故事？")
-        for needle in ("100–160 字", "直角引号「」", "6–8 节", "对话单独成段", "形容词替读者解释情绪"):
+        for needle in ("100–150 字", "直角引号「」", "分成 5 节", "对话单独成段", "形容词替读者解释情绪"):
             self.assertIn(needle, prompt)
 
     def test_deterministic_check_flags_bloated_lead_and_allows_crisp_zhihu_short_paras(self):
@@ -181,7 +181,7 @@ class StudioZhihuSpecIntegrationTest(unittest.TestCase):
 
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["studio_meta"]["web_sends"], 1)
-        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.6.6-zhihu-spec")
+        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.9.0-yanxuan-soul")
         story = result["story"]
         self.assertNotIn("“", story)
         self.assertNotIn("”", story)

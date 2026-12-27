@@ -625,10 +625,14 @@
             <span class="relay-step-num">1</span>
             <b>复制完整 Prompt 去 Gemini / 网页模型生成</b>
             <span class="relay-step-meta" id="relayPromptChars"></span>
-            <button class="btn primary sm" id="btnRelayCopyPrompt" style="margin-left:auto">📋 一键复制 Prompt</button>
+            <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);cursor:pointer;margin-left:auto" title="可选附带本题高赞回答开篇前 200 字语感切片，供旗舰模型参考起手钩子与口吻（严禁借人物或情节，默认关闭）">
+              <input type="checkbox" id="relayIncludeRefExcerpt">
+              <span>附高赞前200字切片</span>
+            </label>
+            <button class="btn primary sm" id="btnRelayCopyPrompt" style="margin-left:8px">📋 一键复制 Prompt</button>
           </div>
           <details id="relayPromptDetails">
-            <summary>查看完整 Prompt 原文（已融合知乎体规范、去量化红线与文风签名）</summary>
+            <summary>查看完整 Prompt 原文（已融合 v6.9 盐选写魂、长短错落与去量化红线）</summary>
             <pre class="relay-pre" id="relayPromptBody"></pre>
           </details>
         </section>

@@ -377,9 +377,11 @@ def api_authors():
             if not profile:
                 continue
             sig = profile.get("signature") or {}
+            from core.story_studio import is_legacy_author_profile
             authors.append({
                 "name": name,
                 "general": is_general,
+                "legacy": False if is_general else is_legacy_author_profile(profile),
                 "profiled_at": profile.get("profiled_at", ""),
                 "stories_count": len(profile.get("source_stories") or []),
                 "style": (sig.get("style") or "")[:40],

@@ -2750,27 +2750,28 @@
       ],
       "writing_code_id": "e1bd77f0feae5f65fd665ebee5011d06cbc9194f3d7e537a6f8abddf762eba4f",
       "provenance": "git-tag",
-      "interval_end": "2026-12-26T08:59:01+00:00"
+      "interval_end": "2026-12-26T16:59:02+08:00"
     },
     {
       "version": "6.8.2",
       "tag": "v6.8.2",
-      "commit": null,
-      "source_commit": null,
+      "commit": "b6d51b93a1a5b43ebf87d9b2baa167e707ddc897",
+      "source_commit": "b6d51b93a1a5b43ebf87d9b2baa167e707ddc897",
       "parent": "17a098aa02dc1fb7cccfc27955b0c9f9f20fcd78",
       "date": "2026-12-26",
-      "released_at": "2026-12-26T08:59:01+00:00",
-      "release_time_source": "build-time-estimate",
+      "released_at": "2026-12-26T16:59:02+08:00",
+      "release_time_source": "git-commit",
       "summary": "v6.8.2: 修复登录态吸顶双标题与热评操作栏 DOM 误杀，并统一收严为仅接受 A 档明确故事标签",
       "summaries": [
         "v6.8.2: 修复登录态吸顶双标题与热评操作栏 DOM 误杀，并统一收严为仅接受 A 档明确故事标签"
       ],
-      "changed_file_count": 15,
+      "changed_file_count": 16,
       "changed_files": [
         "CHANGELOG.md",
         "README.md",
         "applications/zhihu_story/browser_utils.py",
         "config/story.py",
+        "core/evolution_history.json",
         "core/topic_selector.py",
         "core/version.py",
         "installer/AutoQuill.iss",
@@ -2789,6 +2790,57 @@
         "core/topic_selector.py"
       ],
       "writing_code_id": "d642adb95ac13e4f943e1595f66d6d947813f200ac5360a425fd348c56274c0f",
+      "provenance": "git-tag",
+      "interval_end": "2026-12-27T06:12:34+00:00"
+    },
+    {
+      "version": "6.9.0",
+      "tag": "v6.9.0",
+      "commit": null,
+      "source_commit": null,
+      "parent": "b6d51b93a1a5b43ebf87d9b2baa167e707ddc897",
+      "date": "2026-12-27",
+      "released_at": "2026-12-27T06:12:34+00:00",
+      "release_time_source": "build-time-estimate",
+      "summary": "v6.9.0: 全面升级盐选写魂、长短错落节奏与去量化不退化工艺，自动退役旧版单作者跨题材污染，新增本地去重参考故事资产库及人工接力前 200 字语感切片开关",
+      "summaries": [
+        "v6.9.0: 全面升级盐选写魂、长短错落节奏与去量化不退化工艺，自动退役旧版单作者跨题材污染，新增本地去重参考故事资产库及人工接力前 200 字语感切片开关"
+      ],
+      "changed_file_count": 25,
+      "changed_files": [
+        ".gitignore",
+        "CHANGELOG.md",
+        "README.md",
+        "config/builtin_general_profile.json",
+        "core/prompt_relay.py",
+        "core/reference_corpus.py",
+        "core/story_length.py",
+        "core/story_studio.py",
+        "core/version.py",
+        "core/zhihu_format.py",
+        "docs/WRITING-STRATEGY.md",
+        "docs/YANXUAN-STORY-CRAFT.md",
+        "installer/AutoQuill.iss",
+        "tests/test_v62_story_studio.py",
+        "tests/test_v64_yanxuan_and_isolation.py",
+        "tests/test_v65_hooks_and_antiquant.py",
+        "tests/test_v666_zhihu_format.py",
+        "tests/test_v66_light_harness_isolation.py",
+        "tests/test_v69_shortbeat_and_nonregression.py",
+        "webui/api_settings.py",
+        "webui/relay_api.py",
+        "webui/static/app.js",
+        "webui/static/index.html",
+        "webui/static/relay.js",
+        "workflows/zhihu.py"
+      ],
+      "change_kind": "mixed",
+      "writing_files_changed": [
+        "core/story_length.py",
+        "core/story_studio.py",
+        "core/zhihu_format.py"
+      ],
+      "writing_code_id": "858d113440099b93804783f51f88c9e7f6fc84ce81273602cc6b504b99cf3154",
       "provenance": "working-tree",
       "pending": true,
       "interval_end": null

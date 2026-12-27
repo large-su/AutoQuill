@@ -372,6 +372,12 @@
     const promptText = task.prompt || "";
     if ($("relayPromptChars")) $("relayPromptChars").textContent = promptText.length + " 字";
     if ($("relayPromptBody")) $("relayPromptBody").textContent = promptText;
+    const excerptChk = $("relayIncludeRefExcerpt");
+    if (excerptChk) {
+      excerptChk.checked = !!task.include_ref_excerpt;
+      excerptChk.disabled = task.status === "saving" || task.status === "saved"
+        || task.status === "discarded" || relayBusyLocal || !task.ref_chars;
+    }
 
     // 严格维护本地编辑版本号（lastLoadedRevision）：绝不用轮询新版本号静默覆盖未提交编辑的基准版本
     const ta = $("relayStoryInput");
@@ -532,6 +538,43 @@
       }
     } catch (_) {
       setMsg("relayPrepMsg", "网络异常，无法启动备料", "err");
+    } finally {
+      relayBusyLocal = false;
+      await loadRelay();
+    }
+  }
+
+  async function toggleRefExcerpt() {
+    const task = findTask(selectedTaskId);
+    const chk = $("relayIncludeRefExcerpt");
+    if (!task || !chk) return;
+    const want = !!chk.checked;
+    const reqTaskId = task.id;
+    const reqRev = Number(task.revision || 1);
+    relayBusyLocal = true;
+    chk.disabled = true;
+    try {
+      const r = await fetch("/api/relay/tasks/" + encodeURIComponent(reqTaskId) + "/prompt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ include_ref_excerpt: want, revision: reqRev }),
+      });
+      const d = await r.json().catch(function () { return {}; });
+      if (!r.ok) {
+        chk.checked = !want;
+        setSaveFeedback(reqTaskId, d.detail || "切换参考切片失败，请刷新重试", "err");
+      } else {
+        if (d.task && d.task.revision) lastLoadedRevision = Number(d.task.revision);
+        setSaveFeedback(
+          reqTaskId,
+          want ? "✓ 已在 Prompt 中附带前 200 字高赞开篇语感切片（严禁借情节）"
+               : "✓ 已切回纯净无原文 Prompt 模式",
+          "ok"
+        );
+      }
+    } catch (_) {
+      chk.checked = !want;
+      setSaveFeedback(reqTaskId, "网络异常，无法切换参考切片", "err");
     } finally {
       relayBusyLocal = false;
       await loadRelay();
@@ -726,6 +769,9 @@
           copyText(task.prompt, $("btnRelayCopyPrompt"), "✓ 已复制 Prompt（" + task.prompt.length + "字）");
         }
       });
+    }
+    if ($("relayIncludeRefExcerpt")) {
+      $("relayIncludeRefExcerpt").addEventListener("change", toggleRefExcerpt);
     }
     if ($("btnRelayCopyRev")) {
       $("btnRelayCopyRev").addEventListener("click", function () {

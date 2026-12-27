@@ -289,7 +289,7 @@ def _outer_split_points(para):
     return points
 
 
-def _split_one_paragraph(para, max_len=72, trigger_len=85):
+def _split_one_paragraph(para, max_len=60, trigger_len=72):
     """将单段超长正文按安全句末边界拆分为移动端友好的知乎短段。"""
     if len(para) <= trigger_len or is_chapter_heading_line(para):
         return [para]
@@ -375,7 +375,7 @@ def _merge_broken_single_newlines(raw_text):
     return "\n\n".join(merged_blocks)
 
 
-def split_zhihu_paragraphs(text, max_len=72, trigger_len=85):
+def split_zhihu_paragraphs(text, max_len=60, trigger_len=72):
     """知乎移动端排版：顶格去缩进、去装饰分隔线、修复句中误换行、每段空行隔开、拆超长砖墙段。"""
     if not text or not str(text).strip():
         return text
@@ -472,7 +472,7 @@ def auto_insert_section_numbers(text, *, min_chars=3000, min_sections=5, max_sec
     return "\n\n".join(out)
 
 
-def format_zhihu_story(text, *, max_para_len=72, trigger_para_len=85):
+def format_zhihu_story(text, *, max_para_len=60, trigger_para_len=72):
     """知乎体终稿标准化主入口（确定性、严格幂等、不掩盖元内容故障）。"""
     if not text or not str(text).strip():
         return text

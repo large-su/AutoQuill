@@ -5,6 +5,29 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.9.0 — 2026-12-27
+
+### Added
+
+- **本地去重参考故事资产库（`core/reference_corpus.py`、`core/prompt_relay.py`、`workflows/zhihu.py`）**：
+  - 新增 `core/reference_corpus.py`，在用户数据目录 `data/reference_corpus/reference_corpus.sqlite3` 建立按 `(kind, source_key)` 与 `(kind, content_sha256)` 双键去重的本地 SQLite 资产库，同时自动计算确定性节奏指标（首段/首句/前 150 字段数与均长、段均/P90、句均/P90/标准差、对话占比）；
+  - 支持幂等归档历史盐选会员研究稿（`import_yanxuan_study_files()`，自动剥离元信息并跳过盲评/对照草稿），后续新抽读盐选前可先通过 `has_source()` 避重，绝不重复看同一篇；
+  - 日常自动化选题（`workflows/zhihu.py::extract_content()`）与人工接力备料（`core/prompt_relay.py::_new_card()`）抓到达标高赞知乎参考回答后静默沉淀入库（零额外请求、零阻塞），为未来大模型跃迁后的离线复蒸馏持续积累素材。
+- **人工接力工作台可选「附高赞前 200 字语感切片」即时切换（`core/story_studio.py`、`core/prompt_relay.py`、`webui/relay_api.py`、`webui/static/index.html`、`webui/static/relay.js`）**：
+  - `build_web_single_pass_prompt()` 新增默认关闭的 `include_ref_excerpt=False` 开关：自动化链路严格保持零参考原文防洗稿；人工接力工作台在 Step 1 新增可选勾选「附高赞前200字切片」，通过零浏览器接口 `POST /api/relay/tasks/{task_id}/prompt`（`rebuild_relay_prompt()`）即时重装卡片 Prompt，供旗舰网页模型参考起手钩子与口吻节奏，并附严格禁借人物/职业/事件指令与本地 `originality` 查重兜底。
+- **确定性首屏过肥、长句泡沫与「我叫XX」履历门禁（`core/story_studio.py`）**：
+  - `deterministic_studio_check()` 新增零 LLM `_rhythm_and_bloat_audit()` 软体检，精准捕获肥首屏、超长句修饰泡沫（句均 ≥28 字且 ≥42 字长句 ≥20%）及第 1 节「我叫XX，……」履历式刹车，并在 30 篇盐选与历史基准稿上验证零误杀；同时保持 `core/detectors.py::check_numeric_overload()` 文学去量化红线零放松。
+
+### Changed
+
+- **Story Studio v6.9.0 盐选写魂、长短错落与去量化单调不退化升级（`core/story_studio.py`、`core/story_length.py`、`core/zhihu_format.py`、`config/builtin_general_profile.json`）**：
+  - 经 5 轮纯元宝无头真机真题实测（V1→V5）与 15 篇盐选会员全文对标，将常规非显式目标篇幅由 `4,500–7,500 字 / 6–8 节` 校准为高赞黄金窗 `4,000–5,200 字 / 5 节`（软/硬下限 `3,000 / 2,600` 字），`zhihu_format.py` 移动段落墙拆分阈值由 `72/85` 收紧至 `60/72` 字；
+  - 全面融合盐选爆款底层四魂：反常规高反差核心引擎（显式避开相亲拼桌、租假男友、隐瞒怪病等公版套路）、第 1 节立人设名场面禁倒叙水前戏、主角自带弹幕冷幽默与 30%–38% 有效交锋对话（禁查户口问答）、长短句错落爆破（22–32 字扎实中句配 4–12 字短刀吐槽，打破均质节拍器），并在 Prompt 末尾固钉 100–150 字导语与 1–5 纯数字分节硬核自检、补禁「第一条/第二条/第三条」条列清单量化及扩展高频套路名防撞表；
+  - `_reference_craft_cue()` 升级接入 `story_prompt.analyze_reference_opening()` 零 LLM 起手式识别、对话占比与 P90 长短起伏区间（零原文、零额外调用），自动化 Web 与人工接力双链路同步生效。
+- **「作者签名」精简转型与旧版跨题材污染自动退役（`core/story_studio.py`、`webui/api_settings.py`、`webui/static/app.js`）**：
+  - 新增 `is_legacy_author_profile()` 自动识别 2026-12 前提炼或含惊悚/撕裂词条的旧版单作者签名（如旧版 `卫雨`），在 Studio 单发成稿时自动让位给 v6.9 赛道盐选通用工艺并保留用户磁盘文件不动；同时强化 `render_studio_voice()` 跨题材惊悚词脱敏，并在 Web 控制台文风下拉明确标注推荐的「通用（盐选赛道工艺）」与旧版签名退役提示。
+- 新增 `tests/test_v69_shortbeat_and_nonregression.py` 回归套件并同步更新 `docs/YANXUAN-STORY-CRAFT.md`、`docs/WRITING-STRATEGY.md` 及相关单测基线。
+
 ## v6.8.2 — 2026-12-26
 
 ### Fixed

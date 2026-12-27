@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import statistics
 import tempfile
 import threading
 import time
@@ -39,7 +40,7 @@ _LEGACY_MECHANICAL_CLAUSE_RE = re.compile(
     r"|感官写实驱动|情绪由动作外化|情绪压入短句|常用重复短句|短句\+白描"
     r"|偶现.{0,8}视角.{0,6}插叙|切换至对方视角"
     r"|几乎不写抽象心理|不写抽象心理|很少使用感叹号|极少使用长句|避免长段落|避免高密度比喻"
-    r"|零修辞洁癖"
+    r"|零修辞洁癖|焦虑、锋利|恐怖处逼近身体惊悚|伪甜蜜\+真撕裂|伪温柔|制造爽感或惊悚"
 )
 
 
@@ -60,6 +61,28 @@ def _sanitize_voice_text(value):
         kept = [p.strip(" ，,；;。") for p in sub if p.strip() and not _LEGACY_MECHANICAL_CLAUSE_RE.search(p)]
         return ("，".join(kept))[:130] if kept else ""
     return ("".join(kept))[:130]
+
+
+_LEGACY_POISON_RE = re.compile(r"恐怖处逼近身体惊悚|伪甜蜜\+真撕裂|焦虑、锋利")
+
+
+def is_legacy_author_profile(author_profile):
+    """识别 2026-12 前提炼或带跨题材惊悚污染的旧版单作者签名（v6.9 自动让位给赛道工艺）。"""
+    if not isinstance(author_profile, dict):
+        return False
+    name = str(author_profile.get("author") or "").strip()
+    if name in ("", "通用"):
+        return False
+    profiled_at = str(author_profile.get("profiled_at") or "").strip()
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})", profiled_at)
+    if m and m.group(1) < "2026-12-01":
+        return True
+    sig = author_profile.get("signature")
+    if isinstance(sig, dict):
+        raw_sig = " ".join(str(v) for v in sig.values() if isinstance(v, str))
+        if _LEGACY_POISON_RE.search(raw_sig):
+            return True
+    return False
 
 
 def render_studio_voice(author_profile):
@@ -277,15 +300,111 @@ def _choppy_paragraph_ratio(text):
     return short_n / len(paras)
 
 
+_STOCK_AI_NAMES = ("周砚", "沈砚", "陆沉舟", "陆行舟", "林晚", "苏晚", "林澈", "陈默", "陈屿", "顾怀山")
+_RESUME_OPENING_RE = re.compile(r"(?:^|\n)我叫[\u4e00-\u9fff]{2,3}[，,]")
+
+
+def _rhythm_and_bloat_audit(text):
+    """本地确定性短拍节奏与修饰长句检测（零 LLM 调用，面向盐选首屏与正文呼吸感）。"""
+    raw = (text or "").strip()
+    if not raw:
+        return dict(
+            first_sent_chars=0, head_para_count=0, head_para_avg=0.0,
+            avg_sent_chars=0.0, long_sent_ratio=0.0, sec1_resume_opening=False,
+        )
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    paras = []
+    first_ch_idx = None
+    for idx, ln in enumerate(lines):
+        if is_chapter_heading_line(ln):
+            if first_ch_idx is None:
+                first_ch_idx = idx
+            continue
+        paras.append(ln)
+    if not paras:
+        return dict(
+            first_sent_chars=0, head_para_count=0, head_para_avg=0.0,
+            avg_sent_chars=0.0, long_sent_ratio=0.0, sec1_resume_opening=False,
+        )
+    sents = []
+    for p in paras:
+        # 区分「叙述提示语：「对话」」边界，避免把叙述+对话硬算成单个超长句
+        chunks = re.split(r"[。！？!?]+(?:[」』”\"])?|[：:]\s*(?=[「『“\"])", p)
+        for sp in chunks:
+            c = re.sub(r"^[「」『』“”\"\s]+|[「」『』“”\"\s]+$", "", re.sub(r"\s+", "", sp))
+            if len(c) >= 2:
+                sents.append(c)
+    s_lens = [len(s) for s in sents]
+    head_paras = []
+    acc = 0
+    for p in paras:
+        if acc < 150:
+            head_paras.append(p)
+            acc += len(re.sub(r"\s+", "", p))
+        else:
+            break
+    sec1_resume = False
+    if first_ch_idx is not None:
+        sec1_lines = []
+        sec1_chars = 0
+        for ln in lines[first_ch_idx + 1:]:
+            if is_chapter_heading_line(ln):
+                break
+            sec1_lines.append(ln)
+            sec1_chars += len(ln)
+            if sec1_chars >= 350:
+                break
+        sec1_resume = bool(_RESUME_OPENING_RE.search("\n".join(sec1_lines)))
+    return dict(
+        para_count=len(paras),
+        unique_sent_count=len(set(sents)),
+        first_sent_chars=s_lens[0] if s_lens else 0,
+        head_para_count=len(head_paras),
+        head_para_avg=round(statistics.mean(len(re.sub(r"\s+", "", p)) for p in head_paras), 1) if head_paras else 0.0,
+        avg_sent_chars=round(statistics.mean(s_lens), 1) if s_lens else 0.0,
+        long_sent_ratio=round(sum(1 for n in s_lens if n >= 42) / max(1, len(s_lens)), 3) if s_lens else 0.0,
+        sec1_resume_opening=sec1_resume,
+    )
+
+
 def _genre_craft_cue(title):
-    """按 2026 知乎精细赛道生成本地锚点提示（0 次 LLM 调用），防全题材坍缩为公文普法剧或低推流鬼故事。"""
+    """按题目意图与 2026 知乎精细赛道生成本地题材归位锚点（0 次 LLM 调用），严防跨题材串味。"""
     from core.topic_strategy import classify_track
     text = str(title or "")
+    if re.search(r"双男主|耽美", text):
+        if re.search(r"甜", text):
+            return (
+                "题材真味锚点（甜向双男主）：聚焦两位男主极鲜明的人设反差、高张力嘴硬互撩、暗爽吃醋与双向明目张胆偏爱"
+                "（别写成纯友情合租室友，也避开「相亲被放鸽子拼桌假扮情侣」的公版套路），"
+                "全程紧扣两人关系筹码步步拉近，绝不塞工具人反派偷文件或跑偏成灵异凶宅！"
+            )
+        return (
+            "题材真味锚点（双男主/强张力）：聚焦两位男主的鲜明人设反差、酸爽推拉、嘴毒交锋与宿命感博弈，"
+            "别让无关案情或工具人反派抢走双人主线！"
+        )
+    if re.search(r"甜到|小甜文|甜宠|睡前.*甜|甜甜", text):
+        return (
+            "题材真味锚点（纯甜/甜宠）：读者点进来就是要看让人嘴角压不住的新鲜心动、毒舌互撩和暗戳戳偏爱。"
+            "立一个反差够大、自带笑点的小设定（避开「过年网上租假男友」「嫌穷分手前男友发达抢亲」「相亲拼桌」等老套桥段），"
+            "绝不跑偏成极品相亲撕逼、豪门冲喜阴谋或查案复仇！"
+        )
+    if re.search(r"沙雕|搞笑|大病|发疯|钝感", text):
+        return (
+            "题材真味锚点（沙雕/反差喜剧）：立一个「主角一本正经的离谱脑回路 × 正常世界剧烈塌房」的永动笑点引擎，"
+            "让同一个荒诞逻辑每节再滚大一层并反杀全场，避开魔教喝毒/鬼屋吐槽/红嫁衣棺材的老套壳，也不写成单纯追东西流水账！"
+        )
+    if re.search(r"细水长流|平平淡淡", text) and re.search(r"古言|古代", text):
+        return (
+            "题材真味锚点（细水长流古言）：写出有烟火气、有鲜明人物怪癖与幽默感的落地古代日常——"
+            "主角有自己的小算盘和活人嘴皮子，两人在切菜算账、避雨护短和彼此试探里一寸寸交付偏爱；"
+            "避开「夫君隐瞒怪病婆婆说不许提」这类苦闷套路，也绝不硬套当众掀嫁妆、查假账或扯朝堂兵权！"
+        )
+
     track = classify_track(text)
     if track == "现实心理悬疑":
         return (
-            "题材真味锚点（现实心理悬疑）：从生活化的反常细节切入（行车记录仪、聊天记录、老宅规矩、枕边人异样或家庭秘密），"
-            "层层剥开身边人的真实算计与人性反转，靠细思恐极的心理压迫与强现实代入抓人，绝不写成廉价鬼怪吓人或干瘪报警判刑！"
+            "题材真味锚点（现实心理悬疑）：从极日常处切入一个让人头皮一炸的反常破绽（避开殡仪馆/遗体化妆/凶宅/翻遗物信慢慢查的拖沓套路），"
+            "围绕同一桩核心谜团每节制造即时危机与认知颠覆（两到三次层层炸裂反转），单主线收紧在 4,000–5,200 字，绝不中途新开无关案子套娃拉长，也不落伪造签字/假账录音/报警判刑！"
         )
     if track == "清醒大女主":
         return (
@@ -307,11 +426,6 @@ def _genre_craft_cue(title):
             "题材真味锚点（古言/宅斗）：立住古代身份礼法、人心算计、清醒主母/庶女格局与锋芒台词，前中段早给亮眼反击，"
             "绝不套用现代办案笔录、账目统计或公文流水账！"
         )
-    if track == "双男主":
-        return (
-            "题材真味锚点（双男主/强张力）：主打鲜明人设反差、酸爽推拉、宿命感交锋与犀利吐槽，前中段早立关系张力，"
-            "绝不让主角憋屈内耗一整篇！"
-        )
     if track == "恐怖灵异":
         return (
             "题材真味锚点（民俗/规则怪谈）：写实打实的诡异规则、邪性反差与认知盲区破局，可与现代日常撞出黑色幽默，"
@@ -322,8 +436,8 @@ def _genre_craft_cue(title):
             "题材真味锚点（情感/推拉/爽文）：拒绝工业糖精与憋屈忍让，主打鲜明活人脾气、信息差反转、早打脸或反差心动！"
         )
     return (
-        "题材真味锚点：死死兑现本题最勾人的现实共鸣、爽点或反转悬念，早给反击与连环局势翻转，"
-        "绝不落入伪造签字、假账本、录音笔与判刑普法套路！"
+        "题材真味锚点：100% 兑现本题最勾人的核心阅读期待，立住持续运转的故事引擎，"
+        "绝不跨题材串味，绝不落入冲喜/凶宅或伪造签字、假账本、录音笔与判刑普法套路！"
     )
 
 
@@ -410,10 +524,41 @@ def deterministic_studio_check(story, title, ref_answer="", *, raw_length=None):
     stats["choppy_ratio"] = round(choppy_ratio, 2)
     if choppy_ratio >= 0.65:
         soft.append("机械碎句换行过多（超六成正文段过短），请将叙事推进合并为有呼吸的自然段")
+    rhythm = _rhythm_and_bloat_audit(formatted or text)
+    stats.update(
+        first_sent_chars=rhythm["first_sent_chars"],
+        head_para_count=rhythm["head_para_count"],
+        head_para_avg=rhythm["head_para_avg"],
+        avg_sent_chars=rhythm["avg_sent_chars"],
+        long_sent_ratio=rhythm["long_sent_ratio"],
+        sec1_resume_opening=rhythm["sec1_resume_opening"],
+    )
+    if (
+        not policy["explicit"]
+        and len(text) >= 1200
+        and rhythm["para_count"] >= 12
+        and rhythm["unique_sent_count"] >= 12
+    ):
+        if rhythm["first_sent_chars"] >= 45 or (
+            rhythm["head_para_count"] <= 3
+            and rhythm["head_para_avg"] >= 45.0
+            and rhythm["first_sent_chars"] >= 36
+        ):
+            soft.append(
+                f"开篇首屏过肥（首句{rhythm['first_sent_chars']}字、前150字仅{rhythm['head_para_count']}段/均{rhythm['head_para_avg']}字），"
+                "请把导语拆成6–8个短段，首句控制在10–18字直抛反差"
+            )
+        if rhythm["avg_sent_chars"] >= 28.0 and rhythm["long_sent_ratio"] >= 0.20:
+            soft.append(
+                f"全文长句与修饰泡沫过多（句均{rhythm['avg_sent_chars']}字、超长句占{int(round(rhythm['long_sent_ratio'] * 100))}%），"
+                "请删去叠层定语与气氛成语，拆成14–20字的干脆短句"
+            )
+        if rhythm["sec1_resume_opening"]:
+            soft.append("第1节出现「我叫XX，……」履历式开场，请删去自我介绍并直接顺着现场推戏")
     if check_pov_drift(text):
         soft.append("第一人称视角漂移，统一到我的见闻")
     if walls >= 3:
-        soft.append("仍有三处以上超过130字的长段砖墙，请按每段1–3句拆分便于手机阅读")
+        soft.append("仍有三处以上超过130字的长段砖墙，请按每段1–2句拆分便于手机阅读")
     return dict(hard_issues=hard, soft_issues=soft, stats=stats)
 
 
@@ -426,14 +571,14 @@ def _contract(title):
     else:
         low, high = policy["target"]
         length = (
-            f"目标 {low}–{high} 字（全篇不少于 {policy['floor']} 字、不超过 {policy['ceiling']} 字）；"
-            "正文第 1 节前先写 100–160 字精炼导语（起→承→转→钩子，前 30–50 字最关键，分 2–4 个短段；"
-            "导语指开篇这几段本身，严禁写出「导语：」「引子：」「正文：」等结构标签字样）；"
-            "随后分 6–8 节，纯数字独占一行依次写 1、2、3…（不写 01、不加顿号/点/小标题），每节约 550–850 字，每节至少包含一个情节点与节尾钩子。"
+            f"目标 {low}–{high} 字（全篇不少于 {policy['floor']} 字、不超过 {policy['ceiling']} 字，单主线紧凑收束，绝不拖水超过 5800 字）；"
+            "正文第 1 节前先写 100–150 字零数字精炼导语（每句独立成段、共 6–8 个短段，首句 10–18 字直抛反差；"
+            "导语指开篇这几段本身，严禁写出「导语：」「引子：」「正文：」等结构标签字样，第 1 节绝不复述导语原句）；"
+            "随后严格用纯数字 1、2、3、4、5 独占一行分成 5 节（不写 01、不加顿号/点/小标题），每节约 800–950 字，每节写透 1–2 场具体戏并在节尾留钩。"
         )
     length += (
         "\n知乎体排版硬规范：对话一律用直角引号「」（引号内嵌套用『』，系统/群公告提示可用【】），禁用双引号“”；"
-        "顶格写、每段 1–3 句（理想 20–70 字，手机不晕字）、段落之间空行、人物对话单独成段，不用复杂装饰符号。"
+        "顶格写、正文每段 1–2 句（段均 16–25 字，单段不超过 45 字，句均 14–20 字）、段落之间空行、人物对话单独成段，不用复杂装饰符号。"
     )
     required = mandated_opening_text(title)
     if required:
@@ -442,14 +587,19 @@ def _contract(title):
 
 
 def _name_hint(recent_names):
-    if not recent_names:
+    seen = []
+    raw_items = [recent_names] if isinstance(recent_names, str) else list(recent_names or ())
+    for item in raw_items + list(_STOCK_AI_NAMES):
+        name = str(item or "").strip()
+        if name and name not in seen:
+            seen.append(name)
+    if not seen:
         return ""
-    names = recent_names if isinstance(recent_names, str) else "、".join(recent_names)
-    return f"本账号近期已用人名有{names}。除题目指定外，本篇换新名字。"
+    return f"请起自然接地气的新名字，除题目指定外避开近期及高频套路名：{'、'.join(seen[:10])}。"
 
 
 def _reference_craft_cue(ref_answer):
-    """Extract abstract pacing/POV cues from the top reference without leaking prose."""
+    """Extract enhanced zero-LLM pacing/opening/POV cues without leaking prose."""
     text = (ref_answer or "").strip()
     if len(text) < 200:
         return ""
@@ -462,7 +612,70 @@ def _reference_craft_cue(ref_answer):
            else "第三人称叙述")
     energy = ("高密度对话交锋" if quotes >= 10
               else "叙事推进与关键对白并重")
-    return f"本题高赞回答的阅读节奏偏「{pov} + {energy}」，可供拿捏读者期待，情节人物必须完全原创。"
+    open_hint = ""
+    try:
+        from story_prompt import analyze_reference_opening
+        opening_info = analyze_reference_opening(text)
+        if opening_info and opening_info.get("label"):
+            open_hint = f"、起手方式偏「{opening_info['label']}」"
+    except Exception:
+        open_hint = ""
+    rhythm_bits = ""
+    paras = [ln.strip() for ln in text.splitlines() if ln.strip() and not is_chapter_heading_line(ln)]
+    if len(paras) >= 10:
+        sents = []
+        for p in paras:
+            for sp in re.split(r"[。！？!?]+(?:[」』”\"])?|[：:]\s*(?=[「『“\"])", p):
+                c = re.sub(r"\s+", "", sp)
+                if len(c) >= 2:
+                    sents.append(c)
+        if len(sents) >= 15:
+            dial_pct = round(
+                sum(1 for p in paras if any(q in p for q in ("「", "“", '"', "『")))
+                / len(paras) * 100
+            )
+            dial_clamped = max(28, min(42, dial_pct))
+            sent_lens = sorted(len(s) for s in sents)
+            first_len = max(10, min(18, len(sents[0])))
+            p_avg = max(18, min(25, round(statistics.mean(len(re.sub(r"\s+", "", p)) for p in paras))))
+            s_avg = max(15, min(20, round(statistics.mean(sent_lens))))
+            p90_s = max(26, min(34, sent_lens[int(round((len(sent_lens) - 1) * 0.90))]))
+            rhythm_bits = (
+                f"，对话约占 {dial_clamped}%，阅读呼吸参照「首句约 {first_len} 字、段均约 {p_avg} 字、"
+                f"句均约 {s_avg} 字（铺垫中句可到 {p90_s} 字再配短句甩包袱）」"
+            )
+    return (
+        f"本题高赞回答偏「{pov} + {energy}」{open_hint}{rhythm_bits}"
+        "（纯结构参照，人物、设定与情节必须 100% 原创）。"
+    )
+
+
+def _reference_opening_excerpt(ref_answer, max_chars=200):
+    """Extract a strict <=200-char opening excerpt for opt-in manual relay flagship models."""
+    text = (ref_answer or "").strip()
+    if len(text) < 120:
+        return ""
+    lines = []
+    for raw_ln in text.splitlines():
+        ln = raw_ln.strip().lstrip("#>*- ").strip()
+        if not ln or ln.startswith(("http://", "https://")) or is_chapter_heading_line(ln):
+            continue
+        lines.append(ln)
+        if sum(len(x) for x in lines) >= max_chars + 40:
+            break
+    joined = "\n".join(lines).strip()
+    if not joined:
+        return ""
+    if len(joined) > max_chars:
+        cut = joined[:max_chars]
+        last_end = max(cut.rfind("。"), cut.rfind("！"), cut.rfind("？"), cut.rfind("\n"))
+        joined = cut[:last_end + 1].strip() if last_end >= 60 else cut.rstrip("，、；： ") + "…"
+    return (
+        "## 五、参考高赞开篇语感切片（仅前 200 字，可选学习）\n"
+        "以下仅截取本题高赞回答开篇前 200 字供感受「起手钩子力度、切入视角与口吻节奏」；"
+        "**严禁借用其中任何人物名字、职业、身份关系、具体事件或台词，新故事必须 100% 另起炉灶**：\n"
+        f"<reference_opening_sample>\n{joined}\n</reference_opening_sample>"
+    )
 
 
 def _pov_directive(title):
@@ -526,16 +739,14 @@ def build_draft_prompt(title, spine=None, author_profile=None, recent_names=()):
 {_SPINE_HEADER}
 {plan or '构思一个开篇炸场、全程高能、人设带劲的爆款故事：前百字无数字直接抛入反常识引子，中段连环翻转并早给爽点，高潮亲手掀翻局面并痛快收束。'}
 
-写作铁律（v6.6.6 知乎体盐选爆款标准）：
-1. 【第 1 节前 100–160 字高能导语（最高优先级）】{_pov_directive(title)}正文最开头、第 1 节之上，放一段 100–160 字精炼导语（按「起→承→转→钩子」分 2–4 个短段，绝不塞成 150 字一整块砖墙，也绝不写成 300 字身世简历）：前 30–50 字立刻抛入打破常理的异象、荒诞反差、邪修骚操作、狠话或致命秘密，前 300 字亮明「谁在说话」并起冲突，前 500 字明确主角动机；随后切入第 1 节展开（不机械复演导语原文）。严禁天气空镜、身世简历、格言鸡汤，严禁「我把声明书/通知书拍在桌上，对方眼皮都没抬」公文套路起手！
-2. 【文学去量化红线（核心戒律）】文学靠画面、人性和情绪冲击人，不是统计表、审计报告或庭审笔录！
-   - **开篇原则上零具象数字**（题目点名要求的除外）：绝不在开头堆砌阿拉伯数字、钟表几点几分、第几号/第几页、几双眼睛、几票、几十份、几百位、几小时几分钟、具体年份或精确金额！
-   - **全篇严格克制具象数字**：凡是时间、人数、份数、钱数、页码、年头，一律优先写成有画面感的文学口语——
-     写「满屋子人齐刷刷盯过来」不写「十一双眼睛」；写「天擦黑、耗了大半宿、茶都凉透了」不写「上午十点二十、下午两点四十、四个小时」；写「厚厚一摞、压在最底下的旧纸」不写「四十七份、第三十七页」；写「祖上留下的老契、半辈子的老本」不写「1958年、四十七万、一亿两千万」。
-3. 【有趣、好玩、跌宕起伏、绝不走公文套路】把全部笔墨花在好玩的反差、高能交锋、早打脸/早惊悚和连环局势翻转上，每节都改写主动权并在节尾甩出钩子；无聊的通勤、做饭、等待过渡一两句快进带过。
-   - **题材忠实**：灵异/鬼故事/民俗就写实打实的诡异怪谈、禁忌代价和现代日常撞邪的刺激与黑色幽默，绝不中途转弯成争拆迁款或假账普法；悬疑/爽文/古言/甜宠靠鲜活奇招、认知落差和关系张力取胜，绝不拿「伪造签字 + 假账本 + 录音笔/U盘 + 报警判刑」搪塞结局！
-4. 【严杀 AI 味与无效细节注水、禁用“形容词解释情绪”】全篇不用形容词替读者解释情绪（不写「她非常愤怒/极其悲伤/十分委屈/内心崩溃」），改用台词交锋、狠辣选择和动作后果直接呈现！严禁靠环境空镜和「手在抖、眼眶红、呼吸一滞、瞳孔骤缩、指节发白、空气凝固、喉结滚动、气味疤痕」等 AI 演技套话凑字；只留推动情节、制造笑点/惊悚点或埋伏笔的有效细节，同一伏笔物件或笑梗最多呼应 2 次。
-5. 【活人魅力、直角引号与知乎体短段排版】主角必须有讨喜或带劲的活人脾气——敢说大实话、会犀利吐槽、不内耗不圣母。对话一律使用直角引号「」（引号内嵌套用『』，系统/群公告提示可用【】），禁用双引号“”与复杂装饰符号；顶格写、每段 1–3 句（理想 20–70 字，手机阅读不晕字）、段落之间空行、人物对话单独成段，同时避免通篇五字一句的无意义机械碎句水文。高潮由主角亲手掀翻局面并回收核心悬念，高潮后利落收束，留下让人想点赞或评论的余震，严禁强行圣母原谅或硬凹「吃碗面/喝热汤」式伪生活烟火鸡汤。
+写作铁律（v6.9.0 盐选写魂、长短错落与去量化标准）：
+1. 【开篇反常规引擎 + 第 1 节前 100–150 字零数字高能导语（最高优先级）】{_pov_directive(title)}动笔前甩掉平庸公版桥段，立一个「一句话就让人想笑或心里一咯噔」的极度反差设定/怪脾气人设；先写 100–150 字精炼导语，且**每句独立成段（共 6–8 个短段）**：首句控制在 10–18 字，直接抛入反常识事实、冲突或荒诞反差；导语区严禁出现具象数字、天气空镜、身世简历、格言鸡汤与拍声明书/通知书套路。随后空行标 `1` 进入第 1 节：**绝不复述导语原句，绝不写「我叫 XX，职业是……」报履历，更严禁倒退回平淡日常交代背景**（绝不写「事情得从……说起」式泄气前戏），第 1 节前几百字立刻甩出 1–2 个把主角脾气焊死的立人设名场面！
+2. 【长短错落 + 自带弹幕的主观锋芒，严杀 AI 味与无效细节注水】正文句均控制在 **15–20 字**，讲究**长短错落**（用 22–32 字扎实中句推开画面或局势，紧接 4–12 字短刀句甩出反转、冷吐槽或狠动作，打破均质短句木鱼与无意义机械碎句水文，也绝不写 40 字以上臃肿长复句）；每段 **1–2 句（段均 18–25 字，单段不超过 46 字）**，关键转折、吐槽和对话独立成段。彻底砍掉叠层长定语、四字气氛成语、形容词情绪解说与 AI 演技套话（手在抖、眼眶红、呼吸一滞、瞳孔骤缩、斯文俊美、嘴角勾起、眼眸深邃、令人窒息、慢条斯理、全场安静、集体石化、气味疤痕），**但要写足第一人称主角自带弹幕的冷幽默、毒舌吐槽和反常识内心独白**；对话控制在三成到四成，砍光礼貌过场问答与查户口对话，同一伏笔物件或笑梗最多呼应 2 次。
+3. 【文学去量化红线（严禁回潮数字笔录味）】文学靠画面、人性和情绪冲击人，不是统计表、报价单或庭审笔录！
+   - **开篇前 220 字严格零具象数字**（题目点名要求的除外），**全篇严格克制具象数字**：不写钟表几点几分、精确分钟小时秒数、第几号/第几页/第几条、几双眼睛/几票/几十份、精确年份面积公里数与金额，绝不用「第一条/第二条/第三条」条列清单，也不用「三回/第三天/第四天/六个/四个菜/二十年/三十年/三千八/一百万/夜里十一点/十个里有八个」式精确计数；
+   - 一律改用鲜活画面口语：写「满屋子人齐刷刷盯过来」不写「十一双眼睛」；写「天擦黑、大半夜、午后那阵、茶都凉透了」不写「上午十点二十、下午两点十七分、夜里十一点、四个小时」；写「满满一锅、好几个硬菜、厚厚一摞」不写「六个、四个菜、四十七份、第三十七页」；写「没过几天、好几回、大半辈子、十有八九、咬牙花了一笔钱、赔了个底朝天、祖上老契」不写「第三天、三回、三十年、十个里有八个、三千八、一百万、1958年」。
+4. 【单主线五节推进、题材忠实、快进日常】围绕一个贯穿全篇的核心引擎，无论何种题材必须严格用纯数字 `1`、`2`、`3`、`4`、`5` 独占一行分 5 节收束在 4,000–5,200 字，每节改写主动权并在节尾甩出钩子，无聊日常过渡半句带过；严守题材真味（甜文真甜、双男主有明确双向拉扯、搞笑真好笑、古言有烟火与俏皮、悬疑灵异层层反转），绝不跨题材串味或套用「伪造签字 + 假账本 + 录音笔/U盘 + 报警判刑」搪塞结局。
+5. 【活人魅力、直角引号与痛快收束】主角有鲜明活人脾气，对话句句带潜台词和交锋，统一用直角引号「」（嵌套用『』，系统框用【】），禁用双引号“”；高潮由主角亲手兑现并回收前文细节，高潮后利落收束，留下让人想点赞转发或评论的神收尾，严禁强行圣母原谅或硬凹「吃碗面/喝热汤」式伪生活烟火鸡汤。
 
 去掉任何标题、开头【题材标签】、「导语：」「引子：」「正文：」等结构标签字样、写作说明、「完结啦」「求点赞」「你怎么看」。直接从故事第一句开始，只在聊天内输出完整正文。"""
 
@@ -564,64 +775,103 @@ def build_review_prompt(title, story):
 
 
 def build_web_single_pass_prompt(title, author_profile=None, recent_names=(),
-                                 diversity_prompt="", ref_answer=""):
-    """v6.6 网页端轻量化单次成稿提示词：将策划构思与 v6.5 盐选成稿融为一次干净发送。
+                                 diversity_prompt="", ref_answer="", *,
+                                 include_ref_excerpt=False):
+    """v6.9.0 网页端轻量化单次成稿提示词（经 5 轮纯元宝真机实测收敛）。
 
-    在单会话内一次输出完整高起伏故事，彻底取消多轮策划/多开独立审稿页，
-    在大幅压降网页访问次数的同时完整保留 v6.5 前百字强钩、文学去量化与题材真味。
+    融合盐选爆款底层四魂（反常规高反差引擎、第 1 节炸场立人设禁水前戏、主角自带弹幕锋芒与
+    30–38% 有效对话、长短错落节奏打破木鱼节拍器）、增强版零 LLM 参考特征拆解、旧版单作者
+    自动让位赛道工艺、可选人工接力前 200 字参考切片，以及单调不退化的文学去量化红线。
     """
-    voice = render_studio_voice(author_profile)
+    is_general = (
+        not isinstance(author_profile, dict)
+        or author_profile.get("author") in (None, "", "通用")
+    )
+    if not is_general and is_legacy_author_profile(author_profile):
+        log.info(
+            "Studio 自动跳过旧版单作者签名「%s」，改用 v6.9 赛道盐选通用工艺",
+            author_profile.get("author"),
+        )
+        voice = ""
+    else:
+        voice = "" if is_general else render_studio_voice(author_profile)
     voice_block = (
-        "风格参考（题目题材与趣味性绝对优先于作者基调：写灵异要真诡异、写甜宠轻喜要真好玩、写爽文要真解气；"
-        "只学活人声口、信息差与节奏，绝不把所有题压成焦虑公文纠纷，绝不堆砌身体反应白描）：\n"
-        + voice
+        f"- 可选声口微调（严守本题题材，绝不让作者基调压过题材真味）：{voice.splitlines()[0][:90]}"
         if voice else ""
     )
     ref_cue = _reference_craft_cue(ref_answer)
+    ref_excerpt = _reference_opening_excerpt(ref_answer) if include_ref_excerpt else ""
     genre_cue = _genre_craft_cue(title)
-    return f"""你是顶级知乎盐选爆款故事作者。请先在心里默选最勾人的冲突方案（不要把方案或大纲写出来），然后直接输出一篇让人一眼点开、边看边上头、忍不住点赞的原创完整故事，回答问题「{title}」。
+    policy = resolve_studio_length_policy(title)
+    if policy["explicit"]:
+        structure_block = (
+            f"1. **篇幅与分节服从本题要求**：{_contract(title)}\n"
+            "2. **单主线紧扣引擎**：每推进一幕都实质改写局势或关系筹码，不水废话寒暄。"
+        )
+        closing_anchor = ""
+    else:
+        low, high = policy["target"]
+        structure_block = (
+            "1. **无论何种题材（含沙雕搞笑与古言），正文必须严格用纯数字 `1`、`2`、`3`、`4`、`5` 独占一行分成 5 节**（绝不漏写节号，不写 01、顿号、点或小标题，也不超过 5 节）：\n"
+            "   - `1` 炸场立人设：紧接导语甩出 1–2 个极具辨识度的反差名场面，立住核心引擎；\n"
+            "   - `2` 试探与错位升级：双方筹码交锋或荒诞误会滚大一圈，节尾甩硬钩；\n"
+            "   - `3` 中段大翻面：掀开意想不到的底牌、反转或心动破防瞬间；\n"
+            "   - `4` 正面掀桌高潮：核心矛盾彻底引爆，主角用独一份的狠招/奇招亲手破局；\n"
+            "   - `5` 利落收束与余震：回收前文细节与笑点/伏笔，留一句让人想点赞转发的神收尾。\n"
+            f"2. **严格控长不注水**：每节写透 1–2 场高密度戏（约 800–980 字/节），全篇稳稳收束在 **{low}–{high} 字**（绝不少于 {policy['floor']} 字；哪怕写悬疑或双男主也走单主线快节奏，绝不水对话或横生枝节拖超 5600 字）。"
+        )
+        closing_anchor = (
+            f"\n【出稿前最后核对】第 1 节前导语控制在 100–150 字（每句独立成段、零具象数字），"
+            f"正文必须包含独占一行的 `1`、`2`、`3`、`4`、`5` 五个纯数字节号，全篇稳控在 {low}–{high} 字，"
+            "绝不写「第一条/第二条/第三条」条列清单与查户口水对话。"
+        )
+    required = mandated_opening_text(title)
+    mandated_line = f"- 首句必须原样以「{required}」起笔，优先于其他开场建议。\n" if required else ""
+    extra_lines = [ln for ln in (ref_cue, _name_hint(recent_names), diversity_prompt, voice_block) if ln]
+    extra_block = "\n".join(f"- {ln}" if not ln.startswith("- ") else ln for ln in extra_lines)
+    excerpt_block = f"\n\n{ref_excerpt}" if ref_excerpt else ""
+    return f"""你是顶级知乎盐选爆款故事作者。请直接创作一篇让人在手机信息流里一眼点开、嘴角上扬或头皮发麻、一气读完的原创故事，回答问题「{title}」。
 
-创作优先级：①前百字开篇生死引子 → ②故事本身有趣、带劲、跌宕起伏 → ③自然顺畅的因果逻辑。
-绝不强行改成平淡生活流，不把强情节题磨成日常白描，更绝不把灵异、悬疑、言情写成伪造签字、假账录音和报警判刑！
-{_contract(title)}
-{_name_hint(recent_names)}
-{diversity_prompt}
-{ref_cue}
-{genre_cue}
-{voice_block}
+## 一、盐选爆款之魂：反常规引擎、首屏炸场与自带弹幕的活人声口（最高优先级）
+1. 【开篇反常规引擎 + 100–150 字零数字高能导语】{_pov_directive(title)}动笔前先甩掉平庸公版桥段，立一个「一句话就让人想笑或心里一咯噔」的极度反差设定/怪脾气人设（让核心错位像永动机一样不断撞出火花）。第 1 节前先写 **100–150 字** 导语，且**每句独立成段（共 6–8 个短段）**：首句控制在 **10–18 字**，直接抛出反常识事实、荒诞冲突或狠脆反转；**导语区严禁出现任何具象数字**，严禁写出「导语：」「引子：」「正文：」等结构标签字样，严禁拍声明书/通知书套路。
+2. 【第 1 节持续轰炸，严禁倒叙水前戏】导语写完空行标 `1` 进第 1 节：**绝不复述导语原句，绝不写「我叫 XX，职业是……」报履历，更严禁倒退回平淡日常交代背景**（绝不写「事情得从……说起」「我在城里上班，租的房子不大」「坐在靠窗位置喝柠檬水」这类泄气前戏）！第 1 节前几百字必须紧接导语张力，立刻甩出 1–2 个锋利、好笑或震撼的**立人设名场面**，把主角独特的脾气和行动力焊死在读者脑子里。
+3. 【自带弹幕的主观锋芒 + 句句带刺的有效对话】不用形容词替读者解释情绪，严禁「斯文俊美、嘴角勾起、眼眸深邃、令人窒息、慢条斯理、全场安静、集体石化、手在抖、呼吸一滞、极其自然地」等 AI 套词，**但要写足第一人称主角自带弹幕的冷幽默、毒舌吐槽和反常识内心独白**（活人怎么想就怎么一针见血地评，绝不写成客客气气、四平八稳的好学生文！）。人物对话占比控制在 **30%–38%**，砍光礼貌过场问答与「你叫什么/做什么工作/家里几口人」式查户口水对话——**每句开口要么试探、要么扎刀、要么嘴硬撩拨、要么直接掀桌**。
 
-写作铁律（v6.6.6 知乎体盐选爆款标准）：
-1. 【第 1 节前 100–160 字高能导语（最高优先级）】{_pov_directive(title)}正文最开头、第 1 节之上，放一段 100–160 字精炼导语（按「起→承→转→钩子」分 2–4 个短段，绝不塞成 150 字一整块砖墙，也绝不把身世背景堆成 300 字导语）：前 30–50 字立刻甩出诡异异象、禁忌反差、邪修离谱奇招、羞辱当场冷毒掀桌、一眼拆穿冒领或错位修罗场，前 300 字亮明「谁在说话」并起冲突，前 500 字明确主角动机；随后切入第 1 节展开（不机械复演导语原文）。严禁天气空镜、身世简历、格言鸡汤，严禁「我把声明书/通知书拍在桌上，对方眼皮都没抬」公文套路起手！
-2. 【知乎体标点、分节与移动端短段排版】
-   - 对话一律使用直角引号「」（引号内嵌套用『』，系统/群公告/机械提示可用【】），禁用双引号“”，不用复杂装饰符号；
-   - 正文用纯数字 1、2、3… 独占一行分 6–8 节（不写 01、不加顿号/点/小标题），每节 550–850 字，每 600–900 字必有小高潮或反转钩子；
-   - 顶格写、每段 1–3 句（理想 20–70 字，手机阅读不晕字）、段落之间空行、人物对话单独成段，不写超长砖墙段，也避免通篇五字一句的无意义机械换行水文。
-3. 【文学去量化红线】文学靠画面、人性和情绪冲击人，不是统计表或庭审笔录！
-   - 开篇原则上零具象数字（题目点名要求的除外），全篇严格克制具象数字：不写钟表几点几分、第几号/第几页、几双眼睛/几票/几十份、精确年份与金额，一律改用生动文学口语——写「满屋子人」不写「十一双眼睛」，写「天擦黑、大半宿、茶都凉透了」不写「上午十点二十、四个小时」，写「厚厚一摞、压底旧纸」不写「四十七份、第三十七页」，写「祖上老契、半辈子老本」不写「1958年、四十七万、一亿两千万」。
-4. 【早爽点 + 连环翻转 + 严杀“形容词解释情绪”与 AI 味】前中段就给足早打脸、早惊悚或轻喜笑点，无聊日常过渡一两句快进带过；绝不用「她非常愤怒/极其悲伤/十分委屈」等形容词替读者解释情绪，改用台词交锋、选择与后果直接呈现；严禁堆砌环境空镜和「手在抖、眼眶红、呼吸一滞、瞳孔骤缩、指节发白、空气凝固、喉结滚动、气味疤痕」等 AI 演技套话；同一伏笔物件或笑梗最多呼应 2 次。
-5. 【活人主角魅力与痛快收束】主角有鲜明脾气、嘴毒吐槽或拧电门就走的果断，对话句句带潜台词和交锋，拒绝家常废话问答。高潮由主角亲手掀翻局面并回收核心悬念，高潮后利落收束，留下让人想点赞转发或评论的余震，严禁强行圣母原谅或硬凹「吃碗面/喝热汤」式伪生活烟火鸡汤。
+## 二、盐选节奏（长短错落）与文学去量化红线（严防退化）
+1. 【长短错落有爆破感，打破均质节拍器】正文句均控制在 **15–20 字**，讲究**长短错落**：用 **22–32 字的扎实中句**一口气推开画面、荒诞细节或局势变化，紧接 **4–12 字的短刀句**甩出反转、冷吐槽或狠动作（追求顿挫与笑点/爽点爆破，既不写通篇字数一模一样的碎句木鱼，也绝不写 40 字以上多个逗号缠绕的臃肿长复句）；每段 **1–2 句（段均 18–25 字，单段不超过 46 字）**，关键反转、毒舌吐槽和对话独立成段。
+2. 【文学去量化红线（严禁回潮数字笔录味）】文学靠画面与人情抓人，不是报价单、时间表或笔录！
+   - **开篇前 220 字严格零具象数字**（题目明示的除外）；**全篇彻底克制具象数字**：不写钟表几点几分、精确几分钟几秒几小时、具体钱数/面积/公里数/人数/次数/份数，**绝不用「第一条/第二条/第三条」条列清单**，也不用「三回/第三天/第四天/六个/四个菜/二十年/三十年/三千八/一百万/夜里十一点/十个里有八个」这类精确计数！
+   - 一律改用鲜活画面口语：用「没过几天/好几回/大半辈子/十有八九」替代「三天/三回/三十年/十个里有八个」；用「满满一锅/好几个硬菜/厚厚一摞」替代「六个/四个菜/几十份」；用「大半夜/午后那阵/茶都凉透/半天」替代「两点十七分/夜里十一点/四十分钟/三秒」；用「咬牙花了一笔钱/赔了个底朝天/满屋子人」替代「三千八/一百万/十一双眼睛」。
 
-去掉任何标题、开头【题材标签】、「导语：」「引子：」「正文：」等结构标签字样、大纲、骨架栏头、写作说明、「完结啦」「求点赞」「你怎么看」。直接从故事第一句开始，只在聊天内一次性输出完整正文。"""
+## 三、单主线五节结构（紧扣引擎、严控篇幅）
+{structure_block}
+3. 【{genre_cue}】
+
+## 四、知乎体排版与防撞
+- 对话一律用直角引号「」（引号内嵌套用『』，系统/群公告提示可用【】），禁用双引号“”；顶格写、段落之间空行、人物对话单独成段，不写伪造签字/假账录音/报警判刑套路与生活鸡汤结尾。
+{mandated_line}{extra_block}{excerpt_block}{closing_anchor}
+
+直接从故事第一句开始，一次性在对话内输出完整正文；绝不输出标题、开头【题材标签】、「导语：」「引子：」「正文：」等结构标签、大纲、骨架栏头、说明或求赞喊话。"""
 
 
 def build_web_same_session_revision_prompt(title, issues):
-    """v6.6 网页端同会话定向修订提示词（仅在本地体检发现硬伤/去量化/结构问题时触发第 2 次发送）。"""
+    """v6.9.0 网页端同会话定向修订提示词（仅在本地体检发现硬伤/去量化/首屏过肥/长句泡沫/结构问题时触发第 2 次发送）。"""
     issue_list = list(issues or ())
     bullet_lines = "\n".join(f"- {item}" for item in issue_list)
     needs_sections = any(str(item).startswith("章节不足") for item in issue_list)
     section_alert = (
-        "\n⚠️ 最高优先结构修复：当前草稿缺少纯数字分节编号！请务必在导语之后按事件推进分成 6–8 节，"
-        "每节开头必须用纯数字独占一行（例如：空行后单独一行写 1，空行后写第 1 节正文；再空行后单独一行写 2……），"
+        "\n⚠️ 最高优先结构修复：当前草稿缺少纯数字分节编号！请务必在导语之后按事件推进分成 5 节，"
+        "每节开头必须用纯数字独占一行（空行后单独一行写 1，再写第 1 节正文；依次写到 5），"
         "绝不省略分节数字！\n"
         if needs_sections else ""
     )
     return f"""刚才这篇回答「{title}」的草稿整体主线不错，但本地终检发现了下面几处必须修掉的具体问题：
 {bullet_lines}
 {section_alert}
-请直接在当前对话里做一次精准修订并重新输出完整故事正文（保留有效主线、好人设与好台词，不用重写成另一篇）：
-1. 逐条修净上方列出的全部问题（包括把第 1 节前导语收紧至 100–160 字短段钩子、具象数字改写成文学口语、补齐纯数字分节与目标篇幅、拆开超长砖墙段）；
-2. 严守知乎体排版：对话一律用直角引号「」（嵌套用『』），顶格短段（每段 1–3 句）、段落空行、对话独立成段，不用形容词解释情绪，严禁出现「导语：」「引子：」「正文：」、开头【题材标签】、骨架栏头、说明文字或求赞话术；
-3. 严守题材真味与高起伏，绝不塞回伪造签字/假账判刑或环境微动作注水。
+请直接在当前对话里做一次精准修订并重新输出完整故事正文（保留有效主线、鲜明活人吐槽与好台词，不用重写成另一篇）：
+1. 逐条修净上方列出的全部问题（把第 1 节前导语收紧至 100–150 字且每句独立成段、首句 10–18 字；把具象数字与「第一条/第二条」条列全部改写成鲜活文学口语；删去叠层定语、「我叫XX」履历段与查户口水对话，改用长短错落的 15–20 字均长节奏；补齐纯数字 1–5 分节与 4,000–5,200 字紧凑篇幅）；
+2. 严守知乎体排版：对话一律用直角引号「」（嵌套用『』），顶格短段（每段 1–2 句、单段 ≤46 字）、段落空行、对话单独成段，不用形容词替读者解释情绪，严禁写出「导语：」「引子：」「正文：」、开头【题材标签】、骨架栏头、说明文字或求赞话术；
+3. 严守题材归位与单主线高起伏，绝不塞回伪造签字/假账判刑或 AI 气氛套词注水。
 {_contract(title)}
 请直接从修订后的故事第一句开始输出完整正文。"""
 
@@ -629,12 +879,12 @@ def build_web_same_session_revision_prompt(title, issues):
 def build_polish_prompt(title, story, issues, review=None):
     review = review or {}
     fixes = {k: review.get(k, []) for k in ("verified_bugs", "repetition_or_bloat", "top_fixes")}
-    return f"""你是知乎盐选爆款主编，请对问题「{title}」的原稿做一次精准的局部修订，让它变成「前百字必点开、全程好玩带劲、满是活人文学味」的爆款稿。
+    return f"""你是知乎盐选爆款主编，请对问题「{title}」的原稿做一次精准的局部修订，让它变成「首屏短段一眼点开、自带弹幕活人魂、长短错落且零数字笔录味」的爆款稿。
 保留原稿有效主线、好人设与亮眼台词，针对下方问题动手术：
-1. 重锤救开头：确保正文最前面（第 1 节之前）的前几十字到前百字立刻抛入强反差、异象、离谱邪修招或狠话，零数字、零拍声明书/通知书套路，让人一眼就想往下滑。
-2. 彻底去量化：凡是本地检查或原稿里出现的钟表几点几分、第几号/第几页、几双眼睛/几票/几十份、精确年份与金额（除题目点名要求外），全部改写成有画面感的文学口语（如「满屋子人」「大半宿」「厚厚一摞」「祖上老契」），绝不留公文笔录味。
-3. 提纯趣味与起伏、严杀 AI 注水：删掉拖沓环境空镜、手抖/眼红/呼吸一滞/气味疤痕套话、无聊家常对白与通篇五字碎句换行；把笔墨用在强化早爽点、拉大局势翻转、补足鲜活吐槽与题材真味上（灵异要真诡异，爽文要真解气，绝不硬拗伪造签字或假账判刑）。
-4. 守住知乎体结构与痛快收束：第 1 节前导语精炼在 100–160 字（分 2–4 短段），正文保留或补齐纯数字编号小节 1、2、3…（6–8 节，不写 01/顿号/小标题）；对话一律用直角引号「」（嵌套用『』），顶格写、每段 1–3 句、段落空行、对话独立成段，不用形容词解释情绪；高潮由主角亲手兑现并利落收尾，不硬凹生活烟火鸡汤。
+1. 重锤救开头：确保第 1 节前导语精炼在 100–150 字、每句独立成段（6–8 个短段）、首句 10–18 字直抛反差，开篇前 220 字零具象数字、零拍声明书/通知书套路，第 1 节不复述导语原句、不倒叙水背景也不写「我叫XX」履历。
+2. 彻底去量化：凡是本地检查或原稿里出现的钟表几点几分、精确分钟小时秒数、第几号/第几页/第一条第二条清单、几双眼睛/几票/几十份、精确年份面积与金额（除题目点名要求外），全部改写成鲜活文学口语（如「满屋子人」「大半夜」「厚厚一摞」「没过几天」「咬牙花了一笔钱」），绝不留笔录味。
+3. 砍修饰泡沫、保长短错落与活人锋芒：把 40 字以上的臃肿长复句拆成「22–32 字中句推进 + 4–12 字短句甩包袱/吐槽」的错落节奏，删掉叠层定语、四字气氛成语、手抖/眼红/呼吸一滞/全场石化等 AI 套词与查户口式废话对白；强化题材归位与高潮兑现，绝不硬拗伪造签字或假账判刑。
+4. 守住知乎体结构与痛快收束：正文保留或补齐纯数字编号小节 1、2、3、4、5（不写 01/顿号/小标题），全篇紧凑收束在 4,000–5,200 字；对话一律用直角引号「」（嵌套用『』），顶格写、每段 1–2 句（单段 ≤46 字）、段落空行、对话单独成段，不用形容词替读者解释情绪；高潮后利落收尾，不硬凹生活烟火鸡汤。
 {_contract(title)}
 本地检查及评分提示
 {json.dumps(issues, ensure_ascii=False)}
@@ -1045,7 +1295,7 @@ class _Candidate:
         execution_mode = ("web_light_single_session" if self.local_only
                           else "api_independent_review")
         no_retry = bool(hold and getattr(calls, "last_error_no_retry", False))
-        meta = dict(rubric_version="v6.6.6-zhihu-spec", execution_mode=execution_mode,
+        meta = dict(rubric_version="v6.9.0-yanxuan-soul", execution_mode=execution_mode,
                     local_verified=bool(self.local_only),
                     gate_mode=mode, polished=polished,
                     review_available=bool(self.review), scores=self.scores, total=self.total,
@@ -1062,7 +1312,7 @@ def _generation_failed_result(calls, *, local_only):
     reason = calls.last_error or ("网页模型未返回有效回复" if local_only else "模型未返回有效回复")
     execution_mode = "web_light_single_session" if local_only else "api_independent_review"
     meta = dict(
-        rubric_version="v6.6.6-zhihu-spec",
+        rubric_version="v6.9.0-yanxuan-soul",
         execution_mode=execution_mode,
         local_verified=bool(local_only),
         gate_mode=settings.STORY_QUALITY_GATE_MODE,

@@ -917,6 +917,12 @@ class ZhihuWorkflow(WorkflowBase):
                         continue
                     title, answer, footer, final_url, rejects = result
                     gate_reject_count += rejects
+                    try:
+                        from core import reference_corpus
+                        reference_corpus.record_zhihu_reference(
+                            title, answer, url=final_url, footer=footer)
+                    except Exception:
+                        pass
                     return title, answer, footer, final_url
                 continue
 
@@ -993,6 +999,12 @@ class ZhihuWorkflow(WorkflowBase):
                                  f"发表={footer.get('publish_time')}")
                     else:
                         log.info("  footer 未采集（不影响单条流程）")
+                    try:
+                        from core import reference_corpus
+                        reference_corpus.record_zhihu_reference(
+                            title, answer, url=final_url, footer=footer)
+                    except Exception:
+                        pass
                     return title, answer, footer, final_url
                 log.warning(f"  首答过短（{len(answer)} 字 < "
                             f"{length_limit}），尝试下一题")

@@ -1138,7 +1138,11 @@ async function loadAuthors() {
     (data.authors || []).forEach((a) => {
       const opt = document.createElement("option");
       opt.value = a.name;
-      opt.textContent = `${a.general ? "通用" : a.name}（${a.stories_count} 篇样本）`;
+      opt.textContent = a.general
+        ? `通用（盐选赛道工艺，推荐）`
+        : a.legacy
+          ? `${a.name}（旧版签名·Studio 自动走赛道工艺）`
+          : `${a.name}（${a.stories_count} 篇样本）`;
       authorSel.appendChild(opt);
     });
     const cur = data.current || "";

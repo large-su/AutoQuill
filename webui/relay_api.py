@@ -23,12 +23,20 @@ router = APIRouter()
 
 class _PrepareBody(BaseModel):
     count: int = 1
+    include_ref_excerpt: bool = False
 
     @field_validator("count", mode="before")
     @classmethod
     def validate_count(cls, value):
         if type(value) is not int or not 1 <= value <= 3:
             raise HTTPException(400, "一次只能准备 1 至 3 张卡片")
+        return value
+
+    @field_validator("include_ref_excerpt", mode="before")
+    @classmethod
+    def validate_include_ref_excerpt(cls, value):
+        if type(value) is not bool:
+            raise HTTPException(400, "参考开篇切片开关必须是布尔值")
         return value
 
 
@@ -45,6 +53,17 @@ class _StoryBody(BaseModel):
 
 class _CheckBody(_StoryBody):
     story: str = ""
+
+
+class _PromptBody(_StoryBody):
+    include_ref_excerpt: bool = False
+
+    @field_validator("include_ref_excerpt", mode="before")
+    @classmethod
+    def validate_include_ref_excerpt(cls, value):
+        if type(value) is not bool:
+            raise HTTPException(400, "参考开篇切片开关必须是布尔值")
+        return value
 
 
 class _SaveBody(_StoryBody):
@@ -139,7 +158,9 @@ def api_relay_prepare(body: _PrepareBody):
 
     def work():
         try:
-            result = relay.prepare_relay_tasks(body.count, prepared_by="manual", progress=progress)
+            result = relay.prepare_relay_tasks(
+                body.count, prepared_by="manual", progress=progress,
+                include_ref_excerpt=body.include_ref_excerpt)
             created = result.get("created") or []
             release_browser_task(_RELAY_PREPARE, status="done" if result.get("ok") else "error",
                                  updates={"count": len(created), "progress": result.get("error") or "完成",
@@ -154,6 +175,19 @@ def api_relay_prepare(body: _PrepareBody):
         release_browser_task(_RELAY_PREPARE, status="error", updates={"error": str(exc)})
         raise HTTPException(500, "无法启动人工接力备料任务") from exc
     return {"ok": True, "started": True, "target": body.count, "prepare_job": _job(_RELAY_PREPARE)}
+
+
+@router.post("/api/relay/tasks/{task_id}/prompt")
+def api_relay_rebuild_prompt(task_id: str, body: _PromptBody):
+    try:
+        task = relay.rebuild_relay_prompt(
+            task_id,
+            include_ref_excerpt=body.include_ref_excerpt,
+            expected_revision=body.revision,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _as_http(exc, task_id=task_id)
+    return {"ok": True, "task": _public(task)}
 
 
 @router.post("/api/relay/tasks/{task_id}/check")
