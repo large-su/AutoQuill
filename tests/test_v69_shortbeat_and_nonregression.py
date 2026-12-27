@@ -319,5 +319,87 @@ class ReferenceCorpusAndRelayToggleV69Test(unittest.TestCase):
             self.assertNotIn("<reference_opening_sample>", task_off["prompt"])
 
 
+class AvoidedThemeThreeLayerDefenseV691Test(unittest.TestCase):
+    def test_layer1_topic_gate_hard_excludes_ghost_horror_funeral_even_with_novel_tag(self):
+        from core import topic_selector
+
+        # 鬼怪/灵异/规则怪谈/恐怖/丧葬即便同时带有「小说」「故事」也必须硬排除
+        for topics in (
+            ["小说", "鬼故事"],
+            ["故事", "灵异故事"],
+            ["网络小说", "规则怪谈"],
+            ["短篇故事", "恐怖故事"],
+            ["故事", "民俗故事"],
+            ["小说", "丧葬"],
+        ):
+            info = topic_selector.classify_question_topics(topics, "测试题")
+            self.assertEqual(info["tier"], "excluded", (topics, info))
+            self.assertTrue(info["reason"].startswith("avoided_theme_tag:"), info)
+
+        # 标题硬排除（即便标签只标了「小说」）
+        for bad_title in (
+            "有哪些让人听了毛骨悚然的鬼故事？",
+            "有没有好看的灵异规则怪谈小说？",
+            "有没有入殓师或殡仪馆题材的小说？",
+        ):
+            info = topic_selector.classify_question_topics(["小说"], bad_title)
+            self.assertEqual(info["tier"], "excluded", (bad_title, info))
+            self.assertEqual(info["reason"], "avoided_theme_title", info)
+
+        # 正常悬疑、甜宠、病娇、言情「阴湿男鬼」以及「娱乐圈+小说」全部保留
+        self.assertEqual(topic_selector.classify_question_topics(["悬疑小说"], "有没有超级有意思的悬疑小说？")["tier"], "story")
+        self.assertEqual(topic_selector.classify_question_topics(["甜宠文"], "有什么甜文小说推荐？")["tier"], "story")
+        self.assertEqual(topic_selector.classify_question_topics(["言情小说"], "有没有阴湿男鬼男主的甜文？")["tier"], "story")
+        self.assertEqual(topic_selector.classify_question_topics(["娱乐圈", "小说"], "娱乐圈甜文")["tier"], "story")
+
+    def test_layer2_prompts_have_zero_pink_elephants_and_fix_sweet_routing(self):
+        # 修复「有什么甜文小说推荐？」漏匹配纯甜锚点
+        self.assertIn("纯甜/甜宠", studio._genre_craft_cue("有什么甜文小说推荐？"))
+        for title in (
+            "有什么甜文小说推荐？",
+            "有好看的短篇小说推荐吗？",
+            "有没有什么主角沙雕还有点大病的搞笑文啊？",
+            "有没有超级有意思的悬疑小说？",
+            "有没有好看的甜的双男主小说？",
+        ):
+            p = studio.build_web_single_pass_prompt(title)
+            self.assertIn("人间烟火与生命敬畏边界", p, title)
+            for pink in ("殡仪馆", "遗体化妆", "凶宅", "鬼屋", "红嫁衣棺材", "冲喜", "人皮", "头皮发麻", "生死钩子"):
+                self.assertNotIn(pink, p, (title, pink))
+
+    def test_layer3_detector_blocks_funeral_bone_ash_and_ghost_without_hurting_detective_or_daily(self):
+        from core.detectors import check_avoided_theme
+
+        # 必拦：哭丧/白事、骨灰段子、入殓师、捞尸、鬼魂/人皮
+        bad_cases = [
+            "我相亲相到了一个哭丧专业户。他说他主业是替人哭灵，副业是给人送终。",
+            "我把我爸的骨灰做成了烟花。别急着骂我不孝，这是他自己的主意。",
+            "我把我爸的骨灰撒进了共享单车车筐，想让他到处跑。",
+            "我们这行干入殓师有条规矩：遗体脸上的妆谁化的谁卸，殡仪馆里不能乱碰。",
+            "后来我成了业内最缺德的捞尸人，守灵那晚棺材板突然动了。",
+            "半夜醒来，我在床脚摸到一张凉滑滑的人皮，窗外飘过一道白衣女鬼。",
+        ]
+        for txt in bad_cases:
+            res = check_avoided_theme(txt)
+            self.assertTrue(res["flagged"], txt)
+
+        # 必放行：正常现实悬疑（允许出现凶手/命案/尸体）、普通提及先人、言情「阴湿男鬼」
+        safe_cases = [
+            "刑警队接到报案，老城区巷口发现一具尸体，现场没有凶手指纹，案件疑点重重。我翻开卷宗开始逐一核查动机。",
+            "我把我妈留给我的馄饨铺盘出去那天，签完字才想起外婆去世前画在账册上的那个圈。她走得急，只留下一句不许还。",
+            "朋友说我相亲对象是典型阴湿男鬼款，背地里把我高中笔记全买回去珍藏，表面上却装得一本正经。",
+        ]
+        for txt in safe_cases:
+            res = check_avoided_theme(txt)
+            self.assertFalse(res["flagged"], (txt, res))
+
+        # 端到端硬门禁：deterministic_studio_check 将越界稿标为 hard_issues 且修订提示含题材重写警报
+        bad_story = "我相亲相到了一个哭丧专业户，他说主业替人哭灵，副业做白事送终。\n\n" + _make_v69_clean_story()
+        chk = studio.deterministic_studio_check(bad_story, "有什么甜文小说推荐？")
+        self.assertTrue(any(h.startswith("题材越界") for h in chk["hard_issues"]), chk["hard_issues"])
+        rev_prompt = studio.build_web_same_session_revision_prompt("有什么甜文小说推荐？", chk["hard_issues"])
+        self.assertIn("最高优先题材重写", rev_prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -52,16 +52,23 @@ _REL_YEAR_RE = re.compile(r"(\d+)\s*年前")
 _TITLE_GOSSIP_RE = re.compile(r"真的出轨了吗|怎么看待.{0,12}(?:出轨|离婚|塌房|回应)")
 _TITLE_QUOTE_RE = re.compile(r"有哪些.{0,16}(?:句子|文案|语录|摘抄)")
 _TITLE_SHORT_EVAL_RE = re.compile(r"^(?:如何|怎么|怎样)(?:理性|客观|正确|看待并)?评价[\u4e00-\u9fff]{2,6}[？?]?$")
+_TITLE_AVOIDED_THEME_RE = re.compile(
+    r"鬼故事|灵异|毛骨悚然|恐怖故事|闹鬼|撞鬼|规则怪谈|凶宅|鬼屋|冥婚|入殓师?|哭丧|哭灵|殡仪馆|捞尸|赶尸|扎纸"
+)
 
 _DEFAULT_TOPIC_STORY_TAGS = (
     "故事", "短篇故事", "原创故事", "知乎故事", "盐选故事", "知乎盐选", "睡前故事",
-    "情感故事", "职场故事", "悬疑故事", "恐怖故事", "鬼故事", "灵异故事", "民俗故事",
+    "情感故事", "职场故事", "悬疑故事",
     "脑洞故事", "治愈故事", "科幻故事", "小说", "短篇小说", "网络小说", "小说创作", "言情",
     "言情小说", "古言", "现言", "幻言", "古代言情", "现代言情", "奇幻小说", "推理小说", "悬疑小说", "同人",
     "爽文", "甜文", "甜宠文", "虐文", "沙雕文", "沙雕小说", "脑洞文", "现言脑洞", "古言脑洞",
     "大女主", "大女主文", "追妻火葬场", "先婚后爱", "破镜重圆", "双男主", "双男主文",
-    "替身", "白月光", "宫斗", "宫斗文", "宅斗", "宅斗文", "重生", "重生文", "穿越", "系统文", "修仙", "规则怪谈",
-    "都市传说", "脑洞", "逆袭", "打脸", "复仇", "大快人心", "逆风翻盘", "权谋", "古风", "志怪",
+    "替身", "白月光", "宫斗", "宫斗文", "宅斗", "宅斗文", "重生", "重生文", "穿越", "系统文", "修仙",
+    "脑洞", "逆袭", "打脸", "复仇", "大快人心", "逆风翻盘", "权谋", "古风",
+)
+_DEFAULT_TOPIC_HARD_EXCLUDED_TAGS = (
+    "恐怖故事", "鬼故事", "灵异故事", "民俗故事", "规则怪谈", "都市传说", "志怪",
+    "恐怖", "灵异", "鬼怪", "惊悚", "丧葬", "殡仪", "冥婚",
 )
 _DEFAULT_TOPIC_EXCLUDED_TAGS = (
     "娱乐圈", "明星", "演员", "歌手", "网红", "综艺", "电影", "电视剧", "动漫", "八卦",
@@ -93,19 +100,28 @@ def _normalized_topic_list(topics) -> list[str]:
 
 
 def classify_question_topics(topics, title="") -> dict:
-    """官方标签按整词判定。仅在页面没有标签时启用标题兜底。"""
+    """官方标签按整词判定。硬排除用户忌讳题材（鬼怪/灵异/丧葬）优先于故事标签。"""
     normalized = _normalized_topic_list(topics)[:12]
     story_tags = set(_normalized_topic_list(_story_cfg("TOPIC_STORY_TAGS", _DEFAULT_TOPIC_STORY_TAGS)))
     excluded_tags = set(_normalized_topic_list(_story_cfg("TOPIC_EXCLUDED_TAGS", _DEFAULT_TOPIC_EXCLUDED_TAGS)))
+    hard_excluded_tags = set(_normalized_topic_list(
+        _story_cfg("TOPIC_HARD_EXCLUDED_TAGS", _DEFAULT_TOPIC_HARD_EXCLUDED_TAGS)
+    ))
     matched_story = [tag for tag in normalized if tag in story_tags]
     matched_excluded = [tag for tag in normalized if tag in excluded_tags]
+    matched_hard_excluded = [tag for tag in normalized if tag in hard_excluded_tags]
+    clean_title = re.sub(r"[\s\u200b-\u200d\ufeff]+", "", str(title or ""))
+    title_for_avoided = clean_title.replace("阴湿男鬼", "")
     tier, reason = "broad", ""
-    if matched_story:
+    if matched_hard_excluded:
+        tier, reason = "excluded", "avoided_theme_tag:" + matched_hard_excluded[0]
+    elif clean_title and _TITLE_AVOIDED_THEME_RE.search(title_for_avoided):
+        tier, reason = "excluded", "avoided_theme_title"
+    elif matched_story:
         tier = "story"
     elif matched_excluded:
         tier, reason = "excluded", "excluded_tag:" + matched_excluded[0]
     elif not normalized:
-        clean_title = re.sub(r"[\s\u200b-\u200d\ufeff]+", "", str(title or ""))
         if _TITLE_GOSSIP_RE.search(clean_title):
             tier, reason = "excluded", "excluded_title:gossip"
         elif _TITLE_QUOTE_RE.search(clean_title):
@@ -114,7 +130,8 @@ def classify_question_topics(topics, title="") -> dict:
             tier, reason = "excluded", "excluded_title:short_evaluation"
     return {
         "tier": tier, "reason": reason, "topics": normalized, "topics_missing": not normalized,
-        "matched_story": matched_story, "matched_excluded": matched_excluded,
+        "matched_story": matched_story,
+        "matched_excluded": matched_hard_excluded + matched_excluded,
     }
 
 

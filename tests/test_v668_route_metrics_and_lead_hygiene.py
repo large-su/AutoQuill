@@ -84,7 +84,7 @@ class StructuralLabelHygieneTest(unittest.TestCase):
 
     def test_web_studio_cleans_lead_prefix_without_wasting_second_send(self):
         raw_with_label = (
-            "导语：半夜醒来，我在床脚摸到一张凉滑滑的人皮。\n\n"
+            "导语：半夜醒来，我在床脚摸到一张写着陌生名字的旧船票。\n\n"
             "他背对着我翻了个身：「怎么还不睡？」\n\n"
             + "\n\n".join(
                 f"{i}\n\n" + "\n\n".join(
@@ -110,7 +110,7 @@ class StructuralLabelHygieneTest(unittest.TestCase):
             writer.provider_name = "DeepSeek"
             writer.observed_model_selection = {"model": "DeepSeek"}
             writer.generate.return_value = raw_with_label
-            res = studio.run_story_studio("有没有让人后背发凉的民俗灵异故事？")
+            res = studio.run_story_studio("有没有高反转的悬疑故事？")
 
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["studio_meta"]["web_sends"], 1)

@@ -2791,27 +2791,28 @@
       ],
       "writing_code_id": "d642adb95ac13e4f943e1595f66d6d947813f200ac5360a425fd348c56274c0f",
       "provenance": "git-tag",
-      "interval_end": "2026-12-27T06:12:34+00:00"
+      "interval_end": "2026-12-27T14:12:34+08:00"
     },
     {
       "version": "6.9.0",
       "tag": "v6.9.0",
-      "commit": null,
-      "source_commit": null,
+      "commit": "a689ef24e491a69642b25a4066a92540501cc1ef",
+      "source_commit": "a689ef24e491a69642b25a4066a92540501cc1ef",
       "parent": "b6d51b93a1a5b43ebf87d9b2baa167e707ddc897",
       "date": "2026-12-27",
-      "released_at": "2026-12-27T06:12:34+00:00",
-      "release_time_source": "build-time-estimate",
+      "released_at": "2026-12-27T14:12:34+08:00",
+      "release_time_source": "git-commit",
       "summary": "v6.9.0: 全面升级盐选写魂、长短错落节奏与去量化不退化工艺，自动退役旧版单作者跨题材污染，新增本地去重参考故事资产库及人工接力前 200 字语感切片开关",
       "summaries": [
         "v6.9.0: 全面升级盐选写魂、长短错落节奏与去量化不退化工艺，自动退役旧版单作者跨题材污染，新增本地去重参考故事资产库及人工接力前 200 字语感切片开关"
       ],
-      "changed_file_count": 25,
+      "changed_file_count": 26,
       "changed_files": [
         ".gitignore",
         "CHANGELOG.md",
         "README.md",
         "config/builtin_general_profile.json",
+        "core/evolution_history.json",
         "core/prompt_relay.py",
         "core/reference_corpus.py",
         "core/story_length.py",
@@ -2841,6 +2842,48 @@
         "core/zhihu_format.py"
       ],
       "writing_code_id": "858d113440099b93804783f51f88c9e7f6fc84ce81273602cc6b504b99cf3154",
+      "provenance": "git-tag",
+      "interval_end": "2026-12-27T15:09:09+00:00"
+    },
+    {
+      "version": "6.9.1",
+      "tag": "v6.9.1",
+      "commit": null,
+      "source_commit": null,
+      "parent": "a689ef24e491a69642b25a4066a92540501cc1ef",
+      "date": "2026-12-27",
+      "released_at": "2026-12-27T15:09:09+00:00",
+      "release_time_source": "build-time-estimate",
+      "summary": "v6.9.1: 新增三层正交题材边界防护，源头排除鬼怪灵异与丧葬白事，清除提示词粉红大象诱导并修复甜文锚点正则，保住 v6.9 盐选高赞节奏与去量化红线",
+      "summaries": [
+        "v6.9.1: 新增三层正交题材边界防护，源头排除鬼怪灵异与丧葬白事，清除提示词粉红大象诱导并修复甜文锚点正则，保住 v6.9 盐选高赞节奏与去量化红线"
+      ],
+      "changed_file_count": 16,
+      "changed_files": [
+        "CHANGELOG.md",
+        "README.md",
+        "config/builtin_general_profile.json",
+        "config/story.py",
+        "core/detectors.py",
+        "core/story_studio.py",
+        "core/topic_selector.py",
+        "core/version.py",
+        "installer/AutoQuill.iss",
+        "tests/test_v64_yanxuan_and_isolation.py",
+        "tests/test_v65_hooks_and_antiquant.py",
+        "tests/test_v666_zhihu_format.py",
+        "tests/test_v668_route_metrics_and_lead_hygiene.py",
+        "tests/test_v66_light_harness_isolation.py",
+        "tests/test_v670_topic_selector.py",
+        "tests/test_v69_shortbeat_and_nonregression.py"
+      ],
+      "change_kind": "mixed",
+      "writing_files_changed": [
+        "config/story.py",
+        "core/story_studio.py",
+        "core/topic_selector.py"
+      ],
+      "writing_code_id": "713cb9326dda4f7c5d40948843a8ee34051ccd5a2c78c4db90279391b4050116",
       "provenance": "working-tree",
       "pending": true,
       "interval_end": null

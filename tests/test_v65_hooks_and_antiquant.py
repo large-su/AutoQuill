@@ -16,9 +16,9 @@ import story_prompt as sp
 
 CLEAN_LINE = "满屋子人齐刷刷盯过来，我把袖口里的绣帕按紧，茶还没凉透便笑着开了口。"
 CLEAN_STORY = (
-    "半夜醒来，我摸黑去抓老公的手机，却在床脚摸到一张凉滑滑的人皮。\n\n"
+    "半夜醒来，我摸黑去抓老公的手机，却在床脚摸到一张写着陌生名字的旧船票。\n\n"
     "他背对着我翻了个身，沙哑地问：「怎么还不睡？」\n\n"
-    "我把人皮塞回被窝，强忍着笑意说：「没事，找拖鞋呢。」\n\n"
+    "我把旧船票塞回被窝，强忍着笑意说：「没事，找拖鞋呢。」\n\n"
     + "\n\n".join(f"{i}\n\n" + "\n\n".join([CLEAN_LINE] * 26) for i in range(1, 6))
 )
 NUMERIC_OPENING_STORY = (
@@ -103,7 +103,7 @@ class AntiQuantificationDetectorTest(unittest.TestCase):
         self.assertTrue(any("文学去量化整改" in s for s in bad["soft_issues"]), bad["soft_issues"])
         self.assertGreaterEqual(bad["stats"]["opening_numeric_hits"], 5)
 
-        good = studio.deterministic_studio_check(CLEAN_STORY, "有没有让人毛骨悚然的灵异故事？")
+        good = studio.deterministic_studio_check(CLEAN_STORY, "有没有高反转的现实心理悬疑故事？")
         self.assertFalse(good["hard_issues"])
         self.assertFalse(good["soft_issues"], good["soft_issues"])
         self.assertEqual(good["stats"]["opening_numeric_hits"], 0)
@@ -147,7 +147,7 @@ class PureWebFiveSendLoopAndHygieneTest(unittest.TestCase):
             iso = enter(patch("web_drivers.generate_isolated",
                               side_effect=AssertionError("轻量化单会话模式不开第二审稿页")))
 
-            result = studio.run_story_studio("有没有让人后背发凉又拍案叫绝的灵异故事？")
+            result = studio.run_story_studio("有没有高反转又拍案叫绝的悬疑故事？")
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["story"], CLEAN_STORY)
@@ -155,7 +155,7 @@ class PureWebFiveSendLoopAndHygieneTest(unittest.TestCase):
         self.assertTrue(result["studio_meta"]["local_verified"])
         self.assertEqual(result["studio_meta"]["web_sends"], 2)
         self.assertEqual(result["studio_meta"]["execution_mode"], "web_light_single_session")
-        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.9.0-yanxuan-soul")
+        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.9.1-yanxuan-soul")
         self.assertEqual([c.kwargs["reuse_session"] for c in writer.generate.call_args_list],
                          [False, True])
         iso.assert_not_called()

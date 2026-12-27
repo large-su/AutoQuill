@@ -127,37 +127,37 @@ class StudioZhihuSpecIntegrationTest(unittest.TestCase):
         self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (3000, 2600, 15000))
         self.assertEqual((policy["min_chapters"], policy["target_chapters"]), (4, 5))
 
-        prompt = studio.build_web_single_pass_prompt("有没有让人毛骨悚然的灵异故事？")
+        prompt = studio.build_web_single_pass_prompt("有没有高反转的悬疑故事？")
         for needle in ("100–150 字", "直角引号「」", "分成 5 节", "对话单独成段", "形容词替读者解释情绪"):
             self.assertIn(needle, prompt)
 
     def test_deterministic_check_flags_bloated_lead_and_allows_crisp_zhihu_short_paras(self):
         # 导语塞进 340 字背景简历应触发软提示
-        bloated_lead = "我叫闻晏，干凶宅试睡这行已经很久了，平时只烧水泡面从不烧香。" * 12
+        bloated_lead = "我叫闻晏，干老街二手书修复这行已经很久了，平时只烧水泡茶从不闲聊。" * 11
         body = "\n\n".join(
             f"{i}\n\n" + "\n\n".join(["院里风声一紧，我把铜钥匙按进掌心，回头盯着廊下那道影子笑出了声。"] * 22)
             for i in range(1, 7)
         )
-        res = studio.deterministic_studio_check(bloated_lead + "\n\n" + body, "灵异故事")
+        res = studio.deterministic_studio_check(bloated_lead + "\n\n" + body, "悬疑故事")
         self.assertTrue(any("导语偏长" in s for s in res["soft_issues"]), res["soft_issues"])
 
         # 知乎体标准 15–30 字短段不应被误判为「机械碎句」
         crisp_zhihu = (
-            "半夜醒来，我在床脚摸到一张凉滑滑的人皮。\n\n"
+            "半夜醒来，我在床脚摸到一张写着陌生名字的旧船票。\n\n"
             "他背对着我翻了个身：「怎么还不睡？」\n\n"
             + "\n\n".join(
-                f"{i}\n\n" + "\n\n".join(["我把人皮塞回被窝，笑着说找拖鞋。"] * 35)
+                f"{i}\n\n" + "\n\n".join(["我把旧船票塞回被窝，笑着说找拖鞋。"] * 35)
                 for i in range(1, 7)
             )
         )
-        res_crisp = studio.deterministic_studio_check(crisp_zhihu, "灵异故事")
+        res_crisp = studio.deterministic_studio_check(crisp_zhihu, "悬疑故事")
         self.assertFalse(any("机械碎句" in s for s in res_crisp["soft_issues"]), res_crisp["soft_issues"])
 
     def test_web_studio_auto_formats_curly_quotes_and_walls_on_delivery(self):
         raw_from_llm = (
-            "　　半夜醒来，我摸黑抓手机，却在床脚摸到一张凉滑滑的人皮。"
+            "　　半夜醒来，我摸黑抓手机，却在床脚摸到一张写着陌生名字的旧船票。"
             "他背对着我翻了个身，沙哑地问：“怎么还不睡？”"
-            "我把人皮塞回被窝，强忍着笑意说：“没事，找拖鞋呢。”\n\n"
+            "我把旧船票塞回被窝，强忍着笑意说：“没事，找拖鞋呢。”\n\n"
             + "\n\n".join(
                 f"0{i}\n\n" + "\n\n".join(
                     ["满屋子人齐刷刷盯过来，我把袖口里的绣帕按紧，茶还没凉透便笑着开口：“各位别急，好戏刚开场。”"] * 18
@@ -177,11 +177,11 @@ class StudioZhihuSpecIntegrationTest(unittest.TestCase):
             writer.provider_name = "DeepSeek"
             writer.observed_model_selection = {"model": "DeepSeek"}
             writer.generate.return_value = raw_from_llm
-            result = studio.run_story_studio("有没有让人后背发凉的民俗灵异故事？")
+            result = studio.run_story_studio("有没有高反转的悬疑故事？")
 
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["studio_meta"]["web_sends"], 1)
-        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.9.0-yanxuan-soul")
+        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.9.1-yanxuan-soul")
         story = result["story"]
         self.assertNotIn("“", story)
         self.assertNotIn("”", story)

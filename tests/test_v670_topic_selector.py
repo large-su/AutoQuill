@@ -308,14 +308,14 @@ class AuthorPoolAndEndToEndWorkflowTest(unittest.TestCase):
                 {"qid": "501", "href": "https://www.zhihu.com/question/501",
                  "title": "纯书单陷阱题", "daily_pv": 30000, "daily_new_answers": 1, "source": "radar"},
                 {"qid": "502", "href": "https://www.zhihu.com/question/502",
-                 "title": "你认为最可怕或最恐怖的事是什么？", "daily_pv": 18000, "daily_new_answers": 3, "source": "radar"},
+                 "title": "有没有反转拉满的现实悬疑故事？", "daily_pv": 18000, "daily_new_answers": 3, "source": "radar"},
             ]
             extracted = [
                 {"q": cands[0], "can_answer": True, "title": cands[0]["title"],
                  "topics": ["小说"],
                  "answers": [{"answer": _booklist_text(), "footer": {"likes": 9000, "publish_time": "2026-12-20"}}]},
                 {"q": cands[1], "can_answer": True, "title": cands[1]["title"],
-                 "topics": ["恐怖故事"],
+                 "topics": ["悬疑故事"],
                  "answers": [{"answer": _story_text("窗外雨点敲在铁皮上"),
                               "footer": {"likes": 650, "publish_time": "2026-12-22",
                                          "author_url": "https://www.zhihu.com/people/horror-pro/answers"}}]},
@@ -330,7 +330,7 @@ class AuthorPoolAndEndToEndWorkflowTest(unittest.TestCase):
                     mock.patch("llm_client.requests.post", side_effect=AssertionError("零 API 调用")):
                 out = wf._extract_auto_parallel(mock.Mock(), set())
             title, answer, footer, url, rejects = out
-            self.assertEqual(title, "你认为最可怕或最恐怖的事是什么？")
+            self.assertEqual(title, "有没有反转拉满的现实悬疑故事？")
             self.assertEqual(url, "https://www.zhihu.com/question/502")
             self.assertGreaterEqual(rejects, 1)
             self.assertEqual(wf.last_topic_meta["q_decision_mode"], "exploit_radar")

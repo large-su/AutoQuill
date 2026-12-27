@@ -721,3 +721,104 @@ def topic_type_multiplier(title, penalty=None):
         return 1.0
     return p if 0 < p <= 1 else 1.0
 
+
+# ============================================================
+# v6.9.1 题材红线确定性检测（禁丧葬白事、轻浮消费生死与灵异鬼怪）
+# ============================================================
+# 严格保护正常非鬼怪悬疑/刑侦/古言/情感（如「我娘生前」「外婆去世」「凶手/命案」
+# 以及常见言情词「阴湿男鬼」），只精准拦截：
+#   1. 丧葬/白事职业与仪式核心设定（入殓师、哭丧、殡仪馆、捞尸、公墓值夜、冲喜等）；
+#   2. 拿骨灰/遗体当反差包袱或轻浮段子；
+#   3. 灵异鬼怪、阴间地府、凶宅怪谈核心设定。
+
+_FUNERAL_CAREER_RE = re.compile(
+    r"入殓师?|遗体化妆|殡仪馆|火葬场|火化间|火化工|哭丧|哭灵|职业哭|"
+    r"白事一条龙|干白事|做白事|给人送终|替人送终|送终专业|抬棺|"
+    r"扎纸人|扎纸匠|纸扎铺|捞尸人?|缝尸|背尸|赶尸|"
+    r"停尸间|太平间|公墓值夜|守墓人?|冥婚|配阴婚|阴亲|冲喜"
+)
+_FUNERAL_PROP_RE = re.compile(
+    r"骨灰盒?|寿衣|灵堂|出殡|纸人|棺材|棺盖|棺木|头七|烧纸钱?|"
+    r"守灵|坟地|坟头|墓碑|火化证明|遗体"
+)
+_BONE_ASH_JOKE_RE = re.compile(
+    r"骨灰.{0,14}(?:做成|撒进|倒进|拌进|拿去|扬了|冲进|当成|烟花|单车|车筐|面粉)"
+)
+_SUPERNATURAL_HORROR_RE = re.compile(
+    r"鬼魂|女鬼|男鬼|厉鬼|冤魂|孤魂野鬼|恶鬼|撞鬼|闹鬼|鬼屋|凶宅|招魂|驱魔|"
+    r"阴间|地府|黑白无常|阴差|鬼市|冥币|阴气森森|厉鬼索命|诈尸|僵尸|降头|邪祟|"
+    r"人皮|鬼嘴|恶煞|鬼打墙|借尸还魂|还魂妆|托梦"
+)
+_UNMISTAKABLE_HORROR_HEAD_RE = re.compile(
+    r"人皮|鬼嘴|恶煞|厉鬼|还魂妆|诈尸|女鬼|鬼魂|闹鬼|凶宅|阴间|地府"
+)
+
+
+def check_avoided_theme(text, title=""):
+    """零 LLM 确定性检测丧葬白事、轻浮消费生死与灵异鬼怪越界设定。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return {"flagged": False, "reason": "", "categories": [], "examples": []}
+    # 豁免常见言情人设词「阴湿男鬼」，避免误伤正常甜虐言情
+    cleaned = raw.replace("阴湿男鬼", "")
+    head = cleaned[:380]
+
+    head_careers = sorted(set(_FUNERAL_CAREER_RE.findall(head)))
+    all_careers = sorted(set(_FUNERAL_CAREER_RE.findall(cleaned)))
+    career_hits = _FUNERAL_CAREER_RE.findall(cleaned)
+
+    head_props = sorted(set(_FUNERAL_PROP_RE.findall(head)))
+    all_props = sorted(set(_FUNERAL_PROP_RE.findall(cleaned)))
+    prop_hits = _FUNERAL_PROP_RE.findall(cleaned)
+
+    bone_ash_joke = _BONE_ASH_JOKE_RE.findall(cleaned[:600])
+    head_bone_ash_n = head.count("骨灰")
+
+    head_ghosts = sorted(set(_SUPERNATURAL_HORROR_RE.findall(head)))
+    all_ghosts = sorted(set(_SUPERNATURAL_HORROR_RE.findall(cleaned)))
+    ghost_hits = _SUPERNATURAL_HORROR_RE.findall(cleaned)
+    head_unmistakable_horror = sorted(set(_UNMISTAKABLE_HORROR_HEAD_RE.findall(head)))
+
+    categories = []
+    reasons = []
+    examples = []
+
+    if head_careers or len(all_careers) >= 2 or len(career_hits) >= 2:
+        ex = (head_careers or all_careers)[:4]
+        categories.append("funeral_career")
+        reasons.append(f"丧葬白事职业/设定（{'、'.join(ex)}）")
+        examples.extend(ex)
+    elif bone_ash_joke or head_bone_ash_n >= 2:
+        categories.append("bone_ash_gag")
+        reasons.append("拿骨灰/亲人身后事作噱头或段子")
+        examples.append("骨灰")
+    elif (
+        len(head_props) >= 2
+        or (head_props and len(prop_hits) >= 4)
+        or len(all_props) >= 4
+    ):
+        ex = (head_props or all_props)[:4]
+        categories.append("funeral_props")
+        reasons.append(f"丧葬/遗体/骨灰意象过密（{'、'.join(ex)}）")
+        examples.extend(ex)
+
+    if (
+        head_unmistakable_horror
+        or len(head_ghosts) >= 2
+        or (head_ghosts and len(ghost_hits) >= 3)
+        or len(all_ghosts) >= 3
+        or len(ghost_hits) >= 5
+    ):
+        ex = (head_unmistakable_horror or head_ghosts or all_ghosts)[:4]
+        categories.append("supernatural_horror")
+        reasons.append(f"灵异鬼怪/阴间设定（{'、'.join(ex)}）")
+        examples.extend(ex)
+
+    return {
+        "flagged": bool(reasons),
+        "reason": "；".join(reasons),
+        "categories": categories,
+        "examples": list(dict.fromkeys(examples))[:6],
+    }
+
+

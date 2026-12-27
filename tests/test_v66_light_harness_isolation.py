@@ -25,9 +25,9 @@ from workflows.workflow_batch import BatchGenerationMixin
 def _build_diverse_clean_story():
     """构造无重复套话、无数字滥用、长度合规的多章节故事用于单测验证。"""
     opening = (
-        "半夜醒来，我摸黑去抓老公的手机，却在床脚摸到一张凉滑滑的人皮。\n\n"
+        "半夜醒来，我摸黑去抓老公的手机，却在床脚摸到一张写着陌生名字的旧船票。\n\n"
         "他背对着我翻了个身，沙哑地问：「怎么还不睡？」\n\n"
-        "我把人皮塞回被窝，强忍着笑意说：「没事，找拖鞋呢。」"
+        "我把旧船票塞回被窝，强忍着笑意说：「没事，找拖鞋呢。」"
     )
     sections = []
     scenes = [
@@ -486,13 +486,13 @@ class LightweightWebWorkflowQualityTest(unittest.TestCase):
             writer.observed_model_selection = {"model": "DeepSeek"}
             writer.generate.return_value = CLEAN_STORY
             iso = enter(patch("web_drivers.generate_isolated", side_effect=AssertionError("零并发复核页")))
-            result = studio.run_story_studio("有没有让人后背发凉的民俗灵异故事？")
+            result = studio.run_story_studio("有没有高反转的现实心理悬疑故事？")
 
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["studio_meta"]["web_sends"], 1)
         self.assertFalse(result["studio_meta"]["polished"])
         self.assertEqual(result["studio_meta"]["execution_mode"], "web_light_single_session")
-        self.assertIn("题材真味锚点（民俗/规则怪谈）", writer.generate.call_args.args[0])
+        self.assertIn("题材真味锚点（现实心理悬疑）", writer.generate.call_args.args[0])
         self.assertIn("文学去量化红线", writer.generate.call_args.args[0])
         iso.assert_not_called()
 
