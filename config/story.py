@@ -26,8 +26,9 @@ __all__ = [
     "STORY_QUALITY_GATE_MODE", "STORY_QUALITY_MIN_TOTAL", "STORY_QUALITY_MIN_CTR",
     "STORY_QUALITY_HARD_FLOOR_TOTAL", "STORY_QUALITY_HARD_FLOOR_CTR",
     "STORY_DIVERSITY_LEDGER_ENABLE",
-    # v6.6 轻量化网页原语、去风控约束与双路由严格隔离
+    # v6.6 轻量化网页原语、去风控约束与双路由严格隔离；v6.10.0 网页两步法（先逼神、再保形）
     "ROUTE_ISOLATION_STRICT",
+    "WEB_STORY_SOUL_TWO_STEP_ENABLE",
     "WEB_STORY_MAX_SENDS", "WEB_MAX_ACTIVE_PAGES",
     "WEB_AUTO_DELETE_SESSION", "WEB_PRIVATE_API_ENABLED",
     "WEB_ALLOW_AUTOMATIC_RESEND", "WEB_MIN_SEND_INTERVAL_SECONDS",
@@ -142,9 +143,11 @@ ROUTE_ISOLATION_STRICT = True
 STORY_STUDIO_HYBRID_API_AUX = False
 STORY_STUDIO_MAX_POLISH_ROUNDS = 1
 STORY_STUDIO_DEADLINE_SECONDS = 480
-# v6.6 网页端轻量化单会话模式：单篇 1 次完整成稿 + 最多 1 次同会话定向修订（总发送 ≤ 2，
-# 单标签页、单会话、零自动删会话、零私有删除接口、零 API Token）。
-WEB_STORY_MAX_SENDS = 2
+# v6.10.0 网页端 Soul+Form 两步法（单标签页、单会话、零并发复核页、零自动删会话、零 API Token）：
+# 正常单篇 2 次发送（Step 1 跨题材真爆款笔触校准逼「神」→ 同会话 Step 2 保「形」续写完整正文），
+# 预留至多 1 次本地体检命中硬/软伤时的同会话兜底修订（总发送 ≤ 3）。关闭开关则回退单轮成稿模式。
+WEB_STORY_SOUL_TWO_STEP_ENABLE = True
+WEB_STORY_MAX_SENDS = 3
 STORY_STUDIO_MAX_WEB_SENDS = WEB_STORY_MAX_SENDS
 WEB_MAX_ACTIVE_PAGES = 1
 WEB_AUTO_DELETE_SESSION = False

@@ -232,7 +232,8 @@ class AntiBanWebPrimitivesTest(unittest.TestCase):
         self.assertFalse(settings.WEB_PRIVATE_API_ENABLED)
         self.assertFalse(settings.WEB_ALLOW_AUTOMATIC_RESEND)
         self.assertEqual(settings.WEB_MAX_ACTIVE_PAGES, 1)
-        self.assertEqual(settings.WEB_STORY_MAX_SENDS, 2)
+        self.assertEqual(settings.WEB_STORY_MAX_SENDS, 3)
+        self.assertTrue(settings.WEB_STORY_SOUL_TWO_STEP_ENABLE)
         self.assertEqual(config.WEB_DRIVERS["DeepSeek"]["parallel_tabs"], 1)
         self.assertEqual(settings.WEB_TOPIC_SCREEN_MODE, "local")
         self.assertEqual(settings.WEB_BATCH_SCORE_MODE, "local")
@@ -478,6 +479,7 @@ class LightweightWebWorkflowQualityTest(unittest.TestCase):
             enter(patch.multiple(settings, STORY_DIVERSITY_LEDGER_ENABLE=False,
                                  RECENT_NAMES_AVOID_ENABLE=False, STORY_QUALITY_GATE_ENABLE=True,
                                  WEB_STORY_MAX_SENDS=2, STORY_STUDIO_MAX_WEB_SENDS=2,
+                                 WEB_STORY_SOUL_TWO_STEP_ENABLE=False,
                                  STORY_STUDIO_MAX_POLISH_ROUNDS=1))
             enter(patch("llm_client.requests.post", side_effect=AssertionError("零 API")))
             web_mock = enter(patch("web_drivers.get_driver"))
@@ -504,6 +506,7 @@ class LightweightWebWorkflowQualityTest(unittest.TestCase):
             enter(patch.multiple(settings, STORY_DIVERSITY_LEDGER_ENABLE=False,
                                  RECENT_NAMES_AVOID_ENABLE=False, STORY_QUALITY_GATE_ENABLE=True,
                                  WEB_STORY_MAX_SENDS=2, STORY_STUDIO_MAX_WEB_SENDS=2,
+                                 WEB_STORY_SOUL_TWO_STEP_ENABLE=False,
                                  STORY_STUDIO_MAX_POLISH_ROUNDS=1))
             web_mock = enter(patch("web_drivers.get_driver"))
             writer = web_mock.return_value

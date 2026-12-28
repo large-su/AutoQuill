@@ -5,6 +5,31 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.10.0 — 2026-12-28
+
+### Added
+
+- **网页端 Soul+Form 两步法架构与跨题材 2026 盐选笔触校准（`core/story_studio.py`、`config/story.py`、`core/evolution.py`）**：
+  - 新增默认开启配置 `WEB_STORY_SOUL_TWO_STEP_ENABLE = True` 与 `WEB_STORY_MAX_SENDS = 3`（同步至 `STORY_STUDIO_MAX_WEB_SENDS` 并纳入演进追踪 `core/evolution.py`），在保持纯网页单标签页、单会话、零并发复核页、零自动删会话与零 API Token 的前提下，将「逼神构思」与「保形写稿」彻底解耦：
+    - **Step 1（`build_web_soul_step1_prompt`）**：按题目反向挑选 2 段极短、与本题题材无关的 2026 盐选真爆款开篇切片做零冒号短行与关系重力笔触校准（经实测验证 `sliceLCS=0` 零抄袭），显式禁「我有个毛病：…」冒号说明书开场、廉价超能力段子（测谎/读心/听心声）与低烈度温吞日常（借住多煮一碗饭/室友磨牙拌嘴），在 6 条分赛道高烈度维度上做 3 案竞选与主编终选；
+    - **Step 2（`build_web_form_step2_prompt`）**：同会话沿用终选短行开篇续写完整正文，精控 **22%–34%** 有效对话占比、**≤38 字** 呼吸短段、纯数字 `1`–`5` 分节与第 5 节严禁新开配角/支线；若会话中途断开则自动携带蓝图独立续写；仅在本地全维度体检命中问题且预算允许时触发最多 1 次同会话兜底修订（正常 2 发完稿，最坏 3 发）；Step 1 异常、关闭开关或预算降为 1 时平滑回退单发直出模式。
+- **跨篇防桥段复读私密台账 `TropeLedger`（`core/story_studio.py`、`workflows/base.py`）**：
+  - 在 `data/state/story_tropes.json` 维护上限 30 条、仅记录 `{date, trope}` 零 PII 的桥段台账（与 `DiversityLedger` 完全独立不改动既有 schema），自动识别读心测谎、订婚宴退婚、合租借住、恶毒女配、真假千金、年会职场、替身悬疑、婚前契约、拳台竞技等高频套路，成稿后自动记账并在后续出题时要求换新舞台与新设定。
+- **本地 2026 盐选资产库冷启动节奏基准（`core/story_studio.py`）**：
+  - 新增零网络只读 `_cold_start_2026_rhythm_cue()`，在无本题参考回答时自动读取本地去重语料库（`reference_corpus.sqlite3`）2026 盐选爆款中位数（首句/句均/段均/对白占比）注入 Step 2、单发直出与 API 策划提示词，无库时静默返回空串。
+- 新增 `tests/test_v610_soul_form_two_step.py` 回归套件，覆盖跨题材切片反向挑选、零粉红大象、高烈度赛道禁令、冷启动基准、两步法全路径（2 发成稿 / 断会话兜底 / 3 发修订 / 预算上限 / Step 1 失败回退 / 开关降级）、`TropeLedger` 隐私边界及检测器精细化，并同步更新既有单测基线与 `rubric_version` 至 `v6.10.0-soul-form`。
+
+### Changed
+
+- **同步升级单发直出（人工接力）与 API 策划提示词（`core/story_studio.py`）**：
+  - `build_web_single_pass_prompt()` 与 `build_architect_prompt()` 同步接入跨题材 2026 盐选笔触校准、冒号说明书与廉价超能力硬禁令、22%–34% 精控对白、≤38 字单段上限、第 5 节禁新支线、`TropeLedger` 防复读与本地 2026 冷启动基准；扩展 `_STOCK_AI_NAMES` 并新增「`*晚/*舟/*洲/*砚`」常见模板字防撞提醒。
+
+### Fixed
+
+- **补全骨灰寄递/外卖/拍卖变体拦截并消除口语量词误报（`core/detectors.py`）**：
+  - `_BONE_ASH_JOKE_RE` 补充拦截「骨灰盒寄给/快递/到付/塞进/放进/装进/外卖/拍卖」等新变体；
+  - `_NUM_IDIOM_RE` 豁免「几千人/几百人/几十人/上千人/上百人/几万人/三回合/两回合/几回合」等常见文学口语表达，避免去量化门禁误杀自然叙事。
+
 ## v6.9.1 — 2026-12-27
 
 ### Added

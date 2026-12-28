@@ -101,19 +101,20 @@ class StructuralLabelHygieneTest(unittest.TestCase):
                 STORY_DIVERSITY_LEDGER_ENABLE=False,
                 RECENT_NAMES_AVOID_ENABLE=False,
                 STORY_QUALITY_GATE_ENABLE=True,
-                WEB_STORY_MAX_SENDS=2,
-                STORY_STUDIO_MAX_WEB_SENDS=2,
+                WEB_STORY_MAX_SENDS=3,
+                STORY_STUDIO_MAX_WEB_SENDS=3,
+                WEB_STORY_SOUL_TWO_STEP_ENABLE=True,
                 STORY_STUDIO_MAX_POLISH_ROUNDS=1,
             ))
             web_mock = enter(patch("web_drivers.get_driver"))
             writer = web_mock.return_value
             writer.provider_name = "DeepSeek"
             writer.observed_model_selection = {"model": "DeepSeek"}
-            writer.generate.return_value = raw_with_label
+            writer.generate.side_effect = ["【主编终选】方案A", raw_with_label]
             res = studio.run_story_studio("有没有高反转的悬疑故事？")
 
         self.assertTrue(res["ok"], res)
-        self.assertEqual(res["studio_meta"]["web_sends"], 1)
+        self.assertEqual(res["studio_meta"]["web_sends"], 2)
         self.assertTrue(res["story"].startswith("半夜醒来"))
         self.assertNotIn("导语：", res["story"])
 

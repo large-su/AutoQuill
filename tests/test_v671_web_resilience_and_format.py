@@ -557,7 +557,7 @@ class CodexAuditP1RegressionsV671Test(unittest.TestCase):
                                  RECENT_NAMES_AVOID_ENABLE=False,
                                  STORY_QUALITY_GATE_ENABLE=True))
             writer = enter(patch("web_drivers.get_driver")).return_value
-            writer.generate.side_effect = [short_draft, TimeoutError("Studio 修订超时")]
+            writer.generate.side_effect = ["【主编终选】方案A", short_draft, TimeoutError("Studio 修订超时")]
             res_hold = studio.run_story_studio("有没有反转悬疑故事？")
         self.assertFalse(res_hold["ok"])
         self.assertEqual(res_hold["disposition"], "HOLD_QUALITY")

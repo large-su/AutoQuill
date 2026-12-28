@@ -93,9 +93,9 @@ class WebModeZeroApiIsolationTest(unittest.TestCase):
 
         self.assertTrue(result["ok"])
         self.assertEqual(result["model_chain"]["channel"], "web")
-        self.assertEqual(result["studio_meta"]["web_sends"], 1)
-        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.9.1-yanxuan-soul")
-        self.assertEqual(result["studio_meta"]["execution_mode"], "web_light_single_session")
+        self.assertEqual(result["studio_meta"]["web_sends"], 2)
+        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.10.0-soul-form")
+        self.assertEqual(result["studio_meta"]["execution_mode"], "web_soul_form_two_step")
         self.assertTrue(result["studio_meta"]["local_verified"])
         iso.assert_not_called()
         api_non_stream.assert_not_called()

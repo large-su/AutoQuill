@@ -336,22 +336,22 @@ class StudioExecution(unittest.TestCase):
             self.assertEqual(result["studio_meta"]["total"], 32)
 
     def test_pure_web_four_sends_isolated_review_and_no_score_transfer(self):
-        # v6.6 轻量化单会话网页模式：初稿有硬伤时同会话定向修订（≤2 次发送，零独立复核页，零 API）
+        # v6.10.0 Soul+Form 两步法网页模式：Step 1 逼神 + Step 2 保形，初稿有硬伤时同会话定向修订（≤3 次发送，零独立复核页，零 API）
         config.LLM_MODE = "web"
-        settings.STORY_STUDIO_MAX_WEB_SENDS = 2
-        self.writer.generate.side_effect = ["短稿", STORY]
+        settings.STORY_STUDIO_MAX_WEB_SENDS = 3
+        self.writer.generate.side_effect = ["【主编终选】方案A，开篇拉满高烈度反差。", "短稿", STORY]
         result = studio.run_story_studio("题目")
         self.assertTrue(result["ok"])
         self.assertEqual(result["story"], STORY)
-        self.assertEqual(result["studio_meta"]["web_sends"], 2)
+        self.assertEqual(result["studio_meta"]["web_sends"], 3)
         self.assertTrue(result["studio_meta"]["polished"])
         self.assertTrue(result["studio_meta"]["local_verified"])
-        self.assertEqual(result["studio_meta"]["execution_mode"], "web_light_single_session")
+        self.assertEqual(result["studio_meta"]["execution_mode"], "web_soul_form_two_step")
         self.assertFalse(result["studio_meta"]["review_available"])
         self.assertIsNone(result["studio_meta"]["total"])
         self.assertEqual(result["model_chain"]["model"], "网页模型")
         self.assertEqual([c.kwargs["reuse_session"] for c in self.writer.generate.call_args_list],
-                         [False, True])
+                         [False, True, True])
         self.isolated.assert_not_called()
         self.api.assert_not_called()
 
@@ -606,10 +606,10 @@ class PostAuditHardeningV62Test(unittest.TestCase):
             writer.generate.return_value = STORY
             result = studio.run_story_studio("题目")
         self.assertTrue(result["ok"])
-        self.assertEqual(writer.generate.call_args_list[0].kwargs["reuse_session"], False)
+        self.assertEqual([c.kwargs["reuse_session"] for c in writer.generate.call_args_list], [False, True])
         api_mock.assert_not_called()
         iso_mock.assert_not_called()
-        self.assertEqual(result["studio_meta"]["web_sends"], 1)
+        self.assertEqual(result["studio_meta"]["web_sends"], 2)
 
     def test_web_ui_break_fails_over_to_primary_api_when_enabled(self):
         # v6.6 严格双路由隔离：网页故障即使历史 WEB_FAILOVER_TO_API=True 也绝不偷走 API

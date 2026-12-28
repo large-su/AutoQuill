@@ -238,10 +238,11 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
     @staticmethod
     def _record_diversity(title, story, meta):
         try:
-            from core.story_studio import DiversityLedger
+            from core.story_studio import DiversityLedger, TropeLedger
             from config.story import STORY_DIVERSITY_LEDGER_ENABLE
             if STORY_DIVERSITY_LEDGER_ENABLE:
                 DiversityLedger().record_published(title, story, meta)
+                TropeLedger().record_published(title, story)
         except Exception:
             log.warning("故事多样性记录失败，不影响已保存的稿件", exc_info=True)
 

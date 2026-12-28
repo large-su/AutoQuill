@@ -190,6 +190,75 @@ class DiversityLedger:
                 Path(tmp.name).unlink(missing_ok=True)
 
 
+_TROPE_VOCAB = (
+    ("读心测谎", r"读心|听见.{0,4}心声|测谎|说谎就会|撒谎就会|碰.{0,3}后颈"),
+    ("订婚宴退婚", r"订婚宴.{0,12}退婚|退婚书|订婚宴.{0,12}撕"),
+    ("合租借住", r"合租第一天|借住.{0,6}半个月|合租室友"),
+    ("恶毒女配", r"恶毒女配|原书女主|系统.{0,6}剧本"),
+    ("真假千金", r"真假千金|假千金|认祖归宗"),
+    ("年会职场", r"公司年会|年会抽奖|技术总监|项目总监|人力资源总监"),
+    ("替身悬疑", r"替身|跟我长得一模一样"),
+    ("婚前契约", r"约法三章|柴米油盐的分摊|婚前协议"),
+    ("拳台竞技", r"拳台|围绳|护齿"),
+)
+
+
+class TropeLedger:
+    """Bounded private trope tracker preventing consecutive identical story hooks."""
+
+    def __init__(self, path=None):
+        self.path = Path(path or paths.data("data", "state", "story_tropes.json"))
+
+    def _read(self):
+        try:
+            rows = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(rows, list):
+            return []
+        valid = {tag for tag, _ in _TROPE_VOCAB}
+        return [
+            row for row in rows[-30:]
+            if isinstance(row, dict)
+            and row.keys() == {"date", "trope"}
+            and re.fullmatch(r"\d{4}-\d\d-\d\d", str(row["date"]))
+            and row["trope"] in valid
+        ]
+
+    def recent_avoid_prompt(self, max_entries=6):
+        if not settings.STORY_DIVERSITY_LEDGER_ENABLE or max_entries <= 0:
+            return ""
+        recent = self._read()[-max_entries:]
+        if not recent:
+            return ""
+        seen = []
+        for row in reversed(recent):
+            if row["trope"] not in seen:
+                seen.append(row["trope"])
+        return f"近期已写过「{'、'.join(seen[:4])}」桥段，本篇务必换一个完全不同的新舞台与核心设定（题目明确指定的除外）。"
+
+    def record_published(self, title, story):
+        if not settings.STORY_DIVERSITY_LEDGER_ENABLE or not story or not story.strip():
+            return
+        sample = f"{title or ''}\n{story[:800]}"
+        matched = next((tag for tag, pat in _TROPE_VOCAB if re.search(pat, sample)), "")
+        if not matched:
+            return
+        row = {"date": date.today().isoformat(), "trope": matched}
+        with _LEDGER_LOCK:
+            rows = self._read()[-29:] + [row]
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = tempfile.NamedTemporaryFile(
+                dir=self.path.parent, encoding="utf-8", mode="w", delete=False
+            )
+            try:
+                with tmp:
+                    json.dump(rows, tmp, ensure_ascii=False)
+                os.replace(tmp.name, self.path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+
+
 _FIELDS = (
     "读者核心情绪",
     "题材底色与趣味点",
@@ -301,7 +370,10 @@ def _choppy_paragraph_ratio(text):
     return short_n / len(paras)
 
 
-_STOCK_AI_NAMES = ("周砚", "沈砚", "陆沉舟", "陆行舟", "林晚", "苏晚", "林澈", "陈默", "陈屿", "顾怀山")
+_STOCK_AI_NAMES = (
+    "周砚", "沈砚", "陆沉舟", "陆行舟", "林晚", "苏晚", "林澈", "陈默", "陈屿", "顾怀山",
+    "江晚", "宋远舟", "贺明洲", "顾淮", "顾淮深", "沈知意", "陆景川", "沈砚青", "裴砚", "陆迟", "裴屿白", "陆敬川",
+)
 _RESUME_OPENING_RE = re.compile(r"(?:^|\n)我叫[\u4e00-\u9fff]{2,3}[，,]")
 
 
@@ -604,7 +676,58 @@ def _name_hint(recent_names):
             seen.append(name)
     if not seen:
         return ""
-    return f"请起自然接地气的新名字，除题目指定外避开近期及高频套路名：{'、'.join(seen[:10])}。"
+    return (
+        f"请起自然接地气的新名字，除题目指定外避开近期及高频套路名：{'、'.join(seen[:10])}，"
+        "并避开「*晚/*舟/*洲/*砚」常见模板字。"
+    )
+
+
+def _cold_start_2026_rhythm_cue(db_path=None):
+    """Zero-LLM cold-start rhythm anchor computed from local 2026 Yanxuan corpus (zero prose)."""
+    try:
+        from core.reference_corpus import corpus_db_path
+        import sqlite3
+        path = Path(db_path) if db_path else corpus_db_path()
+        if not path.is_file():
+            return ""
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            cols = {r[1] for r in con.execute("PRAGMA table_info(reference_stories)").fetchall()}
+            if "published_at" in cols:
+                rows = con.execute(
+                    "SELECT rhythm_json FROM reference_stories "
+                    "WHERE kind='yanxuan_member' AND published_at >= '2026-01-01' "
+                    "AND genre_hint NOT LIKE '%历史留档%'"
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT rhythm_json FROM reference_stories "
+                    "WHERE kind='yanxuan_member' AND genre_hint NOT LIKE '%历史留档%'"
+                ).fetchall()
+        finally:
+            con.close()
+        metrics = []
+        for (raw_j,) in rows:
+            if not raw_j:
+                continue
+            try:
+                m = json.loads(raw_j)
+                if isinstance(m, dict) and "avg_sent" in m and "avg_para" in m:
+                    metrics.append(m)
+            except ValueError:
+                continue
+        if len(metrics) < 5:
+            return ""
+        f_med = max(10, min(16, round(statistics.median(m["first_sent"] for m in metrics if "first_sent" in m))))
+        s_med = max(13, min(18, round(statistics.median(m["avg_sent"] for m in metrics))))
+        p_med = max(16, min(22, round(statistics.median(m["avg_para"] for m in metrics))))
+        d_med = max(22, min(32, round(statistics.median(m["dial_pct"] for m in metrics if "dial_pct" in m))))
+        return (
+            f"参照本地 {len(metrics)} 篇 2026 盐选爆款节奏中位数：首句约 {f_med} 字、句均约 {s_med} 字、"
+            f"段均约 {p_med} 字、直接对白约 {d_med}%（短行高信息密度，少而狠的对白）。"
+        )
+    except Exception:
+        return ""
 
 
 def _reference_craft_cue(ref_answer):
@@ -696,16 +819,271 @@ def _pov_directive(title):
     return "默认锁定第一人称「我」（题目明确指定其他视角时按题目来），只写视角内能知道的事，带出鲜明主观口吻。"
 
 
-def build_architect_prompt(title, recent_names=(), diversity_prompt="", ref_answer=""):
-    fields = "\n".join(f"【{key}】" for key in _FIELDS)
-    ref_cue = _reference_craft_cue(ref_answer)
-    return f"""你是顶级知乎盐选爆款故事策划。先看清问题「{title}」最勾人的题材与阅读期待，严格按「①前百字高能引子 → ②故事本身有趣且跌宕起伏 → ③自然顺畅的因果逻辑」的优先级做策划，绝不强行改成生活流，也绝不把故事做成枯燥的法制普法或公文审计！
+# v6.10.0 跨题材 2026 盐选真爆款极短笔触校准切片（零冒号、零超能力、每段单句；
+# 仅用于校准真人知乎短行呼吸感与关系重力，始终按题目反向挑选无关题材以保证零抄袭）。
+_YANXUAN_2026_SLICES = {
+    "ancient_sober": (
+        "见到假千金的第一眼，我便知道自己争不过她。\n\n"
+        "于是我没要侯府千金的头衔，只要了一处院落和薄银。\n\n"
+        "让侯府容我在此温书，备考女官。\n\n"
+        "侯府答应了。\n\n"
+        "很长一段时间，我与侯府都相安无事。\n\n"
+        "直到假千金的未婚夫为救她重伤昏迷。"
+    ),
+    "guagua_volt": (
+        "侯府找来时。\n\n"
+        "我正为了讹诈我哥哥，躺在地上口吐鸡血。\n\n"
+        "我哥吓得拼命摇晃我：「别死啊！钱藏在桃树下的罐子里，都给你！」\n\n"
+        "我噌地蹿出去刨坑找钱。\n\n"
+        "来接人的嬷嬷目瞪口呆：「也许是找错了。」"
+    ),
+    "taihou_volt": (
+        "我和死对头在宫里斗得你死我活。\n\n"
+        "她咽气前，却把孩子托孤给了我。\n\n"
+        "我大为震撼，不禁发出反派笑声。\n\n"
+        "「本宫最喜欢的，就是母债子偿。」\n\n"
+        "宫门口阴着脸的小豆丁僵在原地。"
+    ),
+    "modern_snark": (
+        "为了报复我姐。\n\n"
+        "我强取豪夺了她的白月光。\n\n"
+        "但那人长得俊、嘴极毒，总把我弄哭。\n\n"
+        "「这是猪圈吗？没钱能不能别搞囚禁。」\n\n"
+        "「真不行拿我的卡去买个大平层吧，住这儿我得心理抑郁。」"
+    ),
+    "minimal_bite": (
+        "我从小就阴。\n\n"
+        "小学时，爸妈要单独带弟弟去旅游。\n\n"
+        "临出门，我把妈妈的手机混进脏衣服，丢进了洗衣机。\n\n"
+        "手机泡汤了，旅行也是。"
+    ),
+}
 
-先做三案竞选（每案一句话）：写清「开篇前几十字甩出什么反常识炸弹或离谱场面 + 主角靠什么带劲脾气或奇招把局搅翻」。
-只比第一眼想点进来的冲动、脑洞趣味和反转过瘾程度，选出最让人欲罢不能的一案。
+
+def _select_cross_genre_slices(title):
+    """Always pick 2 calibration slices maximally unrelated to the question's track."""
+    t = str(title or "")
+    if re.search(r"沙雕|搞笑|大病|发疯|钝感", t):
+        k1, k2 = "guagua_volt", "taihou_volt"
+    elif re.search(r"甜文|甜到|小甜文|甜宠|睡前.*甜|甜甜|双男主|耽美", t):
+        k1, k2 = "guagua_volt", "minimal_bite"
+    elif re.search(r"古言|古代|恶毒女配|女配|千金", t):
+        k1, k2 = "modern_snark", "minimal_bite"
+    else:
+        k1, k2 = "ancient_sober", "modern_snark"
+    return (
+        f"【笔触示例 1】\n{_YANXUAN_2026_SLICES[k1]}\n\n"
+        f"【笔触示例 2】\n{_YANXUAN_2026_SLICES[k2]}"
+    )
+
+
+def _soul_step1_track_pack(title):
+    """Genre-aligned high-voltage A/B/C brainstorm dimensions (verified in S3/S3b)."""
+    from core.topic_strategy import classify_track
+    t = str(title or "")
+    if re.search(r"双男主|耽美", t):
+        if re.search(r"甜", t):
+            return {
+                "track": "高烈度甜向双男主",
+                "abc": (
+                    "- 【方案 A】死对头/强强宿敌在极度危险或大庭广众的翻车现场正面撞上，嘴上放最狠的话，下一秒却露出最要命的明目张胆偏爱\n"
+                    "- 【方案 B】主角胆大包天干了一件越界或离谱社死的事，本以为高冷那位要算账，反被对方当场扣住顺水推舟认了账\n"
+                    "- 【方案 C】两位同样嘴毒又护短的活人被离谱局势硬绑在一起，针锋相对间一句反常识直球直接让对方耳根红透破防"
+                ),
+                "ban": "拒绝温吞平淡：严禁写合租多煮一碗饭、发烧送药、普通加班拼车，也严禁写订婚宴退婚撕婆婆或丧葬白事与鬼怪。",
+                "judge": "烈度最猛、人物反差最辣、最让人心跳漏拍又嘴角狂上扬的那 1 个方案",
+            }
+        return {
+            "track": "强张力双男主",
+            "abc": (
+                "- 【方案 A】立场对立的两位强者在高压现场被迫绑定，刀光剑影的试探里藏着谁都不肯先低头的偏执拉扯\n"
+                "- 【方案 B】主角胆大包天撞破对方最深的秘密或弱点，本以为要被灭口，却反被对方按住顺势拉进局里\n"
+                "- 【方案 C】原本势同水火的宿敌因一桩无法脱身的现实因缘正面交锋，一句直球把两人关系瞬间掀翻"
+            ),
+            "ban": "严禁写成平淡合租室友日常，严禁订婚宴撕婆婆、丧葬白事与鬼怪。",
+            "judge": "双男主推拉张力最炸、最让人想立刻看两人下一步怎么博弈的那 1 个方案",
+        }
+    if re.search(r"甜文|甜到|小甜文|甜宠|睡前.*甜|甜甜", t):
+        return {
+            "track": "高烈度反差甜宠",
+            "abc": (
+                "- 【方案 A】身份落差极大或原本剑拔弩张的死对头，因主角干了一件胆大包天/极度社死的离谱事当场正面撞车，冷面那位却在最紧绷那一秒突然反向偏爱破功\n"
+                "- 【方案 B】主角揣着极直白的私心或狡黠算盘去招惹高冷/难搞对象，结果偷鸡不成反被对方一本正经地顺杆缠上，攻守瞬间倒置\n"
+                "- 【方案 C】大庭广众的社死翻车或荒诞越界开局，主角以为彻底完蛋，对方却轻飘飘一句大实话直接把危险现场拧成高甜名场面"
+            ),
+            "ban": "拒绝温吞日常甜：严禁写「借住半个月、多煮一碗饭、发烧放退烧药、帮挑芹菜、邻居吵架」这类低烈度慢热开局，也严禁写订婚宴撕婆婆、租假男友、装病替嫁与丧葬白事鬼怪。",
+            "judge": "既有真实人物关系与生活质感、又烈度拉满、最让人笑出声且心跳加速的那 1 个方案",
+        }
+    if re.search(r"沙雕|搞笑|大病|发疯|钝感", t):
+        return {
+            "track": "高烈度沙雕爆笑",
+            "abc": (
+                "- 【方案 A】极庄重、极高危或顶级体面的大场面里，主角用一套彻底不按人类常理出牌的硬核骚操作，当场把全场大人物干到集体宕机\n"
+                "- 【方案 B】主角揣着极度离谱但逻辑死死自洽的发疯执念去办一件正经大事，把所有算计她的精明人全绕进沟里\n"
+                "- 【方案 C】主角一本正经地把危险/狗血/高冷剧本硬生生歪曲成泥石流现场，且这个荒诞逻辑还能越滚越大"
+            ),
+            "ban": "拒绝小打小闹：严禁写「合租室友磨牙打呼、生活作息不合、街边小店拌嘴、面试怼 HR、订婚宴撕婆婆」这类小摩擦，也严禁写丧葬白事、骨灰与鬼怪。",
+            "judge": "烈度最炸、最出人意料、让人三秒内当场笑喷且忍不住追问「接下来怎么收场」的那 1 个方案",
+        }
+    if re.search(r"细水长流|平平淡淡", t) and re.search(r"古言|古代", t):
+        return {
+            "track": "细水长流古言",
+            "abc": (
+                "- 【方案 A】高门退婚、落魄世家或远嫁避祸的真实古言处境里，主角不卑不亢只顾过好自己，却意外遇见平视她的人\n"
+                "- 【方案 B】两个各有前尘与防备的清醒人物因一桩现实因缘同处一檐下，克制试探里暗生细水长流的偏爱\n"
+                "- 【方案 C】主角在冷清门第里默默盘算自己的退路，却被那个看似最难相处的人不动声色地托了一把"
+            ),
+            "ban": "严禁装病替嫁、后院下毒撕庶妹、街边纯买菜流水账与丧葬白事鬼怪。",
+            "judge": "最有古言命运质感、人物最克制鲜活、最让人想静心读完的那 1 个方案",
+        }
+    if re.search(r"恶毒女配|炮灰|女配|真假千金", t) or classify_track(t) == "清醒大女主":
+        return {
+            "track": "清醒恶毒女配/大女主",
+            "abc": (
+                "- 【方案 A】看清必输旧剧本后，主角不争宠不内耗，直接换条赛道悄悄握住核心筹码\n"
+                "- 【方案 B】主角当场撕碎旧剧本里的雌竞套路，用极其务实的交易或结盟直接把局势掀翻\n"
+                "- 【方案 C】主角干脆顺着恶毒名声借力打力，反把原本等着看她笑话的人全绕进坑里"
+            ),
+            "ban": "严禁靠换更有钱霸总兜底、哭惨内耗、泼红酒老梗与丧葬白事鬼怪。",
+            "judge": "最清醒利落、人物立得最稳、最让人想追看她如何一步步破局的那 1 个方案",
+        }
+    if classify_track(t) == "现实心理悬疑":
+        return {
+            "track": "现实心理悬疑",
+            "abc": (
+                "- 【方案 A】亲密关系或平静日常里一个违背常理的细节，顺着一摸竟牵出彻底颠覆认知的隐秘\n"
+                "- 【方案 B】一场看似占尽上风的对峙或约定，对方轻飘飘一句话让主角瞬间发觉自己早就在局中\n"
+                "- 【方案 C】主角带着隐秘私心去试探一个人，却撞破对方藏得更深的另一层真相"
+            ),
+            "ban": "严禁丧葬白事、骨灰、鬼怪灵异、精神分裂，严禁伪造签字/假账本/录音笔报警判刑。",
+            "judge": "氛围最真实抓人、心理压迫感与悬念钩子最狠、最让人迫不及待想看第 1 节的那 1 个方案",
+        }
+    if classify_track(t) == "古言权谋":
+        return {
+            "track": "古言权谋/宅斗",
+            "abc": (
+                "- 【方案 A】高门或朝堂压迫现场，主角用极冷静的世俗账本与礼法筹码当众体面割席、反将一军\n"
+                "- 【方案 B】主角看似退让蛰伏，实则暗中布局借敌手之势破局，节拍干脆绝不吃回头草\n"
+                "- 【方案 C】两个同样精明护短的人物在乱局里被迫结盟，试探博弈中步步改写格局"
+            ),
+            "ban": "严禁装病替嫁、后院下毒老套路、现代笔录腔与丧葬白事鬼怪。",
+            "judge": "格局最稳、反差最锐、最让人想一口气追完的那 1 个方案",
+        }
+    return {
+        "track": "高烈度爆款故事",
+        "abc": (
+            "- 【方案 A】强身份落差或关系错位下的高烈度碰撞，开场几句就打破常识预期\n"
+            "- 【方案 B】主角揣着直白私心、怪脾气或狠招主动破局，瞬间反转攻守\n"
+            "- 【方案 C】看似寻常的高压局面被一个意外事实一秒撕开，留下强烈悬念"
+        ),
+        "ban": "严禁街边小店纯拌嘴、订婚宴撕婆婆老套路、丧葬白事、骨灰与鬼怪灵异。",
+        "judge": "故事感最强、烈度最足、最让人 0.5 秒就想点开的那 1 个方案",
+    }
+
+
+def build_web_soul_step1_prompt(title, recent_names=(), diversity_prompt="", trope_prompt=""):
+    """v6.10.0 网页端两步法 Step 1：跨题材 2026 真盐选笔触校准 + 高烈度 3 案逼「神」（~1,150 字）。"""
+    pack = _soul_step1_track_pack(title)
+    slices = _select_cross_genre_slices(title)
+    required = mandated_opening_text(title)
+    mandated_line = (
+        f"\n- 硬性要求：三个方案的第一句都必须**一字不差（含省略号等全部标点）**以「{required}」起笔。"
+        if required else ""
+    )
+    extra = "\n".join(f"- {ln}" for ln in (_name_hint(recent_names), diversity_prompt, trope_prompt) if ln)
+    extra_block = f"\n{extra}" if extra else ""
+
+    return f"""你是知乎盐选最懂爆款点击率的主编。先不写全文，只为问题「{title}」（赛道：{pack['track']}）构思 **3 个形神兼备、烈度拉满的 110–150 字成稿开篇**。
+
+先看两段跨题材的 2026 盐选真爆款开篇，感受它们的「高烈度反差之神」（胆大包天、活人野气、真实关系重力）和「真盐选之形」（极简平直首句、0 冒号说明书、每句单独一行）：
+{slices}
+（以上两段与本题无关，**严禁借用其中任何人物关系、职业、道具或情节**，只学笔触、短行节奏与强烈反差感。）
+
+硬性边界：
+- ❌ **严禁冒号说明书开场**：绝不写「我有个毛病：……」「我有个超能力：……」「规矩大：……」，也**严禁用测谎/读心/听心声这类廉价超能力段子**——请把高烈度反差扎在**两个活生生的人之间大胆越界、社死翻车或荒诞硬核的真实关系碰撞**里！
+- ❌ {pack['ban']}
+- ✅ **格式就是成稿**：每个方案必须写成 **5–7 行独立短段（每句占一行、段间空行，绝不挤成一大坨）**；第一句控制在 **6–18 字、平直自然、绝不用冒号**；全段不出现精确数字和「第一条/第二条」。{mandated_line}{extra_block}
+
+请用第一人称「我」直接写出 3 个舞台与关系完全不同的高烈度开篇成品：
+{pack['abc']}
+
+最后加：
+【主编终选】挑出 **{pack['judge']}**（只选 1 个，直说为什么它烈度最猛、最让人想点开），并用 2 句话写清：第 1 节怎么顺着这股高烈度张力再炸高一层、第 3 节怎么完成一次意料之外又情理之中的大翻面。"""
+
+
+def build_web_form_step2_prompt(title, *, author_profile=None, ref_answer="",
+                                include_ref_excerpt=False, step1_plan=""):
+    """v6.10.0 网页端两步法 Step 2：同会话保「形」续写完整正文（~1,300 字，经 S3/S3b 验证）。"""
+    policy = resolve_studio_length_policy(title)
+    required = mandated_opening_text(title)
+    mandated_line = (
+        f"- 首句必须**一字不差（含省略号等全部标点）**以「{required}」起笔。\n"
+        if required else ""
+    )
+    is_general = (
+        not isinstance(author_profile, dict)
+        or author_profile.get("author") in (None, "", "通用")
+    )
+    voice = "" if (is_general or is_legacy_author_profile(author_profile)) else render_studio_voice(author_profile)
+    voice_line = f"- 可选声口微调（严守本题题材，绝不喧宾夺主）：{voice.splitlines()[0][:85]}\n" if voice else ""
+    ref_cue = _reference_craft_cue(ref_answer) or _cold_start_2026_rhythm_cue()
+    ref_line = f"- {ref_cue}\n" if ref_cue else ""
+    ref_excerpt = _reference_opening_excerpt(ref_answer) if include_ref_excerpt else ""
+    excerpt_block = f"\n\n{ref_excerpt}" if ref_excerpt else ""
+    plan_block = (
+        f"\n【选定开篇与走势蓝图（严格沿用此开篇续写）】\n{step1_plan.strip()[:1200]}\n"
+        if step1_plan and step1_plan.strip() else ""
+    )
+
+    if policy["explicit"]:
+        sec_block = f"3. 【篇幅与分节服从本题要求】{_contract(title)}"
+        tail_check = "导语保持短行 0 冒号 0 数字；严格服从题目篇幅与指定开头；每段 ≤38 字；0 AI 套词、0 丧葬灵异。"
+    else:
+        low, high = policy["target"]
+        sec_block = (
+            f"3. 【纯数字 `1`、`2`、`3`、`4`、`5` 独占一行分 5 节，稳控 {low}–{high} 字】\n"
+            "   - `1`（约 850 字）：紧接导语把高烈度场面再炸高一层，不复述导语、不写「我叫XX」报履历、不倒叙「这事得从…说起」；\n"
+            "   - `2`（约 900 字）：首次正面交锋，主角不按常理出牌拿下第一个高能爽点/心动破防；\n"
+            "   - `3`（约 950 字）：兑现你刚设计的底层真相或情感认知大翻面，绝不平推；\n"
+            "   - `4`（约 950 字）：回收前文伏笔与贴身物件，核心矛盾彻底落地（绝不套用假账/空白担保/录音笔报警判刑）；\n"
+            "   - `5`（约 550–650 字，**严禁引入新配角或新支线**）：用开篇物件/台词闭环、轻喜大实话破功或新常态具体画面痛快收尾，绝不写鸡汤说教。"
+        )
+        tail_check = (
+            f"导语保持 5–7 行短段且 0 冒号 0 数字，立刻空行标 `1`；完整包含纯数字 `1`、`2`、`3`、`4`、`5`；"
+            f"每段 ≤38 字且对话精控在 22%–34%；全篇写足 {low}–{high} 字；全篇克制数字、0 AI 套词、0 丧葬灵异。"
+        )
+
+    return f"""太带感了！就用刚才【主编终选】定下来的那 1 个开篇，直接续写成一篇**完整完结、高能不断、让人忍不住点赞转发的知乎故事**（回答问题「{title}」）。{plan_block}
+核心写法（保住刚才的高烈度之「神」，稳住 2026 盐选之「形」）：
+1. 【原样保留终选短行开篇作导语，满 150 字立刻标 `1`】
+   - 直接沿用刚才终选的 5–7 行短段作为第 1 节前导语（**逐句独立成段、绝不合并成大段、首句绝不加冒号、导语区 0 具象数字**），写完最后一句爆点后**立刻空行独占一行标 `1` 进第 1 节**。
+2. 【短段高密度 + 长短错落 + 精控对话（22%–34%）】
+   - {_pov_directive(title)}每段只写 **1–2 句、段均 16–22 字、单段不超过 38 字**，善用「20–28 字中句推开场面 + 4–12 字短刀句甩包袱/冷吐槽」制造呼吸顿挫（绝不写均质平淡的流水短句）；
+   - 以第一人称干脆动作、高能事实和自带弹幕的活人吐槽为主（约占七成），对话少而狠（用直角引号「」，嵌套用『』，**全文对话段控制在 22%–34%**，单场戏 3–5 句见血，绝不站桩辩论）。
+{sec_block}
+4. 【严杀 AI 味与全篇去量化】严禁「斯文俊美、嘴角勾起、眼眸深邃、令人窒息、慢条斯理、全场安静、集体石化、手在抖、眼眶红、呼吸一滞、指节泛白、瞳孔骤缩、涌起一股复杂情绪」等 AI 套词；**全篇彻底克制具象数字与序数清单**（不写钟表时刻、精确秒分小时、第一页第二页、第一条第二条、具体金额天数人数，一律改用生动口语与具体物件）。
+5. 【红线与纯净输出】人间烟火与生命敬畏边界：严禁丧葬白事、骨灰与灵异鬼怪；
+{mandated_line}{voice_line}{ref_line}直接从故事第一句开始输出完整正文，严禁输出标题、【方案】标签、「导语：」「正文：」、说明或求赞话术。{excerpt_block}
+
+【出稿前核对】{tail_check}"""
+
+
+def build_architect_prompt(title, recent_names=(), diversity_prompt="", ref_answer="", trope_prompt=""):
+    fields = "\n".join(f"【{key}】" for key in _FIELDS)
+    ref_cue = _reference_craft_cue(ref_answer) or _cold_start_2026_rhythm_cue()
+    slices = _select_cross_genre_slices(title)
+    pack = _soul_step1_track_pack(title)
+    return f"""你是顶级知乎盐选爆款故事策划。先看清问题「{title}」（赛道：{pack['track']}）最勾人的题材与阅读期待，严格按「①前百字高烈度真实反差引子 → ②故事本身有趣且跌宕起伏 → ③自然顺畅的因果逻辑」的优先级做策划，绝不强行改成生活流或温吞小店拌嘴，也绝不把故事做成枯燥的法制普法或公文审计！
+
+先看两段跨题材 2026 盐选真爆款笔触（严禁借用其情节、人物与职业，只感受零冒号短行呼吸与高烈度关系反差）：
+{slices}
+
+先做三案竞选（每案一句话）：写清「开篇前几十字甩出什么高烈度关系错位或胆大包天行动 + 主角靠什么带劲脾气把局搅翻」，严禁「我有个毛病：…」冒号说明书开场与测谎/读心廉价超能力段子，{pack['ban']}
+只比第一眼想点进来的冲动、人物关系张力和反转过瘾程度，选出最让人欲罢不能的一案。
 {_contract(title)}
 {_name_hint(recent_names)}
 {diversity_prompt}
+{trope_prompt}
 {ref_cue}
 
 选定后搭建让人一眼点开、越看越上头的盐选爆款骨架：
@@ -785,12 +1163,11 @@ def build_review_prompt(title, story):
 
 def build_web_single_pass_prompt(title, author_profile=None, recent_names=(),
                                  diversity_prompt="", ref_answer="", *,
-                                 include_ref_excerpt=False):
-    """v6.9.0 网页端轻量化单次成稿提示词（经 5 轮纯元宝真机实测收敛）。
+                                 include_ref_excerpt=False, trope_prompt=""):
+    """v6.10.0 网页端单次成稿提示词（人工接力默认模板 / 网页单发预算回退路径）。
 
-    融合盐选爆款底层四魂（反常规高反差引擎、第 1 节炸场立人设禁水前戏、主角自带弹幕锋芒与
-    30–38% 有效对话、长短错落节奏打破木鱼节拍器）、增强版零 LLM 参考特征拆解、旧版单作者
-    自动让位赛道工艺、可选人工接力前 200 字参考切片，以及单调不退化的文学去量化红线。
+    在 v6.9.1 盐选写魂与去量化不退化基础上，融合 S3/S3b 实测验证的跨题材笔触校准、
+    禁冒号说明书与廉价超能力、22%–34% 精控对白、第 5 节禁开新支线与本地 2026 冷启动基准。
     """
     is_general = (
         not isinstance(author_profile, dict)
@@ -798,7 +1175,7 @@ def build_web_single_pass_prompt(title, author_profile=None, recent_names=(),
     )
     if not is_general and is_legacy_author_profile(author_profile):
         log.info(
-            "Studio 自动跳过旧版单作者签名「%s」，改用 v6.9 赛道盐选通用工艺",
+            "Studio 自动跳过旧版单作者签名「%s」，改用 v6.10 赛道盐选通用工艺",
             author_profile.get("author"),
         )
         voice = ""
@@ -808,9 +1185,10 @@ def build_web_single_pass_prompt(title, author_profile=None, recent_names=(),
         f"- 可选声口微调（严守本题题材，绝不让作者基调压过题材真味）：{voice.splitlines()[0][:90]}"
         if voice else ""
     )
-    ref_cue = _reference_craft_cue(ref_answer)
+    ref_cue = _reference_craft_cue(ref_answer) or _cold_start_2026_rhythm_cue()
     ref_excerpt = _reference_opening_excerpt(ref_answer) if include_ref_excerpt else ""
     genre_cue = _genre_craft_cue(title)
+    slices = _select_cross_genre_slices(title)
     policy = resolve_studio_length_policy(title)
     if policy["explicit"]:
         structure_block = (
@@ -823,32 +1201,35 @@ def build_web_single_pass_prompt(title, author_profile=None, recent_names=(),
         structure_block = (
             "1. **无论何种题材（含沙雕搞笑与古言），正文必须严格用纯数字 `1`、`2`、`3`、`4`、`5` 独占一行分成 5 节**（绝不漏写节号，不写 01、顿号、点或小标题，也不超过 5 节）：\n"
             "   - `1` 炸场立人设：紧接导语甩出 1–2 个极具辨识度的反差名场面，立住核心引擎；\n"
-            "   - `2` 试探与错位升级：双方筹码交锋或荒诞误会滚大一圈，节尾甩硬钩；\n"
-            "   - `3` 中段大翻面：掀开意想不到的底牌、反转或心动破防瞬间；\n"
-            "   - `4` 正面掀桌高潮：核心矛盾彻底引爆，主角用独一份的狠招/奇招亲手破局；\n"
-            "   - `5` 利落收束与余震：回收前文细节与笑点/伏笔，留一句让人想点赞转发的神收尾。\n"
-            f"2. **严格控长不注水**：每节写透 1–2 场高密度戏（约 800–980 字/节），全篇稳稳收束在 **{low}–{high} 字**（绝不少于 {policy['floor']} 字；哪怕写悬疑或双男主也走单主线快节奏，绝不水对话或横生枝节拖超 5600 字）。"
+            "   - `2` 试探与错位升级：双方筹码交锋或荒诞误会滚大一圈，早给爽点/心动破防，节尾甩硬钩；\n"
+            "   - `3` 中段大翻面：掀开意想不到的底牌、反转或喜剧壳下真心核；\n"
+            "   - `4` 正面掀桌高潮：核心矛盾彻底引爆并全部落地，主角用独一份的狠招/奇招亲手破局；\n"
+            "   - `5` 利落收束与余震（**约 550–650 字，严禁引入新配角或新支线**）：回收前文细节与笑点/伏笔，留一句让人想点赞转发的神收尾。\n"
+            f"2. **严格控长不注水**：每节写透 1–2 场高密度戏（约 800–950 字/节），全篇稳稳收束在 **{low}–{high} 字**（绝不少于 {policy['floor']} 字；哪怕写悬疑或双男主也走单主线快节奏，绝不水对话或横生枝节拖超 5600 字）。"
         )
         closing_anchor = (
-            f"\n【出稿前最后核对】第 1 节前导语控制在 100–150 字（每句独立成段、零具象数字），"
+            f"\n【出稿前最后核对】第 1 节前导语控制在 100–150 字（每句独立成段、0 冒号说明书、零具象数字），"
             f"正文必须包含独占一行的 `1`、`2`、`3`、`4`、`5` 五个纯数字节号，全篇稳控在 {low}–{high} 字，"
             "绝不写「第一条/第二条/第三条」条列清单与查户口水对话。"
         )
     required = mandated_opening_text(title)
-    mandated_line = f"- 首句必须原样以「{required}」起笔，优先于其他开场建议。\n" if required else ""
-    extra_lines = [ln for ln in (ref_cue, _name_hint(recent_names), diversity_prompt, voice_block) if ln]
+    mandated_line = f"- 首句必须**一字不差（含省略号等全部标点）**以「{required}」起笔，优先于其他开场建议。\n" if required else ""
+    extra_lines = [ln for ln in (ref_cue, _name_hint(recent_names), diversity_prompt, trope_prompt, voice_block) if ln]
     extra_block = "\n".join(f"- {ln}" if not ln.startswith("- ") else ln for ln in extra_lines)
     excerpt_block = f"\n\n{ref_excerpt}" if ref_excerpt else ""
     return f"""你是顶级知乎盐选爆款故事作者。请直接创作一篇让人在手机信息流里一眼点开、嘴角上扬、拍案叫绝或心头一颤、一气读完的原创故事，回答问题「{title}」。
 
+## 笔触校准（与本题无关，仅学 2026 盐选的零冒号短行节奏与真实关系烈度，严禁借用情节与人物）
+{slices}
+
 ## 一、盐选爆款之魂：反常规引擎、首屏炸场与自带弹幕的活人声口（最高优先级）
-1. 【开篇反常规引擎 + 100–150 字零数字高能导语】{_pov_directive(title)}动笔前先甩掉平庸公版桥段，立一个「一句话就让人想笑或心里一咯噔」的极度反差设定/怪脾气人设（让核心错位像永动机一样不断撞出火花）。第 1 节前先写 **100–150 字** 导语，且**每句独立成段（共 6–8 个短段）**：首句控制在 **10–18 字**，直接抛出反常识事实、荒诞冲突或狠脆反转；**导语区严禁出现任何具象数字**，严禁写出「导语：」「引子：」「正文：」等结构标签字样，严禁拍声明书/通知书套路。
+1. 【开篇反常规引擎 + 100–150 字零数字高能导语】{_pov_directive(title)}动笔前先甩掉平庸公版桥段、温吞借住合租日常、**冒号说明书开场（严禁写「我有个毛病：…」「规矩大：…」）与测谎/读心廉价超能力段子**，把高烈度反差扎在两个活生生的人之间真实的关系错位、身份落差或社死翻车里！第 1 节前先写 **100–150 字** 导语，且**每句独立成段（共 6–8 个短段）**：首句控制在 **10–18 字**、平直自然不带冒号，直接抛出反常识事实、荒诞冲突或狠脆反转；**导语区严禁出现任何具象数字**，严禁写出「导语：」「引子：」「正文：」等结构标签字样，严禁拍声明书/通知书套路。
 2. 【第 1 节持续轰炸，严禁倒叙水前戏】导语写完空行标 `1` 进第 1 节：**绝不复述导语原句，绝不写「我叫 XX，职业是……」报履历，更严禁倒退回平淡日常交代背景**（绝不写「事情得从……说起」「我在城里上班，租的房子不大」「坐在靠窗位置喝柠檬水」这类泄气前戏）！第 1 节前几百字必须紧接导语张力，立刻甩出 1–2 个锋利、好笑或震撼的**立人设名场面**，把主角独特的脾气和行动力焊死在读者脑子里。
-3. 【自带弹幕的主观锋芒 + 句句带刺的有效对话】不用形容词替读者解释情绪，严禁「斯文俊美、嘴角勾起、眼眸深邃、令人窒息、慢条斯理、全场安静、集体石化、手在抖、呼吸一滞、极其自然地」等 AI 套词，**但要写足第一人称主角自带弹幕的冷幽默、毒舌吐槽和反常识内心独白**（活人怎么想就怎么一针见血地评，绝不写成客客气气、四平八稳的好学生文！）。人物对话占比控制在 **30%–38%**，砍光礼貌过场问答与「你叫什么/做什么工作/家里几口人」式查户口水对话——**每句开口要么试探、要么扎刀、要么嘴硬撩拨、要么直接掀桌**。
-4. 【人间烟火与生命敬畏边界】所有反差设定、职业碰撞与笑点/悬念一律扎根在鲜活人间烟火、手艺匠人、市井小店、职场同行、邻里冤家、古风市井或性格错位博弈里；敬畏生命，严禁写丧葬白事行业、阴间灵异鬼怪，也严禁拿生老病死或亲人身后事当反差噱头与轻浮段子。
+3. 【自带弹幕的主观锋芒 + 句句带刺的有效对话】不用形容词替读者解释情绪，严禁「斯文俊美、嘴角勾起、眼眸深邃、令人窒息、慢条斯理、全场安静、集体石化、手在抖、眼眶红、呼吸一滞、极其自然地」等 AI 套词，**但要写足第一人称主角自带弹幕的冷幽默、毒舌吐槽和反常识内心独白**（活人怎么想就怎么一针见血地评，绝不写成客客气气、四平八稳的好学生文！）。人物对话占比精控在 **22%–34%**，砍光礼貌过场问答与「你叫什么/做什么工作/家里几口人」式查户口水对话——**每句开口要么试探、要么扎刀、要么嘴硬撩拨、要么直接掀桌**。
+4. 【人间烟火与生命敬畏边界】所有反差设定、职业碰撞与笑点/悬念一律扎根在鲜活人间烟火、真实职场、高门古风或性格错位博弈里；敬畏生命，严禁写丧葬白事行业、阴间灵异鬼怪，也严禁拿生老病死或亲人身后事当反差噱头与轻浮段子。
 
 ## 二、盐选节奏（长短错落）与文学去量化红线（严防退化）
-1. 【长短错落有爆破感，打破均质节拍器】正文句均控制在 **15–20 字**，讲究**长短错落**：用 **22–32 字的扎实中句**一口气推开画面、荒诞细节或局势变化，紧接 **4–12 字的短刀句**甩出反转、冷吐槽或狠动作（追求顿挫与笑点/爽点爆破，既不写通篇字数一模一样的碎句木鱼，也绝不写 40 字以上多个逗号缠绕的臃肿长复句）；每段 **1–2 句（段均 18–25 字，单段不超过 46 字）**，关键反转、毒舌吐槽和对话独立成段。
+1. 【长短错落有爆破感，打破均质节拍器】正文句均控制在 **15–20 字**，讲究**长短错落**：用 **22–32 字的扎实中句**一口气推开画面、荒诞细节或局势变化，紧接 **4–12 字的短刀句**甩出反转、冷吐槽或狠动作（追求顿挫与笑点/爽点爆破，既不写通篇字数一模一样的碎句木鱼，也绝不写 40 字以上多个逗号缠绕的臃肿长复句）；每段 **1–2 句（段均 18–25 字，单段不超过 38 字）**，每次换行必须推进新动作、新事实、认知翻转或带刺吐槽。
 2. 【文学去量化红线（严禁回潮数字笔录味）】文学靠画面与人情抓人，不是报价单、时间表或笔录！
    - **开篇前 220 字严格零具象数字**（题目明示的除外）；**全篇彻底克制具象数字**：不写钟表几点几分、精确几分钟几秒几小时、具体钱数/面积/公里数/人数/次数/份数，**绝不用「第一条/第二条/第三条」条列清单**，也不用「三回/第三天/第四天/六个/四个菜/二十年/三十年/三千八/一百万/夜里十一点/十个里有八个」这类精确计数！
    - 一律改用鲜活画面口语：用「没过几天/好几回/大半辈子/十有八九」替代「三天/三回/三十年/十个里有八个」；用「满满一锅/好几个硬菜/厚厚一摞」替代「六个/四个菜/几十份」；用「大半夜/午后那阵/茶都凉透/半天」替代「两点十七分/夜里十一点/四十分钟/三秒」；用「咬牙花了一笔钱/赔了个底朝天/满屋子人」替代「三千八/一百万/十一双眼睛」。
@@ -1038,9 +1419,9 @@ class _StudioCalls:
         return self.web
 
     def _web_send_budget(self):
-        studio_raw = getattr(settings, "STORY_STUDIO_MAX_WEB_SENDS", 2)
+        studio_raw = getattr(settings, "STORY_STUDIO_MAX_WEB_SENDS", 3)
         global_raw = getattr(settings, "WEB_STORY_MAX_SENDS", studio_raw)
-        studio_cap = 2 if studio_raw is None else int(studio_raw)
+        studio_cap = 3 if studio_raw is None else int(studio_raw)
         global_cap = studio_cap if global_raw is None else int(global_raw)
         return max(0, min(studio_cap, global_cap))
 
@@ -1057,8 +1438,8 @@ class _StudioCalls:
         if not self.uses_web(stage):
             return True
         budget = self._web_send_budget()
-        # Preserve one send for the standalone draft even on a reduced budget.
-        return self.web_sends + int(stage == "architect") < budget
+        # Preserve one send for the draft/step2 even on a reduced budget.
+        return self.web_sends + int(stage in ("architect", "soul_step1")) < budget
 
     def _web(self, stage, prompt):
         require_web_route(f"Studio 网页阶段（{stage}）")
@@ -1083,12 +1464,12 @@ class _StudioCalls:
                 self.writer = web_drivers.get_driver()
             self.web_sends += 1
             # First Studio writer call MUST start a fresh chat (never inherit prior story!).
-            reuse = self._writer_session_opened and stage not in ("architect", "single_draft")
+            reuse = self._writer_session_opened and stage not in ("architect", "single_draft", "soul_step1")
             log.info("Studio 阶段开始：%s（网页单页作者）", stage)
             started = time.monotonic()
             reply = self.writer.generate(prompt, reuse_session=reuse)
             self._writer_session_opened = True
-            if stage in ("draft", "single_draft", "polish"):
+            if stage in ("draft", "single_draft", "soul_step2", "polish"):
                 self.chain = story_model_index.web_chain(self.writer)
             log.info("Studio 阶段结束：%s（%d 字，%.0fs）", stage,
                      len(str(reply or "")), time.monotonic() - started)
@@ -1309,10 +1690,13 @@ class _Candidate:
             log.warning("Studio 结构与篇幅门暂缓发布：%s", "；".join(structure))
         if strict and not hold:
             log.info("Studio 影子检查记录了严格模式下会暂缓的稿件")
-        execution_mode = ("web_light_single_session" if self.local_only
-                          else "api_independent_review")
+        execution_mode = (
+            getattr(calls, "web_execution_mode", "web_light_single_session")
+            if self.local_only
+            else "api_independent_review"
+        )
         no_retry = bool(hold and getattr(calls, "last_error_no_retry", False))
-        meta = dict(rubric_version="v6.9.1-yanxuan-soul", execution_mode=execution_mode,
+        meta = dict(rubric_version="v6.10.0-soul-form", execution_mode=execution_mode,
                     local_verified=bool(self.local_only),
                     gate_mode=mode, polished=polished,
                     review_available=bool(self.review), scores=self.scores, total=self.total,
@@ -1327,9 +1711,13 @@ class _Candidate:
 
 def _generation_failed_result(calls, *, local_only):
     reason = calls.last_error or ("网页模型未返回有效回复" if local_only else "模型未返回有效回复")
-    execution_mode = "web_light_single_session" if local_only else "api_independent_review"
+    execution_mode = (
+        getattr(calls, "web_execution_mode", "web_light_single_session")
+        if local_only
+        else "api_independent_review"
+    )
     meta = dict(
-        rubric_version="v6.9.1-yanxuan-soul",
+        rubric_version="v6.10.0-soul-form",
         execution_mode=execution_mode,
         local_verified=bool(local_only),
         gate_mode=settings.STORY_QUALITY_GATE_MODE,
@@ -1406,16 +1794,22 @@ def local_prompt_context(author=None, author_profile=None):
         from story_generation import _load_author_profile_or_none
         author_profile = author if isinstance(author, dict) else _load_author_profile_or_none(author)
     names = recent_character_names() if settings.RECENT_NAMES_AVOID_ENABLE else []
-    return dict(author_profile=author_profile, recent_names=names,
-                diversity_prompt=DiversityLedger().recent_avoid_prompt())
+    return dict(
+        author_profile=author_profile,
+        recent_names=names,
+        diversity_prompt=DiversityLedger().recent_avoid_prompt(),
+        trope_prompt=TropeLedger().recent_avoid_prompt(),
+    )
 
 
 def run_story_studio(title, ref_answer="", author=None, *, author_profile=None):
     """Run one independent slot. Retain the winning manuscript and its writer.
 
-    - Web 路由（v6.6 轻量化单会话模式）：单标签页、单会话、最多 1~2 次发送
-      （单次融合成稿 → 本地全维度体检 → 仅在命中问题时同会话定向修订），
-      零并发复核页、零自动删会话、零 API Token。
+    - Web 路由（v6.10.0 Soul+Form 两步法）：单标签页、单会话、零并发复核页、零自动删会话、零 API Token：
+      - 当 WEB_STORY_SOUL_TWO_STEP_ENABLE=True 且预算 ≥2 时，先用 Step 1 跨题材 2026 盐选笔触校准
+        做 3 案高烈度逼「神」竞选，再在同会话用 Step 2 保「形」续写完整正文（正常 2 次发送）；
+        仅在本地全维度体检命中问题且预算允许时触发最多 1 次同会话兜底修订。
+      - 关闭两步法开关或预算仅 1 次时，平滑回退单轮融合成稿模式。
     - API 路由：独立纯 API 执行器（策划 → 起草 → 独立 API 复核 → 条件精修 → 复核），
       绝不触碰任何网页模型驱动。
     """
@@ -1423,10 +1817,50 @@ def run_story_studio(title, ref_answer="", author=None, *, author_profile=None):
     context = local_prompt_context(author, author_profile)
 
     if calls.web:
-        log.info("Studio 通道：纯网页轻量化单会话模式（单页 ≤%d 次发送，零多开、零自动删会话、零 API）",
-                 calls._web_send_budget())
-        draft_prompt = build_web_single_pass_prompt(title, ref_answer=ref_answer, **context)
-        raw_draft = calls.send("single_draft", draft_prompt)
+        budget = calls._web_send_budget()
+        use_two_step = (
+            bool(getattr(settings, "WEB_STORY_SOUL_TWO_STEP_ENABLE", True))
+            and budget >= 2
+        )
+        calls.web_execution_mode = (
+            "web_soul_form_two_step" if use_two_step else "web_light_single_session"
+        )
+        if use_two_step:
+            log.info(
+                "Studio 通道：纯网页 Soul+Form 两步法（单页 ≤%d 次发送：Step 1 逼神 → 同会话 Step 2 保形，零 API）",
+                budget,
+            )
+            step1_prompt = build_web_soul_step1_prompt(
+                title,
+                recent_names=context["recent_names"],
+                diversity_prompt=context["diversity_prompt"],
+                trope_prompt=context.get("trope_prompt", ""),
+            )
+            soul_reply = calls.send("soul_step1", step1_prompt)
+            if soul_reply:
+                reusable = calls.can_reuse_writer_session()
+                step2_prompt = build_web_form_step2_prompt(
+                    title,
+                    author_profile=context["author_profile"],
+                    ref_answer=ref_answer,
+                    step1_plan="" if reusable else soul_reply,
+                )
+                raw_draft = calls.send("soul_step2", step2_prompt)
+            else:
+                # Step 1 偶发超时/空回但仍有剩余预算时，降级单发直出避免浪费本轮
+                calls.web_execution_mode = "web_light_single_session"
+                raw_draft = calls.send(
+                    "single_draft",
+                    build_web_single_pass_prompt(title, ref_answer=ref_answer, **context),
+                )
+        else:
+            log.info(
+                "Studio 通道：纯网页轻量化单会话模式（单页 ≤%d 次发送，零多开、零自动删会话、零 API）",
+                budget,
+            )
+            draft_prompt = build_web_single_pass_prompt(title, ref_answer=ref_answer, **context)
+            raw_draft = calls.send("single_draft", draft_prompt)
+
         if not raw_draft:
             return _generation_failed_result(calls, local_only=True)
         best = _Candidate(
@@ -1461,7 +1895,8 @@ def run_story_studio(title, ref_answer="", author=None, *, author_profile=None):
     log.info("Studio 通道：纯 API 独立复核模式（零网页驱动访问）")
     author_profile, names = context["author_profile"], context["recent_names"]
     diversity = context["diversity_prompt"]
-    plan = calls.send("architect", build_architect_prompt(title, names, diversity, ref_answer=ref_answer))
+    trope = context.get("trope_prompt", "")
+    plan = calls.send("architect", build_architect_prompt(title, names, diversity, ref_answer=ref_answer, trope_prompt=trope))
     prompt = build_draft_prompt(title, parse_spine_markdown(plan), author_profile, names)
     raw_draft = calls.send("draft", prompt)
     if not raw_draft and calls.last_error:
