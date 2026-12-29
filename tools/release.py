@@ -109,14 +109,18 @@ def select_tests(paths, full=False):
         elif path.endswith(".js"):
             if name == "evolution.js":
                 selected.add("tests.test_evolution")
+            elif name in {"dashboard.js", "shell.js"}:
+                selected.add("tests.test_dashboard_views")
             elif path.endswith("webui/static/app.js") or name == "automation.js":
                 selected.add("tests.test_update_ui" if name == "app.js" else "tests.test_automation_ui")
                 if name == "automation.js":
                     selected.add("tests.test_checkin")
             else:
                 unknown = True
+        elif path.startswith("webui/static/v7/") or path == "webui/static/dashboard.css":
+            selected.add("tests.test_dashboard_views")
         elif path == "webui/static/index.html":
-            selected.add("tests.test_update_ui")
+            selected.update(("tests.test_update_ui", "tests.test_dashboard_views"))
         elif path == "core/evolution_history.json":
             selected.add("tests.test_evolution_history")
         elif path.endswith(".json") and not path.startswith("docs/"):

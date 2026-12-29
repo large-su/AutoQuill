@@ -907,6 +907,24 @@ def scrape(progress=None, stop_flag=None, result_meta=None):
 
         from core import feedback_archive, release_windows
         stamp = datetime.now(release_windows.ZH_TZ).isoformat(timespec="microseconds")
+        from web_drivers.browser_pool import WorkflowCancelled
+        from webui import zhihu_analytics
+        if funnel_map:
+            try:
+                zhihu_analytics.record_funnel_daily(funnel_map, stamp, data_dir=_DATA_DIR)
+            except WorkflowCancelled:
+                raise
+            except Exception:
+                log.debug("当日漏斗汇总未保存", exc_info=True)
+        try:
+            zhihu_analytics.sync_with_browser(b, data_dir=_DATA_DIR)
+        except WorkflowCancelled:
+            raise
+        except Exception:
+            log.debug("官方统计同步未完成", exc_info=True)
+        if stop_flag and stop_flag():
+            _meta(error="stopped")
+            return []
         path = _DATA_DIR / f"published_answers_{stamp[:10]}.json"
         # The daily dashboard mirror can be replaced or pruned. Commit the
         # original observation independently before updating any derived state.

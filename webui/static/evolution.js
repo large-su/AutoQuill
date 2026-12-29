@@ -150,12 +150,46 @@ window.AutoQuillEvolution = (() => {
     values.forEach((a) => { const s = [...el("evoArticles").querySelectorAll("select[data-evo-aid]")].find((x) => x.dataset.evoAid === String(a.aid)); if (s) s.value = a.node_id || ""; }); chart(values);
   }
 
-  function chart(values) { const samples = values.filter((a) => belongs(a) && metric(a)[key()] != null).sort((a,b) => metric(a)[key()] - metric(b)[key()]); el("evoDistribution").hidden = !samples.length; if (!samples.length || !window.echarts) return; if (!distribution) distribution = echarts.init(el("evoDistribution")); distribution.setOption({animation:false,title:{text:"所选" + (view === "release" ? "版本" : "方案") + " · 每篇作品阶段" + name(),textStyle:{color:"#dbe3f0",fontSize:12}},grid:{left:48,right:18,top:42,bottom:30},xAxis:{type:"category",data:samples.map((_,i)=>i+1),axisLabel:{color:"#7d8aa3"}},yAxis:{type:"value",axisLabel:{color:"#7d8aa3"},splitLine:{lineStyle:{color:"#232b3d"}}},series:[{type:"bar",data:samples.map((a)=>metric(a)[key()]),itemStyle:{color:"#818cf8"}}]},true); distribution.resize(); }
+  function chart(values) {
+    const samples = values.filter((a) => belongs(a) && metric(a)[key()] != null).sort((a,b) => metric(a)[key()] - metric(b)[key()]);
+    el("evoDistribution").hidden = !samples.length;
+    if (!samples.length || !window.echarts) return;
+    if (!distribution) distribution = echarts.init(el("evoDistribution"));
+    distribution.setOption({
+      animation: false,
+      title: { text: "所选" + (view === "release" ? "版本" : "方案") + " · 每篇作品阶段" + name(), textStyle: { color: "#e8eef8", fontSize: 12.5, fontWeight: 600 }, left: 6, top: 6 },
+      tooltip: {
+        trigger: "axis",
+        backgroundColor: "rgba(15, 21, 33, 0.96)",
+        borderColor: "rgba(99, 102, 241, 0.35)",
+        textStyle: { color: "#edf2fb", fontSize: 12 },
+        formatter: (ps) => {
+          const item = ps && ps[0];
+          if (!item) return "";
+          const art = samples[item.dataIndex];
+          return '<div style="font-weight:600;max-width:260px;white-space:normal">' + h(art?.title || "作品 #" + (item.dataIndex + 1)) + '</div>'
+            + '<div style="color:#93a3c0;font-size:11px;margin-top:3px">阶段' + h(name()) + '：<b>' + num(item.value) + '</b></div>';
+        },
+      },
+      grid: { left: 48, right: 18, top: 42, bottom: 28 },
+      xAxis: { type: "category", data: samples.map((_, i) => i + 1), axisLabel: { color: "#8896b3", fontSize: 11 }, axisLine: { lineStyle: { color: "#253048" } }, axisTick: { show: false } },
+      yAxis: { type: "value", axisLabel: { color: "#8896b3", fontSize: 11 }, splitLine: { lineStyle: { color: "rgba(43,53,80,0.45)", type: "dashed" } } },
+      series: [{
+        type: "bar", barMaxWidth: 28,
+        data: samples.map((a) => metric(a)[key()]),
+        itemStyle: {
+          borderRadius: [5, 5, 0, 0],
+          color: { type: "linear", x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: "#38bdf8" }, { offset: 1, color: "#6366f1" }] },
+        },
+      }],
+    }, true);
+    distribution.resize();
+  }
   async function save(aid, button) { const select = [...el("evoArticles").querySelectorAll("select[data-evo-aid]")].find((x)=>x.dataset.evoAid===aid); if (!select) return; button.disabled=true; button.textContent="保存中…"; try { const r=await fetch("/api/evolution/assign",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({aid,node_id:select.value||null})}), result=await r.json(); if (!r.ok) throw new Error(result.detail||"保存失败"); await load(); } catch(error) { el("evoStatus").textContent="方案归属未保存："+error.message; el("evoStatus").classList.add("evo-error"); button.disabled=false; button.textContent="确认"; } }
   el("evoRefresh").textContent="从本地快照更新"; el("evoRefresh").addEventListener("click",()=>rebuildArchive(el("evoRefresh")));
   el("autoArchiveRebuild")?.addEventListener("click",()=>rebuildArchive(el("autoArchiveRebuild")));
   ["evoHorizon","evoMetric","evoSince","evoUntil"].forEach((id)=>el(id).addEventListener("change",load)); el("evoOnlySelected").addEventListener("change",()=>data&&articles());
   el("evoReleaseRefresh").addEventListener("click",async()=>{const b=el("evoReleaseRefresh"); b.disabled=true;b.textContent="同步中…";try{const r=await fetch("/api/evolution/releases/refresh",{method:"POST"}),v=await r.json();if(!r.ok||!v.ok)throw new Error(v.message||"同步未完成");await load();}catch(e){el("evoSyncStatus").textContent="版本时间同步未完成："+e.message;}finally{b.disabled=false;b.textContent="同步版本时间";}});
   el("evoFeedbackRefresh").addEventListener("click",async()=>{const b=el("evoFeedbackRefresh");b.disabled=true;try{const r=await fetch("/api/dashboard/refresh",{method:"POST"}),v=await r.json();if(!r.ok||!v.ok)throw new Error(v.message||"刷新未启动");el("evoFeedbackStatus").textContent="正在从知乎采集反馈，可离开此页；完成后会保存新的观测节点。";while(true){await new Promise((ok)=>setTimeout(ok,3000));const s=await(await fetch("/api/dashboard/refresh/status")).json();if(s.status==="running"){el("evoFeedbackStatus").textContent=s.progress||"正在采集…";continue;}if(!await load()||s.status!=="done")throw new Error(s.error||"本次采集未完成，已有观测仍保留");break;}}catch(e){el("evoFeedbackStatus").textContent="反馈采集未完成："+e.message;}finally{b.disabled=false;}});
-  el("evoViewSwitch").addEventListener("click",(e)=>{const b=e.target.closest("[data-evo-view]");if(!b)return;view=b.dataset.evoView;el("evoViewSwitch").querySelectorAll("button").forEach((x)=>{x.classList.toggle("sel",x===b);x.setAttribute("aria-selected",String(x===b));});el("evoOnlySelected").parentElement.lastChild.textContent="只看所选"+(view==="release"?"版本":"方案");selected=null;if(data){selected=(view==="release"?releases().at(-1)?.tag:nodes().at(-1)?.id)||null;render();}}); el("evoNodeList").addEventListener("click",(e)=>{const b=e.target.closest("[data-evo-node]");if(b){selected=b.dataset.evoNode;timeline();detail();articles();}}); el("evoArticles").addEventListener("click",(e)=>{const b=e.target.closest("[data-evo-save]");if(b)save(b.dataset.evoSave,b);}); loadArchive(); window.addEventListener("resize",()=>{if(!el("pane-evolution").hidden)distribution?.resize();}); return {load};
+  el("evoViewSwitch").addEventListener("click",(e)=>{const b=e.target.closest("[data-evo-view]");if(!b)return;view=b.dataset.evoView;el("evoViewSwitch").querySelectorAll("button").forEach((x)=>{x.classList.toggle("sel",x===b);x.setAttribute("aria-selected",String(x===b));});el("evoOnlySelected").parentElement.lastChild.textContent="只看所选"+(view==="release"?"版本":"方案");selected=null;if(data){selected=(view==="release"?releases().at(-1)?.tag:nodes().at(-1)?.id)||null;render();}}); el("evoNodeList").addEventListener("click",(e)=>{const b=e.target.closest("[data-evo-node]");if(b){selected=b.dataset.evoNode;timeline();detail();articles();}}); el("evoArticles").addEventListener("click",(e)=>{const b=e.target.closest("[data-evo-save]");if(b)save(b.dataset.evoSave,b);}); loadArchive(); window.addEventListener("resize",()=>{if(!el("pane-evolution").hidden)distribution?.resize();}); return {load, resize: () => distribution?.resize()};
 })();

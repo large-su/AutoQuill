@@ -68,7 +68,7 @@ class ArchiveUITest(unittest.TestCase):
                 page.on('pageerror', lambda error: errors.append(str(error)))
                 page.route("**/*", route_request)
                 page.goto("http://127.0.0.1:8787/", wait_until="networkidle")
-                page.select_option("#leftModeSel", "automation")
+                page.click('.v7-nav-item[data-nav="automation"]')
                 page.wait_for_function("document.getElementById('autoArchiveStatus').textContent.includes('今日已记录')")
                 page.wait_for_function("document.getElementById('autoArchiveWarnings').textContent.includes('上次失败测试')")
                 self.assertIn("上次失败测试", page.locator("#autoArchiveWarnings").text_content())
@@ -79,7 +79,8 @@ class ArchiveUITest(unittest.TestCase):
                 failed["value"] = True
                 page.click("#autoArchiveRebuild")
                 page.wait_for_function("document.getElementById('autoArchiveStatus').textContent.includes('本地快照更新未完成')")
-                page.select_option("#leftModeSel", "evolution")
+                page.click('.v7-nav-item[data-nav="datacenter"]')
+                page.click('.v7-subtab[data-sub="evolution"]')
                 page.wait_for_function("!document.getElementById('evoArchive').hidden")
                 self.assertIn("旧台账归档", page.inner_text("#evoArchiveSummary"))
                 self.assertIn("最近失败", page.locator("#evoArchiveWarnings").text_content())

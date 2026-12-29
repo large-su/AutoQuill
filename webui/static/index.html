@@ -5,115 +5,867 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>AutoQuill 控制台</title>
 <link rel="icon" href="favicon.ico">
-<link rel="stylesheet" href="style.css">
-<link rel="stylesheet" href="evolution.css">
+<link rel="stylesheet" href="v7/tokens.css">
+<link rel="stylesheet" href="v7/shell.css">
+<link rel="stylesheet" href="v7/automation.css">
 <link rel="stylesheet" href="dashboard.css">
+<link rel="stylesheet" href="v7/studio.css">
 </head>
 <body>
 <script src="echarts.min.js"></script>
 
-<header>
-  <div class="logo"><span class="feather">✒️</span>Auto<em>Quill</em></div>
-  <div class="top-right">
-    <button class="btn ghost" id="btnSetup" title="设置（生成方式 / 模型 / 浏览器 / 参数 / 首启引导）">设置</button>
-    <button class="btn ghost" id="btnUpdate" title="检查 GitHub 是否有新版本">检查更新</button>
-    <button class="btn ghost" id="btnRestart" title="退出当前实例并重新启动 AutoQuill">重启</button>
-    <button class="btn ghost" id="btnFeedback" title="记录使用中遇到的问题（供后续迭代翻阅）">反馈</button>
-    <div id="statusPill" class="status-pill"><span class="dot"></span><span id="statusText">空闲</span></div>
-  </div>
-</header>
+<div class="v7-app">
+  <!-- ==================== 左侧极简导航轨 ==================== -->
+  <aside class="v7-sidebar" id="v7Sidebar" aria-label="主导航">
+    <div class="v7-brand">
+      <div class="v7-brand-logo">✒️</div>
+      <div class="v7-brand-text">
+        <span class="v7-brand-name">Auto<em>Quill</em></span>
+        <span class="v7-brand-ver">V7</span>
+      </div>
+      <button type="button" class="v7-collapse-btn" id="btnSidebarToggle" title="收起侧边栏">⟨</button>
+    </div>
 
-<!-- 首启引导遮罩 -->
-<div class="setup-mask" id="setupMask">
-  <div class="setup-card">
-    <div class="setup-head">
-      <span>👋 欢迎使用 AutoQuill</span>
-      <span style="margin-left:auto;font-weight:400;font-size:12px;color:var(--muted)" id="setupVersion"></span>
+    <div class="v7-nav-group">
+      <div class="v7-nav-sec">核心驾驶舱</div>
+      <button type="button" class="v7-nav-item active" data-nav="automation" title="自动化驾驶舱">
+        <span class="v7-nav-ico">⏱</span>
+        <span class="v7-nav-label">自动化</span>
+        <span class="v7-nav-dot" id="navAutoDot"></span>
+      </button>
+      <button type="button" class="v7-nav-item" data-nav="datacenter" title="数据中心（账号概览 / 内容分析 / 版本演进）">
+        <span class="v7-nav-ico">📊</span>
+        <span class="v7-nav-label">数据中心</span>
+        <span class="v7-nav-badge" id="navDcBadge" hidden></span>
+      </button>
     </div>
-    <div class="setup-body">
-      <div class="setup-step" id="stepEdge">
-        <div class="s-title"><span class="s-badge">1</span>环境检测 · Microsoft Edge</div>
-        <div class="s-desc" id="stepEdgeDesc"></div>
-        <div class="s-ctl">
-          <button class="btn primary" id="btnEdgeOk">我已安装 Edge，重新检测</button>
-        </div>
+
+    <div class="v7-nav-group">
+      <div class="v7-nav-sec">创作工具</div>
+      <button type="button" class="v7-nav-item" data-nav="studio" title="创作工坊（人工接力 / 草稿箱 / 手动运行 / 文风蒸馏）">
+        <span class="v7-nav-ico">✍</span>
+        <span class="v7-nav-label">创作工坊</span>
+        <span class="v7-nav-badge" id="navRelayBadge" hidden></span>
+      </button>
+    </div>
+
+    <!-- 隐藏同步桥：保持历史模式选择契约与现有测试无缝兼容 -->
+    <select id="leftModeSel" hidden aria-hidden="true">
+      <option value="automation">自动化</option>
+      <option value="dashboard">已发布内容看板</option>
+      <option value="evolution">演进记录</option>
+      <option value="relay">人工接力</option>
+      <option value="drafts">草稿箱素材</option>
+      <option value="workspace">工作台</option>
+      <option value="distill">作者蒸馏</option>
+    </select>
+    <div id="leftModeDesc" hidden aria-hidden="true"></div>
+
+    <div class="v7-sidebar-foot">
+      <button type="button" class="v7-nav-util" id="btnLogDrawerToggle" title="展开/收起全局实时运行日志">
+        <span class="v7-nav-ico">◧</span>
+        <span class="v7-nav-label">实时日志</span>
+      </button>
+      <button type="button" class="v7-nav-util" id="btnSetup" title="系统设置（模型通道 / 知乎账号 / 创作策略 / 托盘与启动）">
+        <span class="v7-nav-ico">⚙</span>
+        <span class="v7-nav-label">系统设置</span>
+      </button>
+    </div>
+  </aside>
+
+  <!-- ==================== 右侧主工作壳 ==================== -->
+  <div class="v7-main-wrap">
+    <!-- 顶部指挥栏 -->
+    <header class="v7-topbar">
+      <div class="v7-top-left">
+        <div class="v7-page-title" id="v7PageTitle"><span>⏱</span><span>自动化驾驶舱</span></div>
+        <div class="v7-top-subtabs" id="v7SubTabs" role="tablist" hidden></div>
       </div>
-      <div class="setup-step" id="stepMode">
-        <div class="s-title"><span class="s-badge">2</span>选择故事生成方式（可随时在控制台切换）</div>
-        <div class="s-desc">
-          推荐选「Web 网页版」：免费，需要登录一次网页版大模型（DeepSeek / 豆包，可在设置里切换）；「API」更稳定快速，需付费 key。
-          已配置的方式会显示为完成状态。
+
+      <div class="v7-top-right">
+        <button type="button" class="v7-auto-pill" id="v7GlobalAutoPill" hidden title="前往自动化驾驶舱">
+          <span class="dot"></span><span>自动化</span>
+        </button>
+        <div id="statusPill" class="status-pill" title="点击展开/收起实时运行日志">
+          <span class="dot"></span><span id="statusText">空闲</span>
         </div>
-        <div class="mode-pick">
-          <!-- 用 div 而非 label：label 会把点击转发给第一个表单控件
-               （隐藏的 select），导致卡片点选/输入框聚焦被劫持 -->
-          <div class="mode-card" id="mcApi">
-            <div class="mc-t">🔑 API 直接调用</div>
-            <div class="mc-d">付费、响应快。DeepSeek 开放平台申请 API Key。</div>
-            <div class="mc-ctl">
-              <select id="setupProviderSel"></select>
-              <input type="password" id="setupApiKey" placeholder="粘贴 API Key（sk-…）" autocomplete="off">
-              <button class="btn primary" id="btnKeySave">保存并测试连接</button>
-              <span class="setup-err mc-msg" id="keyErr"></span>
-              <span class="setup-ok mc-msg" id="keyOk"></span>
+        <button class="btn ghost sm" id="btnUpdate" title="检查 GitHub 是否有新版本">检查更新</button>
+        <button class="btn ghost sm" id="btnFeedback" title="记录使用反馈">反馈</button>
+        <button class="btn ghost sm" id="btnRestart" title="退出当前实例并重新启动 AutoQuill">重启</button>
+      </div>
+    </header>
+
+    <!-- 全宽可滚动主画布 -->
+    <main class="v7-canvas" id="v7Canvas">
+
+      <!-- ====================================================
+           视图 1：自动化驾驶舱（默认首页）
+           ==================================================== -->
+      <section class="v7-view" id="view-automation">
+        <div class="auto-cockpit" id="autoCard">
+          <!-- 1. 顶部指挥条 Hero -->
+          <div class="auto-hero">
+            <div class="auto-hero-top">
+              <div class="auto-hero-left">
+                <span class="auto-state" id="autoState">未启用</span>
+                <div class="auto-hero-meta">
+                  <div class="auto-hint" id="autoHint">正在读取自动化排班状态…</div>
+                  <div class="auto-hero-pills">
+                    <span class="auto-pill" id="autoDayPill">今天 · -</span>
+                    <span class="auto-pill" id="autoNextPill">下次 · -</span>
+                    <span class="auto-pill" id="autoWindowPill">时段 · -</span>
+                    <span class="auto-pill" id="autoStatePill" hidden>未启用</span>
+                  </div>
+                </div>
+              </div>
+              <div class="auto-hero-ops">
+                <button class="btn primary sm" id="autoStartBtn">▶ 开始自动化</button>
+                <button class="btn ghost sm" id="autoPauseBtn" hidden>暂停</button>
+                <button class="btn danger sm" id="autoStopBtn" hidden>停止</button>
+                <button class="btn ghost sm" id="autoRunNowBtn"
+                        title="把排班里最近的一个作业提前到现在执行（若是发布草稿则会真实发布）">立即执行</button>
+                <button class="btn ghost sm" id="autoDryRunBtn"
+                        title="只走到「发布回答」按钮前就停下，不点击、不公开">演练发布</button>
+                <button class="btn cyan sm" id="btnAutoConfig" title="打开排班时段、最小间隔与每日任务配额抽屉">⚙ 排班与配额</button>
+                <button class="btn ghost sm" id="autoRefreshBtn" title="刷新状态">↻</button>
+              </div>
+            </div>
+            <div class="auto-fact" id="autoProgressFact" hidden></div>
+          </div>
+
+          <!-- 2. 今日核心进度卡 -->
+          <div class="auto-progress" id="autoProgress"></div>
+
+          <!-- 3. 全宽双区 24 小时可视化时间轴 -->
+          <div class="auto-tl-card">
+            <div class="auto-tl-head">
+              <div class="auto-tl-title"><span>▤</span>24 小时调度时间轴</div>
+              <span class="auto-tl-sub">点击任意时段色块或药丸查看任务明细 · 配对的「撰写 → 发布」自动联动高亮</span>
+            </div>
+            <div class="tl" id="autoTimeline"></div>
+            <div class="single-axis" id="autoSingleAxis"></div>
+            <div class="auto-detail" id="autoDetail" hidden></div>
+          </div>
+
+          <!-- 4. 下方 6:4 非对称双栏：左（台账 + 打卡/回复），右（路由健康 + 通知 + 本地归档精简条） -->
+          <div class="auto-bottom-grid">
+            <div class="auto-col-stack">
+              <div class="card">
+                <div class="auto-hist-head">
+                  <h2 style="margin-bottom:0"><span class="badge">☰</span>今日执行记录（台账）</h2>
+                  <div class="auto-hist-filters" id="autoHistFilters">
+                    <button type="button" class="chip-btn sel" data-hfilter="all">全部</button>
+                    <button type="button" class="chip-btn" data-hfilter="done">已完成</button>
+                    <button type="button" class="chip-btn" data-hfilter="issue">异常/跳过</button>
+                  </div>
+                </div>
+                <div id="autoHistoryList" class="auto-hist-list">
+                  <div class="empty-note">今天还没有执行记录</div>
+                </div>
+              </div>
+
+              <div class="single-cards" id="autoSingleCards"></div>
+            </div>
+
+            <div class="auto-col-stack">
+              <div class="auto-route-card" id="autoRouteStats"></div>
+
+              <div class="card">
+                <h2><span class="badge">🔔</span>运行通知</h2>
+                <div id="autoNoticeList" class="auto-notices">
+                  <div class="empty-note">暂无通知</div>
+                </div>
+              </div>
+
+              <div class="card auto-archive-card">
+                <h2><span class="badge">▣</span>本地快照归档状态</h2>
+                <div id="autoArchiveStatus" class="auto-archive-status">正在读取快照状态…</div>
+                <details id="autoArchiveGaps">
+                  <summary>记录缺口与校验问题</summary>
+                  <div id="autoArchiveWarnings" class="auto-hint"></div>
+                </details>
+                <button class="btn ghost sm" id="autoArchiveRebuild" type="button">从本地快照更新演进记录</button>
+              </div>
             </div>
           </div>
-          <div class="mode-card" id="mcWeb">
-            <div class="mc-t">🌐 Web 网页版</div>
-            <div class="mc-d">免费。登录网页版大模型（DeepSeek / 豆包）后由浏览器自动操作。</div>
-            <div class="mc-ctl">
-              <button class="btn primary" id="btnWebLogin">打开 Edge 登录网页版大模型</button>
-              <button class="btn ghost" id="btnOpenSettingsModels">选择网页版模型</button>
-              <span class="setup-err mc-msg" id="webErr"></span>
-              <span class="setup-ok mc-msg" id="webOk"></span>
+        </div>
+      </section>
+
+      <!-- ====================================================
+           视图 2：数据中心（账号概览 / 内容分析 / 版本演进）
+           ==================================================== -->
+      <section class="v7-view" id="view-datacenter" hidden>
+        <!-- 子视图 2A & 2B：账号概览 + 内容分析 -->
+        <div class="dash-wrap" id="dashCard">
+          <!-- 统一顶部动作条 -->
+          <div class="dc-action-bar">
+            <div class="dc-src-pill">
+              <span id="dashSnap">快照 · -</span>
+              <span style="opacity:.4">|</span>
+              <span id="dashCount">加载中…</span>
+            </div>
+            <span class="dc-level-pill" id="dcLevelPill" hidden></span>
+            <!-- 视图切换保留同 ID，与顶部 subtabs 双向同步 -->
+            <div class="view-switch" id="dashViewSwitch" role="tablist" aria-label="看板视图" hidden>
+              <button class="view-btn sel" data-view="stats" role="tab" aria-selected="true">账号概览</button>
+              <button class="view-btn" data-view="detail" role="tab" aria-selected="false">内容分析</button>
+            </div>
+            <div class="dc-action-ops">
+              <button class="btn cyan sm" id="btnDashSyncOfficial" title="3 秒快速同步知乎官方 180 天日度数据（曝光/CTR/完读率/分享）、今日盘中实时与读者画像">⚡ 同步官方概览</button>
+              <button class="btn primary sm" id="btnDashRefresh" title="从知乎创作中心完整滚动抓取所有已发布回答并落盘快照">↻ 全量刷新作品</button>
+              <button class="btn ghost sm" id="btnDashClean" title="筛选时间久远 + 数据不佳的内容进行清理">筛选待清理</button>
+            </div>
+          </div>
+
+          <!-- 快照与更新节点（精简可折叠，保留 #dashSrcLine / #dashRefreshHint） -->
+          <div class="dc-src-details" id="dashSrcWrap">
+            <div id="dashSrcLine">快照文件：<b>-</b> · 抓取时间：-</div>
+            <div class="dash-progress" id="dashRefreshHint" hidden>
+              <div class="dp-bar"><i class="dp-fill" id="dpFill"></i></div>
+              <div class="dp-text" id="dpText"></div>
+            </div>
+          </div>
+
+          <div class="dash-status" id="dashStatus"></div>
+
+          <!-- 2A · 账号概览视图 -->
+          <div class="dash-view" id="dashViewStats">
+            <!-- 今日盘中实时脉冲条（同步官方数据后自动点亮） -->
+            <div class="dc-live-strip" id="dcLiveStrip" hidden></div>
+
+            <!-- 账号数据中心 Hero（突破知乎 30 日上限） -->
+            <section class="dc-hero" id="dcHero">
+              <div class="dc-hero-head">
+                <div class="dc-hero-title-wrap">
+                  <div class="dc-hero-title"><span class="dc-icon">◈</span>账号数据中心</div>
+                  <span class="dc-span-badge" id="dcSpanBadge"><span class="live-dot"></span>正在读取本地归档…</span>
+                </div>
+                <div class="dc-hero-controls">
+                  <div class="dc-seg" id="dcWindowSwitch" role="tablist" aria-label="监测时间窗口">
+                    <button type="button" class="dc-seg-btn" data-win="7d">近7日</button>
+                    <button type="button" class="dc-seg-btn sel" data-win="30d">近30日</button>
+                    <button type="button" class="dc-seg-btn long-win" data-win="90d">近90日</button>
+                    <button type="button" class="dc-seg-btn long-win" data-win="180d">近180日</button>
+                    <button type="button" class="dc-seg-btn long-win" data-win="all">全部</button>
+                  </div>
+                  <div class="dc-seg" id="dcModeSwitch" role="tablist" aria-label="走势口径">
+                    <button type="button" class="dc-seg-btn sel" data-mode="delta">每日新增</button>
+                    <button type="button" class="dc-seg-btn" data-mode="cum">累计走势</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="dc-groups" id="dcMetricGroups"></div>
+
+              <div class="dc-chart-box">
+                <div class="dc-chart-bar">
+                  <div class="dc-chart-left">
+                    <div class="dc-chart-title" id="dcChartTitle"><i class="dot"></i>阅读数 · 每日新增</div>
+                    <div class="dc-chart-meta" id="dcChartMeta"></div>
+                  </div>
+                  <div class="dc-chart-opts">
+                    <button type="button" class="dc-opt-btn on" id="dcToggleMA" title="叠加 7 日移动平均线以平滑单日波动">7日均线</button>
+                    <button type="button" class="dc-opt-btn rate" id="dcToggleRateOverlay" title="在右轴叠加每日赞同率曲线">叠加赞同率</button>
+                    <button type="button" class="dc-opt-btn" id="dcToggleFinishOverlay" hidden title="在右轴叠加官方每日完读率曲线">叠加完读率</button>
+                  </div>
+                </div>
+                <div class="dc-trend-canvas" id="chartHistoryTrend"></div>
+                <div class="dc-trend-empty" id="dcTrendEmpty" hidden></div>
+                <div class="dc-footnote" id="dcFootnote"></div>
+              </div>
+            </section>
+
+            <!-- 读者画像 & 流量来源 3 卡洞察（官方同步后自动呈现） -->
+            <section class="dc-portrait-grid" id="dcPortraitSection" hidden>
+              <div class="dc-portrait-card">
+                <div class="dc-portrait-head"><span class="t">流量来源分布</span><span class="h">知乎官方访客通道</span></div>
+                <div class="dc-portrait-chart" id="chartSource"></div>
+              </div>
+              <div class="dc-portrait-card">
+                <div class="dc-portrait-head"><span class="t">读者性别画像</span><span class="h">真实阅读受众</span></div>
+                <div class="dc-portrait-chart" id="chartGender"></div>
+              </div>
+              <div class="dc-portrait-card">
+                <div class="dc-portrait-head"><span class="t">读者年龄分层</span><span class="h">受众年龄段占比</span></div>
+                <div class="dc-portrait-chart" id="chartAge"></div>
+              </div>
+            </section>
+
+            <!-- 作品库结构分析（100% 全宽） -->
+            <div class="dash-section-bar">
+              <div class="dash-section-title"><i class="bar-accent"></i>作品库结构分析</div>
+              <span class="dash-section-sub">以下 KPI 与 6 维图表随筛选条件实时联动</span>
+            </div>
+
+            <!-- 共享全宽顶部紧凑筛选条（告别 280px 左侧常驻列） -->
+            <div id="dashFilterDock">
+              <div class="dash-topbar-filters" id="pane-dashboard">
+                <input type="text" class="df-search" id="dashQ" placeholder="搜索作品标题或正文关键词…">
+                <div class="df-quick">
+                  <button type="button" class="chip-btn" data-from="today-7">近7天</button>
+                  <button type="button" class="chip-btn" data-from="today-30">近30天</button>
+                  <button type="button" class="chip-btn" data-from="today-90">近90天</button>
+                  <button type="button" class="chip-btn" data-from="year">今年</button>
+                  <button type="button" class="chip-btn sel" data-from="all">全部</button>
+                </div>
+                <select id="dashGenre" title="按题材筛选">
+                  <option value="">全部题材</option>
+                </select>
+                <select id="dashSort" title="排序方式">
+                  <option value="newest">最新发布 · 新→旧</option>
+                  <option value="oldest">最早发布 · 旧→新</option>
+                  <option value="likes">赞同最多 · 降序</option>
+                  <option value="reads">阅读最多 · 降序</option>
+                  <option value="like_rate">赞同率最高 · 降序</option>
+                  <option value="likes_per_day">日均赞最高 · 降序</option>
+                  <option value="recent_reads_7d">近7日阅读增量</option>
+                  <option value="recent_likes_7d">近7日赞同增量</option>
+                  <option value="impressions">曝光最多 · 降序</option>
+                  <option value="ctr">点击率最高 · 降序</option>
+                  <option value="comments">评论最多 · 降序</option>
+                  <option value="collects">收藏最多 · 降序</option>
+                  <option value="favors">喜欢最多 · 降序</option>
+                </select>
+                <button type="button" class="btn ghost sm" id="btnDashAdvToggle">高级筛选</button>
+                <button type="button" class="btn ghost sm" id="btnDashReset">重置</button>
+                <button type="button" class="btn primary sm" id="btnDashApply" hidden>应用</button>
+              </div>
+              <div class="dash-adv-filters" id="dashAdvPanel" hidden>
+                <label>发布自 <input type="date" id="dashStart"></label>
+                <label>至 <input type="date" id="dashEnd"></label>
+                <label>赞同 ≥ <input type="number" id="dashMinLikes" value="0" min="0"></label>
+                <label>阅读 ≥ <input type="number" id="dashMinReads" value="0" min="0"></label>
+                <label>评论 ≥ <input type="number" id="dashMinComments" value="0" min="0"></label>
+              </div>
+            </div>
+
+            <div class="dash-summary" id="dashSummary"></div>
+            <div class="kpi-grid stats-kpis" id="dashKpis"></div>
+            <div class="stats-grid" id="dashStatsGrid">
+              <section class="stat-card span-8">
+                <div class="stat-head"><span class="stat-title">发布节奏与赞同率</span><span class="stat-hint">按月 · 篇数 & 月赞同率</span></div>
+                <div class="stat-chart" id="chartTrend"></div>
+              </section>
+              <section class="stat-card span-4">
+                <div class="stat-head"><span class="stat-title">内容转化漏斗</span><span class="stat-hint">曝光→阅读→互动</span></div>
+                <div class="stat-chart" id="chartFunnel"></div>
+              </section>
+              <section class="stat-card span-6">
+                <div class="stat-head"><span class="stat-title">赞同分层分布</span><span class="stat-hint">按篇数分桶</span></div>
+                <div class="stat-chart" id="chartDist"></div>
+              </section>
+              <section class="stat-card span-6">
+                <div class="stat-head"><span class="stat-title">题材表现分布</span><span class="stat-hint">点击扇区联动筛选</span></div>
+                <div class="stat-chart" id="chartGenre"></div>
+              </section>
+              <section class="stat-card span-7">
+                <div class="stat-head">
+                  <span class="stat-title">高表现作品榜单</span>
+                  <div class="stat-mini-tabs" id="topModeTabs">
+                    <button type="button" class="stat-mini-btn sel" data-top="likes">赞同</button>
+                    <button type="button" class="stat-mini-btn" data-top="reads">阅读</button>
+                    <button type="button" class="stat-mini-btn" data-top="like_rate">赞同率</button>
+                    <button type="button" class="stat-mini-btn" data-top="recent_reads_7d">近7日蹿升</button>
+                  </div>
+                </div>
+                <div class="stat-chart tall" id="chartTop"></div>
+              </section>
+              <section class="stat-card span-5">
+                <div class="stat-head"><span class="stat-title">阅读 · 赞同象限</span><span class="stat-hint">虚线为中位数 · 点击打开</span></div>
+                <div class="stat-chart tall" id="chartScatter"></div>
+              </section>
+              <div class="stats-empty" id="dashChartsEmpty" hidden>📭 当前筛选结果为空，没有可统计的数据</div>
+            </div>
+          </div>
+
+          <!-- 2B · 内容分析明细视图（全宽表格 + 知乎风卡片流） -->
+          <div class="dash-view" id="dashViewDetail" hidden>
+            <div id="dashDetailFilterSlot"></div>
+            <div class="dash-genre-pills" id="dashGenrePills"></div>
+            <div class="dash-filterbar" id="dashFilterbar"></div>
+            <div class="dash-table-wrap">
+              <div class="table-toolbar">
+                <div class="tbl-info" id="dashTableInfo">加载中…</div>
+                <div class="detail-ctl-group">
+                  <select class="detail-sort-sel" id="dashDetailSort" title="快捷排序">
+                    <option value="newest">最新发布</option>
+                    <option value="oldest">最早发布</option>
+                    <option value="reads">最多阅读</option>
+                    <option value="likes">最多赞同</option>
+                    <option value="like_rate">最高赞同率</option>
+                    <option value="recent_reads_7d">近7日阅读增量</option>
+                    <option value="recent_likes_7d">近7日赞同增量</option>
+                    <option value="likes_per_day">最高日均赞</option>
+                    <option value="impressions">最多曝光</option>
+                    <option value="ctr">最高点击率</option>
+                    <option value="collects">最多收藏</option>
+                    <option value="comments">最多评论</option>
+                    <option value="favors">最多喜欢</option>
+                  </select>
+                  <div class="layout-switch" id="dashLayoutSwitch" role="tablist" aria-label="明细布局">
+                    <button type="button" class="layout-btn sel" data-layout="table">表格</button>
+                    <button type="button" class="layout-btn" data-layout="cards">卡片</button>
+                  </div>
+                  <div class="tbl-page">
+                    <select id="dashPageSize" title="每页条数">
+                      <option value="20">20 条/页</option>
+                      <option value="50" selected>50 条/页</option>
+                      <option value="100">100 条/页</option>
+                      <option value="200">200 条/页</option>
+                    </select>
+                    <button id="dashPrev" title="上一页">‹</button>
+                    <span class="pg-no" id="dashPageNo">1/1</span>
+                    <button id="dashNext" title="下一页">›</button>
+                  </div>
+                </div>
+              </div>
+              <div class="dash-table-scroll" id="dashTable"><div class="dash-empty"><span class="em">⏳</span>加载中…</div></div>
             </div>
           </div>
         </div>
-      </div>
-      <div class="setup-step" id="stepZhihu">
-        <div class="s-title"><span class="s-badge">3</span>登录知乎（采集/发布需要）</div>
-        <div class="s-desc" id="stepZhihuDesc"></div>
-        <div class="s-ctl">
-          <button class="btn primary" id="btnZhihuLogin">打开 Edge 登录知乎</button>
-          <span class="setup-ok" id="zhihuOk"></span>
-          <span class="setup-err" id="zhihuErr"></span>
+
+        <!-- 子视图 2C：版本演进（原演进记录，融入数据中心并按 V7 视觉重绘） -->
+        <div class="evo-wrap" id="pane-evolution" hidden>
+          <div class="evo-card">
+            <div class="evo-heading">
+              <div>
+                <h2>版本演进与写作方案对比 <span class="evo-badge">年龄窗口归因</span></h2>
+                <p class="evo-muted">以自然日为最小评价间隔：当天多次发布合并到最后版本，再按作品发布年龄比较真实反馈。</p>
+              </div>
+              <div class="evo-actions">
+                <button class="btn ghost sm" id="evoRefresh">从本地快照更新</button>
+                <button class="btn ghost sm" id="evoReleaseRefresh">同步版本时间</button>
+                <button class="btn primary sm" id="evoFeedbackRefresh">从知乎更新反馈</button>
+              </div>
+            </div>
+            <div class="evo-flow" aria-label="反馈归属方法">
+              <span>1. GitHub 发布日</span><b>→</b><span>2. 同日合并至最后版本</span><b>→</b><span>3. 知乎发布日归属</span><b>→</b><span>4. 按年龄比较反馈</span>
+            </div>
+            <div class="evo-toolbar">
+              <div class="view-switch" id="evoViewSwitch" role="tablist" aria-label="演进视图">
+                <button class="view-btn sel" data-evo-view="release" role="tab" aria-selected="true">版本表现</button>
+                <button class="view-btn" data-evo-view="scheme" role="tab" aria-selected="false">写作方案</button>
+              </div>
+              <label>观察阶段
+                <select id="evoHorizon" aria-label="文章发布后的观察阶段">
+                  <option value="7">7 天 · 启动</option>
+                  <option value="14">14 天 · 起量</option>
+                  <option value="30" selected>30 天 · 阶段成绩</option>
+                  <option value="90">90 天 · 长尾</option>
+                </select>
+              </label>
+              <label>反馈指标
+                <select id="evoMetric" aria-label="反馈指标">
+                  <option value="likes">赞同</option>
+                  <option value="reads">阅读</option>
+                  <option value="comments">评论</option>
+                  <option value="collects">收藏</option>
+                  <option value="favors">喜欢</option>
+                </select>
+              </label>
+              <label>作品发布自 <input id="evoSince" type="date" aria-label="作品发布起始日期"></label>
+              <label>至 <input id="evoUntil" type="date" aria-label="作品发布结束日期"></label>
+            </div>
+            <div id="evoStatus" class="evo-muted" role="status">进入此页后加载本地记录。</div>
+            <div class="evo-archive" id="evoArchive" hidden>
+              <div class="evo-archive-head"><b>本地反馈快照</b><span id="evoArchiveState" class="evo-muted"></span></div>
+              <p id="evoArchiveSummary" class="evo-muted"></p>
+              <details id="evoArchiveGaps"><summary>记录缺口与校验问题</summary><div id="evoArchiveWarnings" class="evo-muted"></div></details>
+            </div>
+            <div id="evoWarnings" class="evo-note" hidden></div>
+            <div class="evo-workspace">
+              <div class="evo-graph-wrap">
+                <div class="evo-section-head">
+                  <div><h3 id="evoListTitle">版本时间线</h3><p id="evoListHint" class="evo-muted"></p></div>
+                  <span id="evoSyncStatus" class="evo-muted"></span>
+                </div>
+                <div id="evoNodeList" class="evo-node-list evo-timeline" aria-label="版本或方案列表"></div>
+              </div>
+              <aside id="evoDetail" class="evo-detail"><p class="evo-muted">选择一个节点查看改动和样本。</p></aside>
+            </div>
+          </div>
+
+          <div class="evo-card">
+            <div class="evo-heading">
+              <div>
+                <h2>作品样本与归属核对</h2>
+                <p class="evo-muted">优先观察中位数与 P25（较低四分位数）。缺样本、缺指标与尚未到观察日分别显示。</p>
+              </div>
+              <label class="evo-filter"><input type="checkbox" id="evoOnlySelected">只看所选版本</label>
+            </div>
+            <p class="evo-muted evo-window-note" id="evoWindowNote"></p>
+            <div id="evoFeedbackStatus" class="evo-note" role="status"></div>
+            <details><summary>最近反馈采集记录</summary><div id="evoRefreshNodes" class="evo-muted" style="padding:8px 12px"></div></details>
+            <div id="evoDistribution" class="evo-distribution" role="img" aria-label="所选版本或方案在观察阶段的作品反馈分布" hidden></div>
+            <div id="evoArticles" class="evo-articles"><p class="evo-muted" style="padding:14px">暂无记录。</p></div>
+            <div class="evo-note"><b>归属说明：</b>最小评价间隔为自然日。当天所有软件发布合并为一个节点，节点取当天最后发布的版本；当天发表的知乎作品都归入该节点。有明确生成与发布证据的作品另列为方案证据；缺失指标不补零。</div>
+          </div>
         </div>
+      </section>
+
+      <!-- ====================================================
+           视图 3：创作工坊（人工接力 / 草稿箱 / 手动运行 / 文风蒸馏）
+           ==================================================== -->
+      <section class="v7-view" id="view-studio" hidden>
+
+        <!-- 3A · 人工接力 -->
+        <div class="studio-relay-grid" id="studio-pane-relay">
+          <div class="studio-relay-left" id="pane-relay">
+            <div class="card">
+              <h2><span class="badge">⚡</span>一键备料（0 模型调用）</h2>
+              <div class="auto-hint">自动完成知乎话题标签精准选题、盐选全文采样与 Prompt 封装，生成待写卡片供你复制到 Gemini 等顶级网页模型创作。</div>
+              <div class="relay-prep-row">
+                <label class="relay-prep-cnt">本次备料
+                  <select id="relayPrepCount">
+                    <option value="1" selected>1 篇</option>
+                    <option value="2">2 篇</option>
+                    <option value="3">3 篇</option>
+                  </select>
+                </label>
+                <button class="btn primary sm" id="btnRelayPrepare" style="flex:1">⚡ 一键备料</button>
+              </div>
+              <div class="dash-progress" id="relayPrepProgress" hidden>
+                <div class="dp-bar"><i class="dp-fill indet" id="relayPrepFill"></i></div>
+                <div class="dp-text" id="relayPrepText">正在选题与封装 Prompt…</div>
+              </div>
+              <div class="relay-inline-msg" id="relayPrepMsg"></div>
+            </div>
+
+            <div class="card">
+              <div class="relay-queue-head">
+                <h2 style="margin-bottom:0"><span class="badge">▤</span>任务卡队列</h2>
+                <button class="btn ghost xs" id="btnRelayRefresh" title="刷新任务卡列表">↻</button>
+              </div>
+              <div class="relay-filter-tabs" id="relayFilterTabs">
+                <button class="chip-btn sel" data-filter="pending">待创作 <span id="relayCntPending">0</span></button>
+                <button class="chip-btn" data-filter="saved">已存草稿 <span id="relayCntSaved">0</span></button>
+                <button class="chip-btn" data-filter="all">全部 <span id="relayCntAll">0</span></button>
+              </div>
+              <div class="relay-queue-list" id="relayQueueList">
+                <div class="empty-note">暂无待写任务卡，点上方「一键备料」开始</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" id="relayCard">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+              <h2 style="margin-bottom:0"><span class="badge">⚡</span>人工接力工作台</h2>
+              <div class="spacer"></div>
+              <span class="chip acc" id="relayPillZero">0 大模型调用</span>
+              <span class="chip" id="relayPillPending">待创作 · 0</span>
+              <span class="chip ok" id="relayPillSaved">已存草稿 · 0</span>
+            </div>
+            <div class="relay-banner" id="relayGlobalNotice" hidden></div>
+            <div class="relay-empty" id="relayEmptyState">
+              <div class="relay-empty-title">把确定性重活交给 AutoQuill，把创作交给你的顶级网页模型</div>
+              <div class="relay-steps-guide">
+                <div class="rs-item"><span class="rs-n">1</span><div><b>一键备料（0 模型调用）</b><p>自动走知乎话题标签硬筛 + 盐选全文展开采样 + 机会分排序，直接拼好盐选级单次成稿 Prompt。</p></div></div>
+                <div class="rs-item"><span class="rs-n">2</span><div><b>复制到 Gemini / 任意网页模型</b><p>由你本人直接在网页端操作消耗个人会员额度，避免自动化脚本触发模型网页端风控与验证码。</p></div></div>
+                <div class="rs-item"><span class="rs-n">3</span><div><b>粘贴回本地排版并写入知乎草稿箱</b><p>瞬间完成直角引号、纯数字分节与本地体检；确认无冲突后写入知乎草稿，无缝衔接定时「发布草稿」。</p></div></div>
+              </div>
+            </div>
+
+            <div class="relay-workspace" id="relayWorkspace" hidden>
+              <div class="relay-detail-head">
+                <div class="relay-detail-main">
+                  <div class="relay-detail-title-row">
+                    <span class="relay-status-tag" id="relayDetailStatus">待创作</span>
+                    <a class="relay-detail-title" id="relayDetailTitle" href="#" target="_blank" rel="noopener"></a>
+                  </div>
+                  <div class="relay-topic-pills" id="relayDetailTopics"></div>
+                  <div class="relay-detail-metrics" id="relayDetailMetrics"></div>
+                </div>
+                <div class="relay-detail-ops">
+                  <button class="btn ghost sm" id="btnRelayDiscard" title="归档此任务卡并释放该题目">归档</button>
+                  <button class="btn ghost sm danger-text" id="btnRelayDelete" title="删除此任务卡">删除</button>
+                </div>
+              </div>
+
+              <section class="relay-step-box">
+                <div class="relay-step-head">
+                  <span class="relay-step-num">1</span>
+                  <b>复制完整 Prompt 去 Gemini / 网页模型生成</b>
+                  <span class="relay-step-meta" id="relayPromptChars"></span>
+                  <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer;margin-left:auto" title="可选附带本题高赞回答开篇前 200 字语感切片">
+                    <input type="checkbox" id="relayIncludeRefExcerpt">
+                    <span>附高赞前200字切片</span>
+                  </label>
+                  <button class="btn primary sm" id="btnRelayCopyPrompt">📋 一键复制 Prompt</button>
+                </div>
+                <details id="relayPromptDetails">
+                  <summary>查看完整 Prompt 原文</summary>
+                  <pre class="relay-pre" id="relayPromptBody"></pre>
+                </details>
+              </section>
+
+              <section class="relay-step-box">
+                <div class="relay-step-head">
+                  <span class="relay-step-num">2</span>
+                  <b>粘贴模型生成的故事正文</b>
+                  <span class="relay-step-meta" id="relayInputChars">0 字</span>
+                  <button class="btn ghost sm" id="btnRelayClearStory" style="margin-left:auto">清空</button>
+                  <button class="btn primary sm" id="btnRelayCheck">✨ 本地排版与体检</button>
+                </div>
+                <textarea class="relay-textarea" id="relayStoryInput" rows="10"
+                          placeholder="把 Gemini 或其他模型生成的完整故事粘贴到这里，然后点「本地排版与体检」…"></textarea>
+              </section>
+
+              <section class="relay-step-box" id="relayStep3Box">
+                <div class="relay-step-head">
+                  <span class="relay-step-num">3</span>
+                  <b>排版体检与写入知乎草稿箱</b>
+                  <span class="relay-check-badge" id="relayCheckBadge">待粘贴体检</span>
+                </div>
+                <div class="relay-check-summary" id="relayCheckSummary"></div>
+                <div class="relay-issues-wrap" id="relayIssuesWrap" hidden></div>
+                <div class="relay-rev-box" id="relayRevBox" hidden>
+                  <div class="relay-rev-head">
+                    <span>已按体检项自动生成同会话修订指令：</span>
+                    <button class="btn ghost sm" id="btnRelayCopyRev">📋 复制修订指令</button>
+                  </div>
+                  <details>
+                    <summary>展开修订指令原文</summary>
+                    <pre class="relay-pre" id="relayRevBody"></pre>
+                  </details>
+                </div>
+                <details id="relayPreviewDetails" hidden>
+                  <summary>预览知乎体排版后终稿</summary>
+                  <pre class="relay-pre relay-story-preview" id="relayPreviewBody"></pre>
+                </details>
+                <div class="relay-save-bar">
+                  <button class="btn primary" id="btnRelaySaveDraft" disabled>📤 写入知乎草稿箱</button>
+                  <button class="btn ghost" id="btnRelayForceSave" hidden>仍写入知乎草稿（忽略质量提醒）</button>
+                  <span class="relay-save-msg" id="relaySaveMsg"></span>
+                </div>
+              </section>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3B · 草稿箱素材（全宽工具条版） -->
+        <div class="studio-drafts-wrap" id="studio-pane-drafts" hidden>
+          <div class="dc-action-bar" id="draftCard">
+            <div class="dc-src-pill">
+              <span id="draftSnap">快照 · -</span>
+              <span style="opacity:.4">|</span>
+              <span id="draftCount">加载中…</span>
+              <span style="opacity:.4">|</span>
+              <span id="draftSrcLine" style="font-size:11.5px;color:var(--muted)">快照文件：<b>-</b></span>
+            </div>
+            <div class="dc-action-ops">
+              <button class="btn primary sm" id="btnDraftsRefresh">↻ 从知乎刷新草稿箱</button>
+              <button class="btn ghost sm" id="btnDraftsRefresh2" hidden>↻ 刷新</button>
+            </div>
+          </div>
+          <div class="dash-progress" id="draftRefreshHint" hidden>
+            <div class="dp-bar"><i class="dp-fill" id="drfFill"></i></div>
+            <div class="dp-text" id="drfText"></div>
+          </div>
+          <div class="dash-status" id="draftStatus"></div>
+          <div class="kpi-grid" id="draftKpis"></div>
+
+          <div class="draft-filter-strip" id="pane-drafts">
+            <input type="text" id="draftQ" placeholder="搜索草稿标题或正文…">
+            <div class="df-quick">
+              <button type="button" class="chip-btn" data-from="today-7">近7天</button>
+              <button type="button" class="chip-btn" data-from="today-30">近30天</button>
+              <button type="button" class="chip-btn sel" data-from="all">全部</button>
+            </div>
+            <input type="date" id="draftStart" title="更新自">
+            <span style="color:var(--muted)">至</span>
+            <input type="date" id="draftEnd" title="更新至">
+            <label class="df-num-lbl">字数 ≥ <input type="number" id="draftMinChars" value="0" min="0" title="最少字数（0不限）"></label>
+            <label class="df-num-lbl">≤ <input type="number" id="draftMaxChars" value="0" min="0" title="最多字数（0不限）"></label>
+            <select id="draftSort">
+              <option value="updated">最近更新 · 新→旧</option>
+              <option value="chars">字数最多 · 降序</option>
+            </select>
+            <button type="button" class="btn ghost sm" id="btnDraftsReset">重置</button>
+            <button type="button" class="btn primary sm" id="btnDraftsApply">筛选</button>
+          </div>
+
+          <div class="dash-filterbar" id="draftFilterbar"></div>
+
+          <div class="dft-table-wrap">
+            <div class="dft-toolbar">
+              <div class="dft-info" id="draftTableInfo">加载中…</div>
+              <div style="margin-left:auto;display:flex;gap:10px;align-items:center">
+                <label class="autoscroll" style="font-size:12px"><input type="checkbox" id="draftSelAll"> 全选本页</label>
+                <span class="cl-status" id="draftSelStatus"></span>
+                <button class="btn danger sm" id="btnDraftsDelete" disabled>从知乎删除选中</button>
+              </div>
+            </div>
+            <div class="dft-scroll" id="draftList"><div class="dft-empty"><span class="em">⏳</span>加载中…</div></div>
+          </div>
+        </div>
+
+        <!-- 3C · 手动运行与环节测试（原工作台） -->
+        <div class="studio-manual-grid" id="studio-pane-workspace" hidden>
+          <div class="studio-manual-col" id="pane-workspace">
+            <div class="card">
+              <h2><span class="badge">▶</span>手动运行与环节测试</h2>
+              <div class="mode-group" id="modeGroup">
+                <label class="mode-opt"><input type="radio" name="mode" value="select">
+                  <div><div class="t">环节测试 · 选题</div><div class="d">自动选题，打开问题页</div></div></label>
+                <label class="mode-opt sel"><input type="radio" name="mode" value="extract" checked>
+                  <div><div class="t">环节测试 · 提取</div><div class="d">选题 + 提取高赞回答</div></div></label>
+                <label class="mode-opt"><input type="radio" name="mode" value="generate">
+                  <div><div class="t">环节测试 · 生成</div><div class="d">提取 + 生成故事并存盘</div></div></label>
+                <label class="mode-opt"><input type="radio" name="mode" value="single">
+                  <div><div class="t">经典模式 · 完整链路</div><div class="d">选题 → 生成 → 发布草稿（可设轮数）</div></div></label>
+                <label class="mode-opt"><input type="radio" name="mode" value="clean">
+                  <div><div class="t">纯净模式 · 完整链路</div><div class="d">流量选题 → 赞门槛提取 → 高赞风格原创 → 洗稿审核 → 发布草稿</div></div></label>
+                <label class="mode-opt"><input type="radio" name="mode" value="batch">
+                  <div><div class="t">批量运行</div><div class="d">多轮生成 + 发布到草稿</div></div></label>
+              </div>
+              <div class="params-batch" id="batchParams" style="display:none">
+                <label><span>生成数量</span><input type="number" id="genCount" min="1" max="20" value="5"></label>
+                <label><span>发布数量</span><input type="number" id="pubCount" min="0" max="20" value="3"></label>
+              </div>
+              <div class="params-batch" id="cleanParams" style="display:none">
+                <label><span>发布几篇（轮数）</span><input type="number" id="cleanRounds" min="1" max="20" value="1"></label>
+              </div>
+              <div class="params-batch" id="classicParams" style="display:none">
+                <label><span>发布几篇（轮数）</span><input type="number" id="classicRounds" min="1" max="20" value="1"></label>
+              </div>
+              <div class="run-row">
+                <button class="btn primary btn-run" id="btnRun">▶ 运行</button>
+                <button class="btn danger btn-stop" id="btnStop" disabled>停止</button>
+              </div>
+              <div class="mp-hint">运行时点击左侧「实时日志」或顶栏状态胶囊即可随时查看逐行 SSE 输出。</div>
+            </div>
+
+            <div class="card">
+              <h2><span class="badge">⚙</span>当前生效配置速览</h2>
+              <div class="cfg-grid" id="cfgGrid"><div class="empty-note">加载中…</div></div>
+            </div>
+          </div>
+
+          <div class="studio-manual-col">
+            <div class="card res-card" id="extractCard">
+              <h2><span class="badge">◉</span>提取结果</h2>
+              <div class="res-title" id="extractTitle"></div>
+              <div class="res-sub" id="extractUrl"></div>
+              <div class="chips" id="extractChips"></div>
+              <details id="sampleDetail">
+                <summary>采样注入预览（前 3000 字）</summary>
+                <div class="body" id="samplePreview"></div>
+              </details>
+              <details id="answerDetail">
+                <summary>完整回答</summary>
+                <div class="body" id="answerBody"></div>
+              </details>
+            </div>
+
+            <div class="card res-card" id="storyCard">
+              <h2><span class="badge">✦</span>最新生成故事</h2>
+              <div class="res-title" id="storyTitle"></div>
+              <div class="story-meta" id="storyMeta"></div>
+              <details id="storyDetail" open>
+                <summary>故事全文</summary>
+                <div class="body" id="storyBody"></div>
+              </details>
+            </div>
+
+            <div class="card">
+              <h2><span class="badge">☰</span>本地历史生成故事</h2>
+              <div class="story-list" id="storyList"><div class="empty-note">加载中…</div></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 3D · 文风蒸馏（原作者蒸馏） -->
+        <div class="studio-distill-grid" id="studio-pane-distill" hidden>
+          <div class="studio-manual-col" id="pane-distill">
+            <div class="card">
+              <h2><span class="badge">◈</span>作者故事采集（断点续采）</h2>
+              <div class="mp-k">作者回答列表 URL</div>
+              <div class="set-row">
+                <input type="text" id="collectUrl" placeholder="https://www.zhihu.com/people/xxx/answers" style="flex:1">
+              </div>
+              <div class="set-row">
+                <span class="mp-note">本次最多新增篇数</span>
+                <input type="number" id="collectCount" value="10" min="1" max="500" style="width:76px">
+                <div class="spacer"></div>
+                <button class="btn primary sm" id="btnCollect">开始采集</button>
+              </div>
+              <div class="mp-hint">自动读取作者名：库中已有则追加新样本，没有则建档；已采过的回答自动跳过。</div>
+              <div class="set-row" style="margin-top:12px">
+                <button class="btn ghost sm" id="btnManageLib" style="flex:1">管理采集库</button>
+              </div>
+            </div>
+
+            <div class="card res-card" id="collectCard">
+              <h2><span class="badge">◈</span>采集结果</h2>
+              <div class="res-title" id="collectTitle"></div>
+              <div class="res-sub" id="collectSummary"></div>
+            </div>
+          </div>
+
+          <div class="studio-manual-col">
+            <div class="card">
+              <h2><span class="badge">✦</span>文风签名提炼</h2>
+              <div class="mp-status" id="profileLibHint">加载中…</div>
+              <div class="mp-k">提炼指定作者文风</div>
+              <div class="set-row">
+                <select id="profileSourceSel" style="flex:1"><option value="">（加载中…）</option></select>
+                <button class="btn primary sm" id="btnProfile" disabled>提炼</button>
+              </div>
+              <div class="mp-k" style="margin-top:10px">提炼通用文风（跨作者）</div>
+              <div class="set-row">
+                <button class="btn cyan sm" id="btnGeneralProfile" style="flex:1">提炼通用文风</button>
+              </div>
+              <div class="mp-hint">样本来自采集库；调用大模型分析约需 1–3 分钟，完成后可在「设置 → 创作策略」选用。</div>
+            </div>
+
+            <div class="card res-card" id="profileCard">
+              <h2><span class="badge">✦</span>文风签名预览</h2>
+              <div class="res-title" id="profileTitle"></div>
+              <div class="res-sub" id="profilePath"></div>
+              <details id="profileDetail" open>
+                <summary>签名摘要</summary>
+                <div class="body" id="profileBody"></div>
+              </details>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ==================== 全局底部实时日志抽屉 ==================== -->
+    <section class="v7-log-drawer" id="logDrawer" aria-label="实时运行日志">
+      <div class="v7-log-bar">
+        <span class="v7-log-title"><span>◧</span>全局实时运行日志</span>
+        <div class="spacer"></div>
+        <label class="autoscroll"><input type="checkbox" id="autoScroll" checked>自动滚动</label>
+        <button class="btn ghost xs" id="btnLogCopy" title="复制日志内容到剪贴板">复制</button>
+        <button class="btn ghost xs" id="btnLogClear" title="清空界面日志（不影响后端日志文件）">清空</button>
+        <button class="btn ghost xs" id="btnLogDrawerTall">展开高度</button>
+        <button class="btn ghost xs" id="btnLogDrawerClose">收起 ✕</button>
       </div>
-    </div>
-    <div class="setup-foot">
-      <button class="btn primary" id="btnSetupFinish">进入控制台</button>
-    </div>
+      <div class="v7-log-body">
+        <div class="progress-wrap" id="progressWrap">
+          <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+          <div class="progress-text" id="progressText">等待生成…</div>
+        </div>
+        <div class="log-box" id="logBox"><div class="placeholder">任务运行时，实时日志会在此逐行滚动展示。</div></div>
+        <div class="log-file" id="logFile" title="当前进程业务日志文件路径"></div>
+      </div>
+    </section>
   </div>
 </div>
 
-<main>
-  <!-- 左列：模式切换 + 控制区 -->
-  <div class="col left-col">
-    <div class="mode-bar">
-      <select id="leftModeSel">
-        <option value="workspace">工作台</option>
-        <option value="distill">作者蒸馏</option>
-      </select>
-      <div class="mode-desc" id="leftModeDesc"></div>
+<!-- ==================== 自动化排班与配额侧滑抽屉 ==================== -->
+<div class="v7-drawer-mask" id="autoConfigDrawerMask">
+  <aside class="v7-drawer" id="pane-automation" aria-label="排班与配额设置">
+    <div class="v7-drawer-head">
+      <span class="v7-drawer-title">⚙ 自动化排班与配额</span>
+      <span class="v7-drawer-sub">改动自动保存</span>
+      <button type="button" class="btn ghost xs" id="btnAutoDrawerClose" style="margin-left:auto">完成 ✕</button>
     </div>
-
-    <!-- 模式：自动化（时间轴调度 · 无人化） -->
-    <div class="mode-pane" id="pane-automation" hidden>
-      <div class="card">
-        <h2><span class="badge">⏱</span>自动化</h2>
-        <div class="auto-switch">
-          <span class="auto-state" id="autoState">未启用</span>
-          <button class="btn primary" id="autoStartBtn">开始</button>
-          <button class="btn ghost" id="autoPauseBtn" hidden>暂停</button>
-          <button class="btn danger" id="autoStopBtn" hidden>停止</button>
-        </div>
-        <div class="auto-hint" id="autoHint">到点自动执行：发布草稿 / 全链路撰写。
-          停止后再次开始会先看今天已做多少，再补差额。
-          每日数量上限由「时段 ÷ 最小间隔 + 1」决定（任务卡上会写清最多几个）。</div>
-      </div>
-
-      <div class="card">
-        <h2><span class="badge">▤</span>运行时段与间隔</h2>
+    <div class="v7-drawer-body">
+      <div class="drawer-section">
+        <h3><span>▤</span>运行时段与调度间隔</h3>
         <div class="row2">
           <label>时段开始<input type="time" id="autoWinStart" value="08:00"></label>
           <label>时段结束<input type="time" id="autoWinEnd" value="23:30"></label>
@@ -124,11 +876,6 @@
           <input type="number" id="autoGapRatio" min="0" max="1" step="0.1" value="0.6"></label>
         <label class="auto-line">时间抖动（±分钟）
           <input type="number" id="autoJitter" min="0" max="120" step="1" value="8"></label>
-        <div class="auto-hint">排班方式：把时段<b>等分成 N 份</b>、每份随机取一点，再统一
-          保证两两间隔 ≥ 最小间隔——动作铺满整段时间，而不是从早到晚「发一个等一小时」。</div>
-        <div class="auto-hint">时段只管「动作落在什么时候」：<b>不在时段内也能点开始</b>，
-          程序照常待命、到点才执行；时段外不会自动退出，第二天自动接着排。
-          时段结束时今天没做完的会标成「已跳过」并通知你（手动点「立即执行」不受时段限制）。</div>
         <label class="auto-line">错过时间点
           <select id="autoCatchUp">
             <option value="same_day">当日内补做（推荐）</option>
@@ -140,703 +887,233 @@
           我手动操作时，自动化让路</label>
         <label class="auto-check"><input type="checkbox" id="autoPairWritePublish" checked>
           先写后发（写完后随机间隔排发布，优先发刚写完的新稿）</label>
+        <div class="mp-hint">排班会把时段等分成 N 份并随机抖动，确保两两间隔 ≥ 最小间隔，不在时段内也可提前点「开始自动化」待命。</div>
       </div>
 
-      <div class="card">
-        <h2><span class="badge">☰</span>任务与配额</h2>
+      <div class="drawer-section">
+        <h3><span>☰</span>任务开关与每日配额</h3>
         <div id="autoTaskConfig"><div class="empty-note">加载中…</div></div>
-        <div class="auto-actions">
-          <button class="btn ghost" id="autoRunNowBtn"
-                  title="把排班里最近的一个作业提前到现在执行——如果是发布草稿，就是真的发布（不可逆）">立即执行下一个</button>
-          <button class="btn ghost" id="autoDryRunBtn"
-                  title="只走到「发布回答」按钮前就停下，不点击、不公开——首次验证发布链路用">演练发布</button>
-          <button class="btn ghost" id="autoRefreshBtn">刷新状态</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2><span class="badge">🔔</span>通知</h2>
-        <div id="autoNoticeList" class="auto-notices">
-          <div class="empty-note">暂无通知</div>
-        </div>
-      </div>
-      <div class="card auto-archive-card">
-        <h2><span class="badge">▣</span>已发表内容快照</h2>
-        <p class="auto-hint">每天 23:00 的“每日内容快照”会追加一份本地快照。这里仅查看本地记录，不会重新打开知乎。</p>
-        <div id="autoArchiveStatus" class="auto-archive-status">正在读取快照状态…</div>
-        <details id="autoArchiveGaps"><summary>记录缺口与校验问题</summary><div id="autoArchiveWarnings" class="auto-hint"></div></details>
-        <button class="btn ghost" id="autoArchiveRebuild" type="button">从本地快照更新演进记录</button>
       </div>
     </div>
+  </aside>
+</div>
 
-    <!-- 模式：工作台 -->
-    <div class="mode-pane" id="pane-workspace">
-      <div class="card">
-        <h2><span class="badge">▶</span>运行控制</h2>
-        <div class="mode-group" id="modeGroup">
-          <label class="mode-opt"><input type="radio" name="mode" value="select">
-            <div><div class="t">环节测试 · 选题</div><div class="d">自动选题，打开问题页</div></div></label>
-          <label class="mode-opt sel"><input type="radio" name="mode" value="extract" checked>
-            <div><div class="t">环节测试 · 提取</div><div class="d">选题 + 提取高赞回答</div></div></label>
-          <label class="mode-opt"><input type="radio" name="mode" value="generate">
-            <div><div class="t">环节测试 · 生成</div><div class="d">提取 + 生成故事并存盘</div></div></label>
-          <label class="mode-opt"><input type="radio" name="mode" value="single">
-            <div><div class="t">经典模式 · 完整链路</div><div class="d">选题 → 生成 → 发布草稿（可设轮数）</div></div></label>
-          <label class="mode-opt"><input type="radio" name="mode" value="clean">
-            <div><div class="t">纯净模式 · 完整链路</div><div class="d">流量选题 → 赞门槛提取 → 高赞风格原创 → 洗稿审核 → 发布草稿</div></div></label>
-          <label class="mode-opt"><input type="radio" name="mode" value="batch">
-            <div><div class="t">批量运行</div><div class="d">多轮生成 + 发布到草稿</div></div></label>
-        </div>
-        <div class="params-batch" id="batchParams" style="display:none">
-          <label><span>生成数量</span><input type="number" id="genCount" min="1" max="20" value="5"></label>
-          <label><span>发布数量</span><input type="number" id="pubCount" min="0" max="20" value="3"></label>
-        </div>
-        <div class="params-batch" id="cleanParams" style="display:none">
-          <label><span>发布几篇（轮数）</span><input type="number" id="cleanRounds" min="1" max="20" value="1"></label>
-        </div>
-        <div class="params-batch" id="classicParams" style="display:none">
-          <label><span>发布几篇（轮数）</span><input type="number" id="classicRounds" min="1" max="20" value="1"></label>
-        </div>
-        <div class="run-row">
-          <button class="btn primary btn-run" id="btnRun">运行</button>
-          <button class="btn danger btn-stop" id="btnStop" disabled>停止</button>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2><span class="badge">⚙</span>配置速览</h2>
-        <div class="cfg-grid" id="cfgGrid"><div class="empty-note">加载中…</div></div>
-        <div class="mp-note" style="margin-top:8px">详细设置（模型 / 生成方式 / 浏览器 / 参数）见右上角「设置」</div>
-      </div>
+<!-- ==================== 首启引导遮罩 ==================== -->
+<div class="setup-mask" id="setupMask">
+  <div class="setup-card">
+    <div class="setup-head">
+      <span>👋 欢迎使用 AutoQuill</span>
+      <span style="margin-left:auto;font-weight:400;font-size:12px;color:var(--muted)" id="setupVersion"></span>
     </div>
-
-    <!-- 模式：作者蒸馏（采集 + 提炼） -->
-    <div class="mode-pane" id="pane-distill" hidden>
-      <div class="card">
-        <h2><span class="badge">◈</span>故事采集</h2>
-        <div class="mp-k">作者回答列表 URL</div>
-        <div class="set-row">
-          <input type="text" id="collectUrl" placeholder="https://www.zhihu.com/people/xxx/answers" style="flex:1">
-        </div>
-        <div class="set-row">
-          <span class="mp-note">采集数量</span>
-          <input type="number" id="collectCount" value="10" min="1" max="500" style="width:64px" title="本次最多新增篇数">
-          <div class="spacer" style="flex:1"></div>
-          <button class="btn primary btn-model" id="btnCollect">开始采集</button>
-        </div>
-        <div class="mp-hint">全自动流程：先读取作者名 → 库中已有该作者则追加新样本，没有则自动建档。每次只采新的，重复的自动跳过（断点续采）。</div>
-        <div class="set-row" style="margin-top:10px">
-          <button class="btn ghost btn-model" id="btnManageLib" style="flex:1">管理采集库</button>
+    <div class="setup-body">
+      <div class="setup-step" id="stepEdge">
+        <div class="s-title"><span class="s-badge">1</span>环境检测 · Microsoft Edge</div>
+        <div class="s-desc" id="stepEdgeDesc"></div>
+        <div class="s-ctl">
+          <button class="btn primary sm" id="btnEdgeOk">我已安装 Edge，重新检测</button>
         </div>
       </div>
-
-      <div class="card">
-        <h2><span class="badge">✦</span>文风提炼</h2>
-        <div class="mp-status" id="profileLibHint">加载中…</div>
-        <div class="mp-k">提炼作者文风（指定作者）</div>
-        <div class="set-row">
-          <select id="profileSourceSel" style="flex:1"><option value="">（加载中…）</option></select>
-          <button class="btn primary btn-model" id="btnProfile" disabled>提炼</button>
+      <div class="setup-step" id="stepMode">
+        <div class="s-title"><span class="s-badge">2</span>选择故事生成方式（可随时在设置切换）</div>
+        <div class="s-desc">推荐「Web 网页版」（免费，登录一次网页版大模型）；「API」更稳定快速，需 API Key。</div>
+        <div class="mode-pick">
+          <div class="mode-card" id="mcApi">
+            <div class="mc-t">🔑 API 直接调用</div>
+            <div class="mc-d">付费、响应快。DeepSeek 开放平台申请 API Key。</div>
+            <div class="mc-ctl">
+              <select id="setupProviderSel"></select>
+              <input type="password" id="setupApiKey" placeholder="粘贴 API Key（sk-…）" autocomplete="off">
+              <button class="btn primary sm" id="btnKeySave">保存并测试连接</button>
+              <span class="setup-err mc-msg" id="keyErr"></span>
+              <span class="setup-ok mc-msg" id="keyOk"></span>
+            </div>
+          </div>
+          <div class="mode-card" id="mcWeb">
+            <div class="mc-t">🌐 Web 网页版</div>
+            <div class="mc-d">免费。登录网页版大模型后由浏览器自动操作。</div>
+            <div class="mc-ctl">
+              <button class="btn primary sm" id="btnWebLogin">打开 Edge 登录网页版大模型</button>
+              <button class="btn ghost sm" id="btnOpenSettingsModels">选择网页版模型</button>
+              <span class="setup-err mc-msg" id="webErr"></span>
+              <span class="setup-ok mc-msg" id="webOk"></span>
+            </div>
+          </div>
         </div>
-        <div class="mp-k">提炼通用文风（跨作者）</div>
-        <div class="set-row">
-          <button class="btn primary btn-model" id="btnGeneralProfile" style="flex:1">提炼通用文风</button>
-        </div>
-        <div class="mp-hint">样本来自采集库；作者名与采集库一致。提炼需调用 LLM（约 1-3 分钟），完成后自动切换为该文风。</div>
       </div>
-    </div>
-
-    <!-- 模式：已发布内容看板 -->
-    <div class="mode-pane" id="pane-dashboard" hidden>
-      <div class="card">
-        <h2><span class="badge">◈</span>数据快照</h2>
-        <div class="dash-src-line" id="dashSrcLine">快照文件：<b>-</b><br>抓取时间：-</div>
-        <button class="btn primary btn-model" id="btnDashRefresh" style="width:100%">↻ 从知乎刷新</button>
-        <div class="dash-progress" id="dashRefreshHint" hidden>
-          <div class="dp-bar"><i class="dp-fill" id="dpFill"></i></div>
-          <div class="dp-text" id="dpText"></div>
-        </div>
-        <button class="btn ghost btn-model" id="btnDashClean" style="width:100%;margin-top:8px">筛选待清理（久远 + 数据不佳）</button>
-      </div>
-
-      <div class="card">
-        <h2><span class="badge">⌕</span>筛选与排序</h2>
-        <div class="df-row">
-          <div class="df-label">关键词（标题 / 正文）</div>
-          <input type="text" id="dashQ" placeholder="输入后自动搜索…" style="width:100%">
-        </div>
-        <div class="df-row">
-          <div class="df-label">发布时间范围</div>
-          <div class="df-range">
-            <input type="date" id="dashStart">
-            <span>至</span>
-            <input type="date" id="dashEnd">
-          </div>
-        </div>
-        <div class="df-quick">
-          <button class="chip-btn" data-from="today-7">近7天</button>
-          <button class="chip-btn" data-from="today-30">近30天</button>
-          <button class="chip-btn" data-from="today-90">近90天</button>
-          <button class="chip-btn" data-from="year">今年</button>
-          <button class="chip-btn sel" data-from="all">全部</button>
-        </div>
-        <div class="df-row">
-          <div class="df-label">题材</div>
-          <select id="dashGenre" style="width:100%">
-            <option value="">全部题材</option>
-          </select>
-        </div>
-        <div class="df-row">
-          <div class="df-label">数据门槛（≥，0 为不限）</div>
-          <div class="df-thresholds">
-            <label>赞同<input type="number" id="dashMinLikes" value="0" min="0"></label>
-            <label>阅读<input type="number" id="dashMinReads" value="0" min="0"></label>
-            <label>评论<input type="number" id="dashMinComments" value="0" min="0"></label>
-          </div>
-        </div>
-        <div class="df-row">
-          <div class="df-label">排序</div>
-          <div class="df-sortrow">
-            <select id="dashSort" style="width:100%">
-              <option value="newest">最新发布 · 新→旧</option>
-              <option value="oldest">最早发布 · 旧→新</option>
-              <option value="likes">赞同最多 · 降序</option>
-              <option value="reads">阅读最多 · 降序</option>
-              <option value="like_rate">赞同率最高 · 降序</option>
-              <option value="likes_per_day">日均赞最高 · 降序</option>
-              <option value="recent_reads_7d">近7日阅读增量 · 降序</option>
-              <option value="recent_likes_7d">近7日赞同增量 · 降序</option>
-              <option value="impressions">曝光最多 · 降序</option>
-              <option value="ctr">点击率最高 · 降序</option>
-              <option value="comments">评论最多 · 降序</option>
-              <option value="collects">收藏最多 · 降序</option>
-              <option value="favors">喜欢最多 · 降序</option>
-            </select>
-          </div>
-        </div>
-        <div class="set-row" style="margin-top:6px">
-          <button class="btn ghost btn-model" id="btnDashReset" style="flex:1">重置</button>
-          <button class="btn primary btn-model" id="btnDashApply" style="flex:1">应用筛选</button>
+      <div class="setup-step" id="stepZhihu">
+        <div class="s-title"><span class="s-badge">3</span>登录知乎（采集/发布需要）</div>
+        <div class="s-desc" id="stepZhihuDesc"></div>
+        <div class="s-ctl">
+          <button class="btn primary sm" id="btnZhihuLogin">打开 Edge 登录知乎</button>
+          <span class="setup-ok" id="zhihuOk"></span>
+          <span class="setup-err" id="zhihuErr"></span>
         </div>
       </div>
     </div>
-
-    <!-- 模式：演进记录 -->
-    <div class="mode-pane" id="pane-evolution" hidden>
-      <div class="card evo-card">
-        <div class="evo-heading">
-          <div><h2>演进记录 <span class="evo-badge">反馈积累</span></h2>
-              <p class="evo-muted">以自然日为最小评价间隔：当天多次发布合并到最后版本，再按发布年龄比较真实反馈。</p></div>
-          <div class="evo-actions"><button class="btn ghost" id="evoRefresh">从本地快照更新</button>
-            <button class="btn ghost" id="evoReleaseRefresh">同步版本时间</button>
-            <button class="btn primary" id="evoFeedbackRefresh">从知乎更新反馈</button></div>
-        </div>
-          <div class="evo-flow" aria-label="反馈归属方法"><span>1. GitHub 发布日</span><b>→</b><span>2. 同日合并至最后版本</span><b>→</b><span>3. 知乎发布日归属</span><b>→</b><span>4. 按年龄比较反馈</span></div>
-        <div class="evo-toolbar">
-          <div class="view-switch" id="evoViewSwitch" role="tablist" aria-label="演进视图">
-            <button class="view-btn sel" data-evo-view="release" role="tab" aria-selected="true">版本表现</button>
-            <button class="view-btn" data-evo-view="scheme" role="tab" aria-selected="false">写作方案</button>
-          </div>
-          <label>观察阶段 <select id="evoHorizon" aria-label="文章发布后的观察阶段">
-            <option value="7">7 天 · 启动</option><option value="14">14 天 · 起量</option>
-            <option value="30" selected>30 天 · 阶段成绩</option><option value="90">90 天 · 长尾</option>
-          </select></label>
-          <label>反馈指标 <select id="evoMetric" aria-label="反馈指标">
-            <option value="likes">赞同</option><option value="reads">阅读</option>
-            <option value="comments">评论</option><option value="collects">收藏</option>
-            <option value="favors">喜欢</option>
-          </select></label>
-          <label>作品发布自 <input id="evoSince" type="date" aria-label="作品发布起始日期"></label>
-          <label>至 <input id="evoUntil" type="date" aria-label="作品发布结束日期"></label>
-        </div>
-        <div id="evoStatus" class="evo-muted" role="status">进入此页后加载本地记录。</div>
-        <div class="evo-archive" id="evoArchive" hidden>
-          <div class="evo-archive-head"><b>本地反馈快照</b><span id="evoArchiveState" class="evo-muted"></span></div>
-          <p id="evoArchiveSummary" class="evo-muted"></p>
-          <details id="evoArchiveGaps"><summary>记录缺口与校验问题</summary><div id="evoArchiveWarnings" class="evo-muted"></div></details>
-        </div>
-        <div id="evoWarnings" class="evo-note" hidden></div>
-        <div class="evo-workspace">
-          <div class="evo-graph-wrap">
-            <div class="evo-section-head"><div><h3 id="evoListTitle">版本时间线</h3><p id="evoListHint" class="evo-muted"></p></div>
-              <span id="evoSyncStatus" class="evo-muted"></span></div>
-            <div id="evoNodeList" class="evo-node-list evo-timeline" aria-label="版本或方案列表"></div>
-          </div>
-          <aside id="evoDetail" class="evo-detail"><p class="evo-muted">选择一个节点查看改动和样本。</p></aside>
-        </div>
-      </div>
-      <div class="card evo-card">
-        <div class="evo-heading"><div><h2>作品与反馈</h2>
-          <p class="evo-muted">优先观察中位数与 P25（较低四分位数）。缺样本、缺指标与尚未到观察日分别显示。</p></div>
-          <label class="evo-filter"><input type="checkbox" id="evoOnlySelected">只看所选方案</label></div>
-        <p class="evo-muted evo-window-note" id="evoWindowNote"></p>
-        <div id="evoFeedbackStatus" class="evo-note" role="status"></div>
-        <details><summary>最近反馈采集记录</summary><div id="evoRefreshNodes" class="evo-muted"></div></details>
-        <div id="evoDistribution" class="evo-distribution" role="img" aria-label="所选版本或方案在观察阶段的作品反馈分布" hidden></div>
-        <div id="evoArticles" class="evo-articles"><p class="evo-muted">暂无记录。</p></div>
-          <div class="evo-note"><b>归属说明：</b>最小评价间隔为自然日。当天所有软件发布合并为一个节点，节点取当天最后发布的版本；当天发表的知乎作品都归入该节点，用于版本效果比较。
-            这不等同于已核验的生成链路。有明确生成与发布证据的作品会另列为方案证据；缺发布日的作品不强行归属。
-          自动化默认每天 23:00 更新反馈；所有成绩来自实际观测，缺失不补造。</div>
-      </div>
-    </div>
-
-    <!-- 模式：草稿箱素材 -->
-    <div class="mode-pane" id="pane-drafts" hidden>
-      <div class="card">
-        <h2><span class="badge">◈</span>草稿箱快照</h2>
-        <div class="dash-src-line" id="draftSrcLine">快照文件：<b>-</b><br>抓取时间：-</div>
-        <button class="btn primary btn-model" id="btnDraftsRefresh" style="width:100%">↻ 从知乎刷新草稿箱</button>
-        <div class="dash-progress" id="draftRefreshHint" hidden>
-          <div class="dp-bar"><i class="dp-fill" id="drfFill"></i></div>
-          <div class="dp-text" id="drfText"></div>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2><span class="badge">⌕</span>草稿筛选</h2>
-        <div class="df-row">
-          <div class="df-label">关键词（标题 / 正文）</div>
-          <input type="text" id="draftQ" placeholder="输入后自动搜索…" style="width:100%">
-        </div>
-        <div class="df-row">
-          <div class="df-label">更新时间范围</div>
-          <div class="df-range">
-            <input type="date" id="draftStart">
-            <span>至</span>
-            <input type="date" id="draftEnd">
-          </div>
-        </div>
-        <div class="df-quick">
-          <button class="chip-btn" data-from="today-7">近7天</button>
-          <button class="chip-btn" data-from="today-30">近30天</button>
-          <button class="chip-btn sel" data-from="all">全部</button>
-        </div>
-        <div class="df-row">
-          <div class="df-label">字数范围（0 为不限）</div>
-          <div class="df-thresholds">
-            <label>最少<input type="number" id="draftMinChars" value="0" min="0"></label>
-            <label>最多<input type="number" id="draftMaxChars" value="0" min="0"></label>
-          </div>
-        </div>
-        <div class="df-row">
-          <div class="df-label">排序</div>
-          <div class="df-sortrow">
-            <select id="draftSort" style="width:100%">
-              <option value="updated">最近更新 · 新→旧</option>
-              <option value="chars">字数最多 · 降序</option>
-            </select>
-          </div>
-        </div>
-        <div class="set-row" style="margin-top:6px">
-          <button class="btn ghost btn-model" id="btnDraftsReset" style="flex:1">重置</button>
-          <button class="btn primary btn-model" id="btnDraftsApply" style="flex:1">应用筛选</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- 模式：人工接力（一键备料 → 外部模型创作 → 本地排版存草稿） -->
-    <div class="mode-pane" id="pane-relay" hidden>
-      <div class="card">
-        <h2><span class="badge">⚡</span>一键备料</h2>
-        <div class="auto-hint">全程 <b>0 大模型调用</b>：自动完成知乎话题标签精准选题、盐选全文采样与 Prompt 封装，生成待写卡片供你复制到 Gemini 等网页模型创作。</div>
-        <div class="relay-prep-row">
-          <label class="relay-prep-cnt">本次备料
-            <select id="relayPrepCount">
-              <option value="1" selected>1 篇</option>
-              <option value="2">2 篇</option>
-              <option value="3">3 篇</option>
-            </select>
-          </label>
-          <button class="btn primary" id="btnRelayPrepare" style="flex:1">⚡ 一键备料</button>
-        </div>
-        <div class="dash-progress" id="relayPrepProgress" hidden>
-          <div class="dp-bar"><i class="dp-fill indet" id="relayPrepFill"></i></div>
-          <div class="dp-text" id="relayPrepText">正在选题与封装 Prompt…</div>
-        </div>
-        <div class="relay-inline-msg" id="relayPrepMsg"></div>
-      </div>
-
-      <div class="card relay-queue-card">
-        <div class="relay-queue-head">
-          <h2 style="margin-bottom:0"><span class="badge">▤</span>任务卡队列</h2>
-          <button class="btn ghost sm" id="btnRelayRefresh" title="刷新任务卡列表">↻</button>
-        </div>
-        <div class="relay-filter-tabs" id="relayFilterTabs">
-          <button class="chip-btn sel" data-filter="pending">待创作 <span id="relayCntPending">0</span></button>
-          <button class="chip-btn" data-filter="saved">已存草稿 <span id="relayCntSaved">0</span></button>
-          <button class="chip-btn" data-filter="all">全部 <span id="relayCntAll">0</span></button>
-        </div>
-        <div class="relay-queue-list" id="relayQueueList">
-          <div class="empty-note">暂无待写任务卡，点上方「一键备料」开始</div>
-        </div>
-      </div>
+    <div class="setup-foot">
+      <button class="btn primary" id="btnSetupFinish">进入控制台</button>
     </div>
   </div>
+</div>
 
-  <!-- 中列：日志 -->
-  <div class="col log-col">
-    <div class="card dash-card" id="dashCard">
-      <div class="dash-head">
-        <h2><span class="badge">▦</span>已发布内容看板</h2>
-        <div class="view-switch" id="dashViewSwitch" role="tablist" aria-label="看板视图">
-          <button class="view-btn sel" data-view="stats" role="tab" aria-selected="true">账号概览</button>
-          <button class="view-btn" data-view="detail" role="tab" aria-selected="false">内容分析</button>
-        </div>
-        <div class="dash-pills">
-          <span class="dash-pill" id="dashCount">加载中…</span>
-          <span class="dash-pill" id="dashSnap">快照 · -</span>
-          <button class="btn ghost sm" id="btnDashRefresh2" title="从知乎创作中心抓取最新已发布内容">↻ 刷新</button>
-          <button class="btn ghost sm" id="btnDashClean2" title="筛选时间久远 + 数据不佳的内容">筛选待清理</button>
-        </div>
-      </div>
-      <div class="dash-status" id="dashStatus"></div>
+<!-- ==================== 分类式系统设置弹窗 ==================== -->
+<div class="modal-mask" id="settingsMask">
+  <div class="modal settings-modal">
+    <div class="modal-head">
+      <span class="n">⚙ 系统设置</span>
+      <button class="close" id="settingsClose">关闭</button>
+    </div>
+    <div class="settings-shell">
+      <nav class="settings-nav" id="settingsNav" aria-label="设置分类">
+        <button type="button" class="settings-tab-btn sel" data-stab="model">🤖 模型与通道</button>
+        <button type="button" class="settings-tab-btn" data-stab="zhihu">🌐 知乎与浏览器</button>
+        <button type="button" class="settings-tab-btn" data-stab="strategy">✍ 创作策略</button>
+        <button type="button" class="settings-tab-btn" data-stab="system">💻 托盘与系统</button>
+      </nav>
+      <div class="settings-body" id="settingsGroups">
+        <div class="st-status" id="stStatus"></div>
 
-      <!-- 账号概览视图：本地长期监测数据中心（突破知乎30日限制） + 作品库结构分析 -->
-      <div class="dash-view" id="dashViewStats">
-        <section class="dc-hero" id="dcHero">
-          <div class="dc-hero-head">
-            <div class="dc-hero-title-wrap">
-              <div class="dc-hero-title"><span class="dc-icon">◈</span>账号数据中心</div>
-              <span class="dc-span-badge" id="dcSpanBadge"><span class="live-dot"></span>正在读取本地归档…</span>
+        <!-- 分类 1：模型与通道 -->
+        <div class="st-group" data-sgroup="model">
+          <div class="st-title">模型与生成通道</div>
+          <div class="st-row">
+            <div class="st-k">生成通道</div>
+            <div class="st-ctl">
+              <span class="seg">
+                <label class="seg-opt"><input type="radio" name="genMode" value="api">API（付费，快）</label>
+                <label class="seg-opt"><input type="radio" name="genMode" value="web">Web 网页版（按网站额度）</label>
+              </span>
             </div>
-            <div class="dc-hero-controls">
-              <div class="dc-seg" id="dcWindowSwitch" role="tablist" aria-label="监测时间窗口">
-                <button type="button" class="dc-seg-btn" data-win="7d">近7日</button>
-                <button type="button" class="dc-seg-btn sel" data-win="30d">近30日</button>
-                <button type="button" class="dc-seg-btn long-win" data-win="90d">近90日</button>
-                <button type="button" class="dc-seg-btn long-win" data-win="180d">近180日</button>
-                <button type="button" class="dc-seg-btn long-win" data-win="all">全部</button>
-              </div>
-              <div class="dc-seg" id="dcModeSwitch" role="tablist" aria-label="走势口径">
-                <button type="button" class="dc-seg-btn sel" data-mode="delta">每日新增</button>
-                <button type="button" class="dc-seg-btn" data-mode="cum">累计走势</button>
-              </div>
+            <div class="st-d">未配置的通道首次切换时会弹出引导完成配置</div>
+          </div>
+          <div class="st-row" id="modelRow" hidden>
+            <div class="st-k">API 故事模型</div>
+            <div class="st-ctl">
+              <select id="providerSel"></select>
+              <select id="modelSel"></select>
+            </div>
+            <div class="st-d">修改后下次 API 生成立即生效</div>
+          </div>
+          <div class="st-row" id="webDriverRow" hidden>
+            <div class="st-k">网页版大模型</div>
+            <div class="st-ctl">
+              <select id="webDriverSel"><option value="">（加载中…）</option></select>
+            </div>
+            <div class="st-d">先选择网站，再在下面选择该网站实际提供的模型和参数</div>
+          </div>
+          <div class="st-row" id="webPreferenceRow" hidden>
+            <div class="st-k">站内模型参数</div>
+            <div class="st-ctl" id="webPreferencesControls"></div>
+            <div class="st-d" id="webPreferencesHint">
+              <button class="btn ghost xs" id="btnRefreshWebPreferences" type="button">刷新模型选项</button>
+              <span id="webPreferencesHintText">点击“刷新模型选项”即可发现当前网站提供的模型和回答模式。</span>
             </div>
           </div>
-
-          <div class="dc-groups" id="dcMetricGroups"></div>
-
-          <div class="dc-chart-box">
-            <div class="dc-chart-bar">
-              <div class="dc-chart-left">
-                <div class="dc-chart-title" id="dcChartTitle"><i class="dot"></i>阅读数 · 每日新增</div>
-                <div class="dc-chart-meta" id="dcChartMeta"></div>
-              </div>
-              <div class="dc-chart-opts">
-                <button type="button" class="dc-opt-btn on" id="dcToggleMA" title="叠加 7 日移动平均线以平滑单日波动">7日均线</button>
-                <button type="button" class="dc-opt-btn rate" id="dcToggleRateOverlay" title="在右轴叠加每日赞同率曲线，同步观察流量与口碑">叠加赞同率</button>
-              </div>
-            </div>
-            <div class="dc-trend-canvas" id="chartHistoryTrend"></div>
-            <div class="dc-trend-empty" id="dcTrendEmpty" hidden></div>
-            <div class="dc-footnote" id="dcFootnote"></div>
+          <div class="st-row" id="webDriverAccountsRow" hidden>
+            <div class="st-k">网页版账号</div>
+            <div class="st-ctl" id="webDriverAccounts"></div>
+            <div class="st-d">每个网页模型的登录态独立保存；“检查状态”不会切换当前模型</div>
           </div>
-        </section>
-
-        <div class="dash-section-bar">
-          <div class="dash-section-title"><i class="bar-accent"></i>作品库结构分析</div>
-          <span class="dash-section-sub">以下 KPI 与 6 维图表随左侧筛选条件实时联动</span>
         </div>
 
-        <div class="dash-summary" id="dashSummary"></div>
-        <div class="kpi-grid stats-kpis" id="dashKpis"></div>
-        <div class="stats-grid" id="dashStatsGrid">
-          <section class="stat-card span-8">
-            <div class="stat-head"><span class="stat-title">发布节奏与赞同率</span><span class="stat-hint">按月 · 篇数 & 月赞同率</span></div>
-            <div class="stat-chart" id="chartTrend"></div>
-          </section>
-          <section class="stat-card span-4">
-            <div class="stat-head"><span class="stat-title">内容转化漏斗</span><span class="stat-hint">曝光→阅读→互动</span></div>
-            <div class="stat-chart" id="chartFunnel"></div>
-          </section>
-          <section class="stat-card span-6">
-            <div class="stat-head"><span class="stat-title">赞同分层分布</span><span class="stat-hint">按篇数分桶</span></div>
-            <div class="stat-chart" id="chartDist"></div>
-          </section>
-          <section class="stat-card span-6">
-            <div class="stat-head"><span class="stat-title">题材表现分布</span><span class="stat-hint">点击扇区联动筛选</span></div>
-            <div class="stat-chart" id="chartGenre"></div>
-          </section>
-          <section class="stat-card span-7">
-            <div class="stat-head">
-              <span class="stat-title">高表现作品榜单</span>
-              <div class="stat-mini-tabs" id="topModeTabs">
-                <button type="button" class="stat-mini-btn sel" data-top="likes">赞同</button>
-                <button type="button" class="stat-mini-btn" data-top="reads">阅读</button>
-                <button type="button" class="stat-mini-btn" data-top="like_rate">赞同率</button>
-                <button type="button" class="stat-mini-btn" data-top="recent_reads_7d">近7日蹿升</button>
-              </div>
+        <!-- 分类 2：知乎与浏览器 -->
+        <div class="st-group" data-sgroup="zhihu" hidden>
+          <div class="st-title">知乎账号与浏览器</div>
+          <div class="st-row">
+            <div class="st-k">知乎登录状态</div>
+            <div class="st-ctl">
+              <span id="zhihuLoginState">检测中…</span>
+              <button class="btn ghost sm" id="btnZhihuCheck">检查登录状态</button>
+              <button class="btn primary sm" id="btnZhihuRelogin">重新登录知乎</button>
             </div>
-            <div class="stat-chart tall" id="chartTop"></div>
-          </section>
-          <section class="stat-card span-5">
-            <div class="stat-head"><span class="stat-title">阅读 · 赞同象限</span><span class="stat-hint">虚线为中位数 · 点击打开</span></div>
-            <div class="stat-chart tall" id="chartScatter"></div>
-          </section>
-          <div class="stats-empty" id="dashChartsEmpty" hidden>📭 当前筛选结果为空，没有可统计的数据</div>
+            <div class="st-d" id="zhihuLoginHint">发布草稿、数据刷新与官方概览同步均依赖此登录态；「检查登录状态」会真实打开知乎确认</div>
+          </div>
+          <div class="st-row">
+            <div class="st-k">浏览器模式</div>
+            <div class="st-ctl">
+              <span class="seg">
+                <label class="seg-opt"><input type="radio" name="browserMode" value="false">前台（调试可观察）</label>
+                <label class="seg-opt"><input type="radio" name="browserMode" value="true">无头（后台不打扰）</label>
+              </span>
+            </div>
+            <div class="st-d">日常无人化自动化推荐使用「无头」模式，不抢占桌面焦点</div>
+          </div>
         </div>
-      </div>
 
-      <!-- 内容分析 / 明细视图：题材快筛 + 筛选 chips + 表格/卡片双视图 -->
-      <div class="dash-view" id="dashViewDetail" hidden>
-        <div class="dash-genre-pills" id="dashGenrePills"></div>
-        <div class="dash-filterbar" id="dashFilterbar"></div>
-        <div class="dash-table-wrap">
-          <div class="table-toolbar">
-            <div class="tbl-info" id="dashTableInfo">加载中…</div>
-            <div class="detail-ctl-group">
-              <select class="detail-sort-sel" id="dashDetailSort" title="快捷排序">
-                <option value="newest">最新发布</option>
-                <option value="oldest">最早发布</option>
-                <option value="reads">最多阅读</option>
-                <option value="likes">最多赞同</option>
-                <option value="like_rate">最高赞同率</option>
-                <option value="recent_reads_7d">近7日阅读增量</option>
-                <option value="recent_likes_7d">近7日赞同增量</option>
-                <option value="likes_per_day">最高日均赞</option>
-                <option value="impressions">最多曝光</option>
-                <option value="ctr">最高点击率</option>
-                <option value="collects">最多收藏</option>
-                <option value="comments">最多评论</option>
-                <option value="favors">最多喜欢</option>
+        <!-- 分类 3：创作策略 -->
+        <div class="st-group" data-sgroup="strategy" hidden>
+          <div class="st-title">选题、文风与创作参数</div>
+          <div class="st-row">
+            <div class="st-k">选题来源</div>
+            <div class="st-ctl">
+              <select id="questionSourceSel">
+                <option value="recommend">推荐话题（创作中心）</option>
+                <option value="invited">邀请回答（创作中心）</option>
+                <option value="custom">自选问题</option>
               </select>
-              <div class="layout-switch" id="dashLayoutSwitch" role="tablist" aria-label="明细布局">
-                <button type="button" class="layout-btn sel" data-layout="table">表格</button>
-                <button type="button" class="layout-btn" data-layout="cards">卡片</button>
-              </div>
-              <div class="tbl-page" style="margin-left:0">
-                <select id="dashPageSize" title="每页条数">
-                  <option value="20">20 条/页</option>
-                  <option value="50" selected>50 条/页</option>
-                  <option value="100">100 条/页</option>
-                  <option value="200">200 条/页</option>
-                </select>
-                <button id="dashPrev" title="上一页">‹</button>
-                <span class="pg-no" id="dashPageNo">1/1</span>
-                <button id="dashNext" title="下一页">›</button>
-              </div>
             </div>
+            <div class="st-d">选题环节从哪个问题池里选（默认推荐话题）</div>
           </div>
-          <div class="dash-table-scroll" id="dashTable"><div class="dash-empty"><span class="em">⏳</span>加载中…</div></div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 草稿箱素材列表 -->
-    <div class="card draft-card" id="draftCard">
-      <div class="dash-head">
-        <h2><span class="badge">✎</span>草稿箱素材</h2>
-        <div class="dash-pills">
-          <span class="dash-pill" id="draftCount">加载中…</span>
-          <span class="dash-pill" id="draftSnap">快照 · -</span>
-          <button class="btn ghost sm" id="btnDraftsRefresh2" title="从知乎创作中心刷新草稿箱">↻ 刷新</button>
-        </div>
-      </div>
-      <div class="dash-status" id="draftStatus"></div>
-      <div class="kpi-grid" id="draftKpis"></div>
-      <div class="dash-filterbar" id="draftFilterbar"></div>
-      <div class="dft-table-wrap">
-        <div class="dft-toolbar">
-          <div class="dft-info" id="draftTableInfo">加载中…</div>
-          <div style="margin-left:auto;display:flex;gap:6px;align-items:center">
-            <label class="autoscroll" style="font-size:12px"><input type="checkbox" id="draftSelAll"> 全选本页</label>
-            <span class="cl-status" id="draftSelStatus"></span>
-            <button class="btn danger btn-model" id="btnDraftsDelete" disabled>从知乎删除选中</button>
-          </div>
-        </div>
-        <div class="dft-scroll" id="draftList"><div class="dft-empty"><span class="em">⏳</span>加载中…</div></div>
-      </div>
-    </div>
-
-    <!-- 自动化：24 小时时间轴 -->
-    <div class="card auto-card" id="autoCard">
-      <div class="dash-head">
-        <h2><span class="badge">⏱</span>自动化时间轴</h2>
-        <div class="dash-pills">
-          <span class="dash-pill" id="autoDayPill">今天 · -</span>
-          <span class="dash-pill" id="autoNextPill">下次 · -</span>
-          <span class="dash-pill" id="autoWindowPill">时段 · -</span>
-          <span class="dash-pill" id="autoStatePill">未启用</span>
-        </div>
-      </div>
-      <div class="auto-progress" id="autoProgress"></div>
-      <div class="auto-fact" id="autoProgressFact" hidden></div>
-      <div class="auto-route-card" id="autoRouteStats"></div>
-      <div class="tl" id="autoTimeline"></div>
-      <div class="single-axis" id="autoSingleAxis"></div>
-      <div class="single-cards" id="autoSingleCards"></div>
-      <div class="auto-detail" id="autoDetail" hidden></div>
-      <div class="auto-hist">
-        <div class="auto-sub">今日执行记录（台账）</div>
-        <div id="autoHistoryList" class="auto-hist-list">
-          <div class="empty-note">今天还没有执行记录</div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 人工接力：三步工作台（复制 Prompt → 粘贴成稿 → 排版存草稿） -->
-    <div class="card relay-card" id="relayCard">
-      <div class="dash-head">
-        <h2><span class="badge">⚡</span>人工接力工作台</h2>
-        <div class="dash-pills">
-          <span class="dash-pill" id="relayPillZero">0 大模型调用</span>
-          <span class="dash-pill" id="relayPillPending">待创作 · 0</span>
-          <span class="dash-pill" id="relayPillSaved">已存草稿 · 0</span>
-        </div>
-      </div>
-      <div class="relay-banner" id="relayGlobalNotice" hidden></div>
-      <div class="relay-empty" id="relayEmptyState">
-        <div class="relay-empty-title">把确定性重活交给 AutoQuill，把创作交给你的顶级网页模型</div>
-        <div class="relay-steps-guide">
-          <div class="rs-item"><span class="rs-n">1</span><div><b>一键备料（0 模型调用）</b><p>自动走知乎话题标签硬筛 + 盐选全文展开采样 + 机会分排序，直接拼好盐选级单次成稿 Prompt。</p></div></div>
-          <div class="rs-item"><span class="rs-n">2</span><div><b>复制到 Gemini / 任意网页模型</b><p>由你本人直接在 Gemini Pro 等网页端操作消耗个人会员额度，避免自动化脚本触发模型网页端风控与验证码。</p></div></div>
-          <div class="rs-item"><span class="rs-n">3</span><div><b>粘贴回本地排版并写入知乎草稿箱</b><p>瞬间完成直角引号、纯数字分节与本地体检；确认无冲突后写入知乎草稿，无缝衔接定时「发布草稿」。</p></div></div>
-        </div>
-      </div>
-      <div class="relay-workspace" id="relayWorkspace" hidden>
-        <div class="relay-detail-head">
-          <div class="relay-detail-main">
-            <div class="relay-detail-title-row">
-              <span class="relay-status-tag" id="relayDetailStatus">待创作</span>
-              <a class="relay-detail-title" id="relayDetailTitle" href="#" target="_blank" rel="noopener"></a>
+          <div class="st-row" id="customUrlRow" hidden>
+            <div class="st-k">问题链接</div>
+            <div class="st-ctl">
+              <input type="text" id="customUrlInput" placeholder="https://www.zhihu.com/question/xxxx" style="width:100%">
             </div>
-            <div class="relay-topic-pills" id="relayDetailTopics"></div>
-            <div class="relay-detail-metrics" id="relayDetailMetrics"></div>
+            <div class="st-d">自选问题模式：直接回答该问题</div>
           </div>
-          <div class="relay-detail-ops">
-            <button class="btn ghost sm" id="btnRelayDiscard" title="归档此任务卡并释放该题目">归档</button>
-            <button class="btn ghost sm danger-text" id="btnRelayDelete" title="删除此任务卡">删除</button>
+          <div class="st-row">
+            <div class="st-k">作者文风</div>
+            <div class="st-ctl">
+              <select id="authorSel"><option value="">（加载中…）</option></select>
+            </div>
+            <div class="st-d">生成故事时注入所选文风（「通用」为内置盐选赛道工艺，开箱可用）</div>
+          </div>
+          <div class="st-row">
+            <div class="st-k">创作参数</div>
+            <div class="st-ctl" id="tunableBox"></div>
+            <div class="st-d">默认只做必要的内容与原创边界检查；“可选全文精审”会增加一次模型请求</div>
           </div>
         </div>
 
-        <section class="relay-step-box">
-          <div class="relay-step-head">
-            <span class="relay-step-num">1</span>
-            <b>复制完整 Prompt 去 Gemini / 网页模型生成</b>
-            <span class="relay-step-meta" id="relayPromptChars"></span>
-            <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);cursor:pointer;margin-left:auto" title="可选附带本题高赞回答开篇前 200 字语感切片，供旗舰模型参考起手钩子与口吻（严禁借人物或情节，默认关闭）">
-              <input type="checkbox" id="relayIncludeRefExcerpt">
-              <span>附高赞前200字切片</span>
-            </label>
-            <button class="btn primary sm" id="btnRelayCopyPrompt" style="margin-left:8px">📋 一键复制 Prompt</button>
-          </div>
-          <details id="relayPromptDetails">
-            <summary>查看完整 Prompt 原文（已融合 v6.9 盐选写魂、长短错落与去量化红线）</summary>
-            <pre class="relay-pre" id="relayPromptBody"></pre>
-          </details>
-        </section>
-
-        <section class="relay-step-box">
-          <div class="relay-step-head">
-            <span class="relay-step-num">2</span>
-            <b>粘贴模型生成的故事正文</b>
-            <span class="relay-step-meta" id="relayInputChars">0 字</span>
-            <button class="btn ghost sm" id="btnRelayClearStory" style="margin-left:auto">清空</button>
-            <button class="btn primary sm" id="btnRelayCheck">✨ 本地排版与体检</button>
-          </div>
-          <textarea class="relay-textarea" id="relayStoryInput" rows="10"
-                    placeholder="把 Gemini 或其他模型生成的完整故事粘贴到这里，然后点「本地排版与体检」…"></textarea>
-        </section>
-
-        <section class="relay-step-box" id="relayStep3Box">
-          <div class="relay-step-head">
-            <span class="relay-step-num">3</span>
-            <b>排版体检与写入知乎草稿箱</b>
-            <span class="relay-check-badge" id="relayCheckBadge">待粘贴体检</span>
-          </div>
-          <div class="relay-check-summary" id="relayCheckSummary"></div>
-          <div class="relay-issues-wrap" id="relayIssuesWrap" hidden></div>
-          <div class="relay-rev-box" id="relayRevBox" hidden>
-            <div class="relay-rev-head">
-              <span>已按体检项自动生成同会话修订指令（直接贴回同一个 Gemini 对话即可修改）：</span>
-              <button class="btn ghost sm" id="btnRelayCopyRev">📋 复制修订指令</button>
+        <!-- 分类 4：托盘与系统 -->
+        <div class="st-group" data-sgroup="system" hidden>
+          <div class="st-title">常驻托盘与启动</div>
+          <div class="st-row">
+            <div class="st-k">关闭窗口时</div>
+            <div class="st-ctl">
+              <span class="seg">
+                <label class="seg-opt"><input type="radio" name="closeToTray" value="true">最小化到托盘（推荐）</label>
+                <label class="seg-opt"><input type="radio" name="closeToTray" value="false">直接退出</label>
+              </span>
             </div>
-            <details>
-              <summary>展开修订指令原文</summary>
-              <pre class="relay-pre" id="relayRevBody"></pre>
-            </details>
+            <div class="st-d">最小化到托盘 = 关窗后自动化持续运行；双击托盘图标重新打开控制台</div>
           </div>
-          <details id="relayPreviewDetails" hidden>
-            <summary>预览知乎体排版后终稿（已标准化直角引号、移动端短段与纯数字分节）</summary>
-            <pre class="relay-pre relay-story-preview" id="relayPreviewBody"></pre>
-          </details>
-          <div class="relay-save-bar">
-            <button class="btn primary" id="btnRelaySaveDraft" disabled>📤 写入知乎草稿箱</button>
-            <button class="btn ghost" id="btnRelayForceSave" hidden>仍写入知乎草稿（忽略质量提醒）</button>
-            <span class="relay-save-msg" id="relaySaveMsg"></span>
+          <div class="st-row">
+            <div class="st-k">开机自启</div>
+            <div class="st-ctl">
+              <label class="auto-check" style="margin-top:0"><input type="checkbox" id="autostartChk"> 开机后自动运行</label>
+            </div>
+            <div class="st-d" id="autostartHint">开机后静默驻留托盘，到点继续跑自动化；默认关闭</div>
           </div>
-        </section>
+          <div class="st-row">
+            <div class="st-k">托盘状态</div>
+            <div class="st-ctl"><span id="trayStatus">检测中…</span></div>
+            <div class="st-d">托盘图标在 Windows 11 默认收在任务栏右下角 <b>^</b> 折叠区里</div>
+          </div>
+          <div class="st-row">
+            <div class="st-k">退出程序</div>
+            <div class="st-ctl">
+              <button class="btn danger sm" id="btnQuitApp">退出 AutoQuill</button>
+            </div>
+            <div class="st-d">彻底关掉窗口 + 后台服务 + 自动化</div>
+          </div>
+        </div>
       </div>
-    </div>
-
-    <div class="card log-card">
-      <div class="log-head">
-        <h2 style="margin-bottom:0"><span class="badge">◧</span>运行日志</h2>
-        <div class="spacer"></div>
-        <label class="autoscroll"><input type="checkbox" id="autoScroll" checked>自动滚动</label>
-        <button class="btn ghost sm" id="btnLogCopy" title="复制日志内容到剪贴板">复制</button>
-        <button class="btn ghost sm" id="btnLogClear" title="清空界面日志（不影响后端日志文件）">清空</button>
-      </div>
-      <div class="progress-wrap" id="progressWrap">
-        <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
-        <div class="progress-text" id="progressText">等待生成…</div>
-      </div>
-      <div class="log-box" id="logBox"><div class="placeholder">点击「运行」开始，日志将实时显示在这里。</div></div>
-      <div class="log-file" id="logFile" title="当前进程业务日志文件路径"></div>
     </div>
   </div>
+</div>
 
-  <!-- 右列：结果 -->
-  <div class="col right-col">
-    <div class="card res-card" id="extractCard">
-      <h2><span class="badge">◉</span>提取结果</h2>
-      <div class="res-title" id="extractTitle"></div>
-      <div class="res-sub" id="extractUrl"></div>
-      <div class="chips" id="extractChips"></div>
-      <details id="sampleDetail">
-        <summary>采样注入预览（前 3000 字）</summary>
-        <div class="body" id="samplePreview"></div>
-      </details>
-      <details id="answerDetail">
-        <summary>完整回答</summary>
-        <div class="body" id="answerBody"></div>
-      </details>
-    </div>
-
-    <div class="card res-card" id="storyCard">
-      <h2><span class="badge">✦</span>生成故事</h2>
-      <div class="res-title" id="storyTitle"></div>
-      <div class="story-meta" id="storyMeta"></div>
-      <details id="storyDetail">
-        <summary>故事全文</summary>
-        <div class="body" id="storyBody"></div>
-      </details>
-    </div>
-
-    <div class="card res-card" id="collectCard">
-      <h2><span class="badge">◈</span>采集结果</h2>
-      <div class="res-title" id="collectTitle"></div>
-      <div class="res-sub" id="collectSummary"></div>
-    </div>
-
-    <div class="card res-card" id="profileCard">
-      <h2><span class="badge">✦</span>文风签名</h2>
-      <div class="res-title" id="profileTitle"></div>
-      <div class="res-sub" id="profilePath"></div>
-      <details id="profileDetail" open>
-        <summary>签名摘要</summary>
-        <div class="body" id="profileBody"></div>
-      </details>
-    </div>
-
-    <div class="card">
-      <h2><span class="badge">☰</span>历史故事</h2>
-      <div class="story-list" id="storyList"><div class="empty-note">加载中…</div></div>
-    </div>
-  </div>
-</main>
-
-<!-- 故事全文弹层 -->
+<!-- ==================== 辅助弹窗（故事 / 采集库 / 待清理 / 草稿 / 反馈） ==================== -->
 <div class="modal-mask" id="modalMask">
   <div class="modal">
     <div class="modal-head">
@@ -847,7 +1124,6 @@
   </div>
 </div>
 
-<!-- 采集库管理弹层 -->
 <div class="modal-mask" id="libMask">
   <div class="modal" style="width:min(760px,100%)">
     <div class="modal-head">
@@ -858,163 +1134,16 @@
   </div>
 </div>
 
-<!-- 设置弹窗（通用设置 + 工作设置） -->
-<div class="modal-mask" id="settingsMask">
-  <div class="modal settings-modal">
-    <div class="modal-head">
-      <span class="n">⚙ 设置</span>
-      <button class="close" id="settingsClose">关闭</button>
-    </div>
-    <div class="settings-body">
-      <div class="st-status" id="stStatus"></div>
-      <div class="st-group">
-        <div class="st-title">通用设置</div>
-        <div class="st-row" id="modelRow" hidden>
-          <div class="st-k">故事模型</div>
-          <div class="st-ctl">
-            <select id="providerSel"></select>
-            <select id="modelSel"></select>
-          </div>
-          <div class="st-d">修改后下次生成立即生效</div>
-        </div>
-        <div class="st-row">
-          <div class="st-k">生成通道</div>
-          <div class="st-ctl">
-            <span class="seg">
-              <label class="seg-opt"><input type="radio" name="genMode" value="api">API（付费，快）</label>
-              <label class="seg-opt"><input type="radio" name="genMode" value="web">Web 网页版（按网站额度）</label>
-            </span>
-          </div>
-          <div class="st-d">未配置的通道首次切换时会弹出引导完成配置</div>
-        </div>
-        <div class="st-row" id="webDriverRow" hidden>
-          <div class="st-k">网页版大模型</div>
-          <div class="st-ctl">
-            <select id="webDriverSel"><option value="">（加载中…）</option></select>
-          </div>
-          <div class="st-d">先选择网站，再在下面选择该网站实际提供的模型和参数。</div>
-        </div>
-        <div class="st-row" id="webPreferenceRow" hidden>
-          <div class="st-k">站内模型与强度</div>
-          <div class="st-ctl" id="webPreferencesControls"></div>
-          <div class="st-d" id="webPreferencesHint">
-            <button class="btn ghost" id="btnRefreshWebPreferences" type="button">刷新模型选项</button>
-            <span id="webPreferencesHintText">点击“刷新模型选项”即可发现当前网站提供的模型和回答模式。</span>
-          </div>
-        </div>
-        <div class="st-row" id="webDriverAccountsRow" hidden>
-          <div class="st-k">网页版账号</div>
-          <div class="st-ctl" id="webDriverAccounts"></div>
-          <div class="st-d">每个网页模型的登录态独立保存；“检查状态”不会切换当前模型。</div>
-        </div>
-        <div class="st-row">
-          <div class="st-k">浏览器模式</div>
-          <div class="st-ctl">
-            <span class="seg">
-              <label class="seg-opt"><input type="radio" name="browserMode" value="false">前台（调试可观察）</label>
-              <label class="seg-opt"><input type="radio" name="browserMode" value="true">无头（不打扰工作）</label>
-            </span>
-          </div>
-          <div class="st-d">无头 = 后台运行不打扰工作</div>
-        </div>
-      </div>
-      <div class="st-group">
-        <div class="st-title">知乎账号</div>
-        <div class="st-row">
-          <div class="st-k">登录状态</div>
-          <div class="st-ctl">
-            <span id="zhihuLoginState">检测中…</span>
-            <button class="btn ghost" id="btnZhihuCheck">检查登录状态</button>
-            <button class="btn primary" id="btnZhihuRelogin">重新登录知乎</button>
-          </div>
-          <div class="st-d" id="zhihuLoginHint">发布草稿、看板与草稿箱刷新都依赖这个登录态；「检查登录状态」会真实打开知乎首页确认，而不只是看本地有没有 cookie</div>
-        </div>
-      </div>
-      <div class="st-group">
-        <div class="st-title">常驻与启动</div>
-        <div class="st-row">
-          <div class="st-k">关闭窗口时</div>
-          <div class="st-ctl">
-            <span class="seg">
-              <label class="seg-opt"><input type="radio" name="closeToTray" value="true">最小化到托盘（推荐）</label>
-              <label class="seg-opt"><input type="radio" name="closeToTray" value="false">直接退出</label>
-            </span>
-          </div>
-          <div class="st-d">最小化到托盘 = 关掉窗口后程序还在跑，时间轴上的自动化不中断；
-            双击托盘图标打开控制台，右键可暂停 / 立即执行 / 退出</div>
-        </div>
-        <div class="st-row">
-          <div class="st-k">开机自启</div>
-          <div class="st-ctl">
-            <label class="auto-check"><input type="checkbox" id="autostartChk"> 开机后自动运行</label>
-          </div>
-          <div class="st-d" id="autostartHint">开机后静默驻留托盘（不弹窗），到点继续跑自动化；默认关闭</div>
-        </div>
-        <div class="st-row">
-          <div class="st-k">托盘状态</div>
-          <div class="st-ctl"><span id="trayStatus">检测中…</span></div>
-          <div class="st-d">关窗后程序是否真的驻留在托盘（每次启动自检一次）；
-            托盘图标在 Windows 11 默认收在任务栏右下角的 <b>^</b> 折叠区里</div>
-        </div>
-        <div class="st-row">
-          <div class="st-k">退出程序</div>
-          <div class="st-ctl">
-            <button class="btn danger" id="btnQuitApp">退出 AutoQuill</button>
-          </div>
-          <div class="st-d">彻底关掉窗口 + 后台服务 + 自动化（相当于托盘菜单里的「退出」）；
-            找不到托盘图标时用这里退出</div>
-        </div>
-      </div>
-      <div class="st-group">
-        <div class="st-title">工作设置</div>
-        <div class="st-row">
-          <div class="st-k">选题来源</div>
-          <div class="st-ctl">
-            <select id="questionSourceSel">
-              <option value="recommend">推荐话题（创作中心）</option>
-              <option value="invited">邀请回答（创作中心）</option>
-              <option value="custom">自选问题</option>
-            </select>
-          </div>
-          <div class="st-d">选题环节从哪个问题池里选（默认推荐话题）</div>
-        </div>
-        <div class="st-row" id="customUrlRow" hidden>
-          <div class="st-k">问题链接</div>
-          <div class="st-ctl">
-            <input type="text" id="customUrlInput"
-                   placeholder="https://www.zhihu.com/question/xxxx"
-                   style="width:100%;box-sizing:border-box">
-          </div>
-          <div class="st-d">自选问题模式：直接回答该问题（跳过选题）</div>
-        </div>
-        <div class="st-row">
-          <div class="st-k">作者文风</div>
-          <div class="st-ctl">
-            <select id="authorSel"><option value="">（加载中…）</option></select>
-          </div>
-          <div class="st-d">生成故事时注入所选文风（「通用」为内置规则，开箱可用）</div>
-        </div>
-        <div class="st-row">
-          <div class="st-k">创作参数</div>
-          <div class="st-ctl" id="tunableBox"></div>
-          <div class="st-d">默认只做必要的内容与原创边界检查；“可选全文精审”会增加一次模型请求，且未通过时不会自动发布。</div>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- 已发布内容：筛选待清理 + 删除 -->
 <div class="modal-mask" id="dashClearMask">
   <div class="modal" style="width:min(880px,100%)">
     <div class="modal-head">
       <span class="n">筛选待清理（时间久远 + 数据不佳）</span>
       <button class="close" id="dashClearClose">关闭</button>
     </div>
-    <div class="modal-body">
+    <div class="modal-body" style="white-space:normal">
       <div class="st-title">判定条件（默认即「数据不佳」阈值，可调）</div>
       <div class="cl-grid">
-        <div class="cl-field"><label>早于<input type="date" id="clBefore"></label><div class="st-d">只保留此前发布的；不填=不限「久远」</div></div>
+        <div class="cl-field"><label>早于<input type="date" id="clBefore"></label><div class="st-d">只保留此前发布的；不填不限</div></div>
         <div class="cl-field"><label>赞同 ≤<input type="number" id="clLikes" value="5" min="0"></label><div class="st-d">默认 5</div></div>
         <div class="cl-field"><label>阅读 ≤<input type="number" id="clReads" value="100" min="0"></label><div class="st-d">默认 100</div></div>
         <div class="cl-field"><label>评论 ≤<input type="number" id="clComments" value="1" min="0"></label><div class="st-d">默认 1</div></div>
@@ -1022,8 +1151,8 @@
         <div class="cl-field"><label>喜欢 ≤<input type="number" id="clFavors" value="0" min="0"></label><div class="st-d">默认 0</div></div>
       </div>
       <div class="cl-actions" style="margin-top:0">
-        <button class="btn primary btn-model" id="clFilterBtn">开始筛选</button>
-        <button class="btn ghost btn-model" id="clResetBtn">恢复默认</button>
+        <button class="btn primary sm" id="clFilterBtn">开始筛选</button>
+        <button class="btn ghost sm" id="clResetBtn">恢复默认</button>
         <span class="cl-status" id="clStatus"></span>
       </div>
       <div class="st-title" style="margin:14px 0 8px;display:flex;align-items:center;gap:8px">
@@ -1031,17 +1160,16 @@
       </div>
       <div class="cl-list" id="clList"><div class="empty-note">设置条件后点「开始筛选」查看候选</div></div>
       <div class="cl-actions">
-        <button class="btn ghost sm" id="clAllBtn">全选</button>
-        <button class="btn ghost sm" id="clNoneBtn">全不选</button>
+        <button class="btn ghost xs" id="clAllBtn">全选</button>
+        <button class="btn ghost xs" id="clNoneBtn">全不选</button>
         <div class="spacer"></div>
-        <button class="btn ghost btn-model" id="clPruneBtn" disabled>移除出看板（本地）</button>
-        <button class="btn danger btn-model" id="clDeleteZhihuBtn" disabled>从知乎删除（不可逆）</button>
+        <button class="btn ghost sm" id="clPruneBtn" disabled>移除出看板（本地）</button>
+        <button class="btn danger sm" id="clDeleteZhihuBtn" disabled>从知乎删除（不可逆）</button>
       </div>
     </div>
   </div>
 </div>
 
-<!-- 草稿预览弹窗 -->
 <div class="modal-mask" id="draftViewMask">
   <div class="modal" style="width:min(860px,100%)">
     <div class="modal-head">
@@ -1052,7 +1180,6 @@
   </div>
 </div>
 
-<!-- 意见反馈弹层 -->
 <div class="modal-mask" id="feedbackMask">
   <div class="modal" style="width:min(560px,100%)">
     <div class="modal-head">
@@ -1080,12 +1207,15 @@
       </div>
       <div class="fb-foot">
         <span class="fb-msg" id="feedbackMsg"></span>
-        <button class="btn primary" id="feedbackSubmit">提交</button>
+        <button class="btn primary sm" id="feedbackSubmit">提交</button>
       </div>
     </div>
   </div>
 </div>
 
+<div class="v7-toast-host" id="v7ToastHost"></div>
+
+<script src="v7/shell.js"></script>
 <script src="app.js"></script>
 <script src="dashboard.js"></script>
 <script src="automation.js"></script>

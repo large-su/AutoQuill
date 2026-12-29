@@ -86,10 +86,19 @@ def test_syntax():
 
     node = shutil_which("node")
     if node:
-        r = run_cmd([node, "--check", "webui/static/app.js"])
-        check("app.js 语法", r.returncode == 0, r.stderr[-200:] if r.returncode else "")
+        js_files = [
+            "webui/static/v7/shell.js", "webui/static/app.js",
+            "webui/static/dashboard.js", "webui/static/automation.js",
+            "webui/static/evolution.js", "webui/static/relay.js",
+        ]
+        bad_js = []
+        for jf in js_files:
+            r = run_cmd([node, "--check", jf])
+            if r.returncode != 0:
+                bad_js.append(Path(jf).name + ": " + r.stderr.strip()[-120:])
+        check("前端 JS 语法", not bad_js, "; ".join(bad_js) if bad_js else f"{len(js_files)} 文件")
     else:
-        check("app.js 语法", True, "SKIP（未找到 node）")
+        check("前端 JS 语法", True, "SKIP（未找到 node）")
 
 
 # ---------- 3) 前端 UI 回归 ----------
@@ -285,15 +294,20 @@ def test_frontend(port):
             check("更新状态恢复", pg.evaluate(
                 "() => document.getElementById('btnUpdate').textContent.includes('已更新至 v5.0.5')"))
             check("首页加载", "AutoQuill" in pg.title())
-            check("样式生效", "rgb(11, 14, 20)" in pg.evaluate("() => getComputedStyle(document.body).backgroundColor"))
-            modes = pg.evaluate("() => Array.from(document.querySelectorAll('#leftModeSel option')).map(o => o.text)")
-            check("六个功能入口",
-                  modes == ["工作台", "作者蒸馏", "已发布内容看板", "演进记录", "草稿箱素材", "自动化"],
-                  json.dumps(modes, ensure_ascii=False))
+            check("样式生效", "rgb(8, 11, 18)" in pg.evaluate("() => getComputedStyle(document.body).backgroundColor"))
+            navs = pg.evaluate("() => Array.from(document.querySelectorAll('.v7-nav-item[data-nav]')).map(b => b.dataset.nav)")
+            check("V7 三大主导航", navs == ["automation", "datacenter", "studio"], json.dumps(navs))
+            check("默认首页为自动化", pg.evaluate("() => !document.getElementById('view-automation').hidden"))
 
-            pg.click("#btnSetup"); pg.wait_for_timeout(600)
+            # 全局实时日志抽屉切换
+            pg.click("#btnLogDrawerToggle"); pg.wait_for_timeout(200)
+            check("全局日志抽屉展开", pg.evaluate("() => document.getElementById('logDrawer').classList.contains('open')"))
+            pg.click("#btnLogDrawerClose"); pg.wait_for_timeout(150)
+
+            pg.click("#btnSetup"); pg.wait_for_timeout(400)
             check("设置弹窗", pg.evaluate("() => document.getElementById('settingsMask')?.classList.contains('show')"))
-            # M4：常驻与启动（关窗行为 + 开机自启）必须在设置页可见、且反映服务端状态
+            pg.click('.settings-tab-btn[data-stab="system"]'); pg.wait_for_timeout(200)
+            # M4：常驻与启动（关窗行为 + 开机自启）必须在设置页系统分类可见、且反映服务端状态
             check("设置-常驻与启动", pg.evaluate(
                 "() => {"
                 + " const radios = document.querySelectorAll('input[name=closeToTray]');"
@@ -302,9 +316,9 @@ def test_frontend(port):
                 + " }"))
             pg.click("#settingsClose"); pg.wait_for_timeout(200)
 
-            pg.select_option("#leftModeSel", "dashboard")
+            # 数据中心：默认账号概览（统计视图）+ 内容分析（明细视图）
+            pg.click(".v7-nav-item[data-nav='datacenter']")
             pg.wait_for_function("() => document.querySelectorAll('#dashTable tbody tr').length === 2", timeout=UI_TIMEOUT)
-            # 统计视图：默认展示 KPI + 图表栅格（明细视图只留筛选 + 表格）
             check("看板默认统计视图", pg.evaluate(
                 "() => !document.getElementById('dashViewStats').hidden"
                 " && document.getElementById('dashViewDetail').hidden"))
@@ -314,7 +328,7 @@ def test_frontend(port):
             cv = pg.evaluate("() => { const c = document.querySelector('#chartTrend canvas'); return c ? c.width > 0 : false; }")
             check("统计图表渲染", cv)
             # 切到明细：表格可见 + 筛选 chips + 分页
-            pg.click("#dashViewSwitch .view-btn[data-view='detail']"); pg.wait_for_timeout(400)
+            pg.click(".v7-subtab[data-sub='detail']"); pg.wait_for_timeout(400)
             check("明细视图切换", pg.evaluate(
                 "() => document.getElementById('dashViewDetail').hidden === false"
                 " && document.getElementById('dashViewStats').hidden === true"))
@@ -328,18 +342,20 @@ def test_frontend(port):
             page_no2 = pg.evaluate("() => document.getElementById('dashPageNo').textContent")
             check("看板分页", page_no == "1/1" and next_disabled and page_no2 == "1/1",
                   "page=%s next_disabled=%s after=%s" % (page_no, next_disabled, page_no2))
-            # 筛选 chips
+            # 筛选 chips（展开高级筛选）
+            pg.click("#btnDashAdvToggle"); pg.wait_for_timeout(150)
             pg.fill("#dashMinLikes", "100"); pg.dispatch_event("#dashMinLikes", "change")
             pg.wait_for_timeout(900)
             check("筛选 chips", pg.evaluate("() => document.querySelectorAll('#dashFilterbar .f-chip').length > 0"))
 
-            pg.select_option("#leftModeSel", "drafts")
+            # 创作工坊 → 草稿箱
+            pg.click(".v7-nav-item[data-nav='studio']"); pg.wait_for_timeout(200)
+            pg.click(".v7-subtab[data-sub='drafts']")
             pg.wait_for_function("() => document.querySelectorAll('#draftList .dft-row').length === 2", timeout=UI_TIMEOUT)
             check("草稿列表", pg.evaluate("() => document.querySelectorAll('#draftList .dft-row').length") == 2)
             check("草稿 KPI", pg.evaluate("() => document.querySelectorAll('#draftKpis .kpi-card').length") == 4)
             pg.click("#draftList .dft-row:nth-child(1) .cb")
             check("草稿勾选", "已选 1 个" in pg.evaluate("() => document.getElementById('draftSelStatus').textContent"))
-            # 预览入口是行内的「详情」按钮（点整行是打开知乎编辑页，会新开标签）
             pg.click("#draftList .dft-row:nth-child(2) .dft-view")
             pg.wait_for_timeout(300)
             check("草稿预览", pg.evaluate("() => document.getElementById('draftViewMask').classList.contains('show')"))
@@ -353,20 +369,20 @@ def test_frontend(port):
                       status_txt,
                       pg.evaluate("() => document.getElementById('btnDraftsDelete').disabled")))
 
-            # 自动化模块：只验证渲染与接线（不点「开始」，避免测试里真跑任务）
-            pg.select_option("#leftModeSel", "automation")
+            # 自动化模块 + 右侧排班抽屉回归
+            pg.click(".v7-nav-item[data-nav='automation']")
             pg.wait_for_timeout(1200)
-            # 任务类型只有两项（2026-09-24 收窄：打卡/互动取消）
             check("自动化时间轴泳道",
                   pg.evaluate("() => document.querySelectorAll('#autoTimeline .tl-lane').length") == 2)
             check("自动化刻度与图例",
                   pg.evaluate("() => document.querySelectorAll('#autoTimeline .tl-ticks span').length") == 13
                   and pg.evaluate("() => document.querySelectorAll('#autoTimeline .tl-legend span').length") >= 6)
-            check("自动化控制与任务配置",
-                  pg.evaluate("() => !!document.getElementById('autoStartBtn')"
+            pg.click("#btnAutoConfig"); pg.wait_for_timeout(300)
+            check("自动化排班抽屉与任务配置",
+                  pg.evaluate("() => document.getElementById('autoConfigDrawerMask').classList.contains('show')"
+                              + " && !!document.getElementById('autoStartBtn')"
                               + " && !!document.getElementById('autoDryRunBtn')"
                               + " && document.querySelectorAll('#autoTaskConfig .auto-task').length >= 2"))
-            # M2：发布草稿必须从「待接入」变成可用（泳道能派活、配额可调）
             check("自动化发布草稿已接入",
                   pg.evaluate("() => {"
                               + " const rows = Array.from(document.querySelectorAll('#autoTaskConfig .auto-task'));"
@@ -378,14 +394,12 @@ def test_frontend(port):
             check("自动化进度卡",
                   pg.evaluate("() => document.querySelectorAll('#autoProgress .auto-pcard').length") >= 2)
             # ★ 回归（2026-09-25 用户实测）：改「每日 N 篇」不能被 4 秒轮询冲掉。
-            # 旧实现每 4 秒把配置表单整块重建 → 输入被清空、焦点丢失，而且只有
-            # change（失焦）才保存 → 被清掉的编辑连一次保存都触发不了。
             _cap_sel = ("#autoTaskConfig .auto-task[data-type=publish_drafts]"
                         " input[data-role=cap]")
             pg.click(_cap_sel)
             pg.keyboard.press("Control+A")
-            pg.keyboard.type("7")            # 真实逐键输入，复现用户操作
-            pg.wait_for_timeout(5200)        # 跨过至少一次轮询 + 防抖保存
+            pg.keyboard.type("7")
+            pg.wait_for_timeout(5200)
             _cap_now = pg.input_value(_cap_sel)
             check("配额输入不被轮询冲掉", _cap_now == "7", "输入框现值=%r" % _cap_now)
             _posted = AUTO_STATE["posted"][-1] if AUTO_STATE["posted"] else {}
@@ -393,10 +407,12 @@ def test_frontend(port):
                             or {}).get("daily_cap"))
             check("配额已保存到服务端", _posted_cap == 7,
                   "服务端收到 daily_cap=%r" % _posted_cap)
+            pg.click("#btnAutoDrawerClose"); pg.wait_for_timeout(150)
 
-            pg.select_option("#leftModeSel", "workspace")
-            pg.wait_for_timeout(300)
-            check("回工作台", pg.evaluate("() => !document.getElementById('pane-workspace').hidden"))
+            # 创作工坊 → 手动运行
+            pg.click(".v7-nav-item[data-nav='studio']"); pg.wait_for_timeout(200)
+            pg.click(".v7-subtab[data-sub='workspace']"); pg.wait_for_timeout(300)
+            check("切到手动运行", pg.evaluate("() => !document.getElementById('studio-pane-workspace').hidden"))
             UPDATE_STATE.update({"stage": "staged", "version": "5.0.6"})
             pg.evaluate("() => restoreUpdateStatus()")
             pg.wait_for_timeout(250)

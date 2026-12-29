@@ -186,6 +186,7 @@
     if ($("relayCntAll")) $("relayCntAll").textContent = String(summary.total || 0);
     if ($("relayPillPending")) $("relayPillPending").textContent = "待创作 · " + (summary.pending || 0);
     if ($("relayPillSaved")) $("relayPillSaved").textContent = "已存草稿 · " + (summary.saved || 0);
+    if (window.AutoQuillShell) window.AutoQuillShell.updateRelayBadge(summary.pending || 0);
 
     const list = filteredTasks();
     // 若当前选中卡片仍在未提交编辑状态但从列表消失，不静默替换编辑框内容
@@ -832,7 +833,7 @@
 
   /* ---- 接入左侧模式切换：注册「人工接力」独立工作台 ---- */
   (function registerRelayMode() {
-    if (typeof LEFT_MODES !== "undefined") {
+    if (typeof LEFT_MODES !== "undefined" && !LEFT_MODES.some(function (m) { return m.id === "relay"; })) {
       LEFT_MODES.push({
         id: "relay",
         name: "人工接力",
@@ -850,7 +851,6 @@
     initRelayPanel();
     if (typeof renderLeftMode === "function") {
       renderLeftMode();
-      applyLeftMode(currentLeftMode);
     }
   })();
 })();

@@ -6,18 +6,25 @@ import json
 import os
 import threading
 from collections import defaultdict
+from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
 from core import account_metrics, evolution, feedback_archive, release_windows
-from webui import published
+from webui import published, zhihu_analytics
 
 _PRIORITY = {"state-import": 0, "mirror": 1, "legacy-import": 2, "capture": 3}
 _WINDOWS = {"7d": 7, "30d": 30, "90d": 90, "180d": 180, "all": None}
 _METRICS = tuple(evolution._METRICS)
 _COUNTERS = ("published", *_METRICS)
+_OFFICIAL_FIELDS = {
+    "impressions": "show", "reads": "pv", "likes": "upvote", "comments": "comment",
+    "collects": "collect", "favors": "like", "shares": "share", "published": "publish_cnt",
+    "ctr": "click_rate", "read_finished_rate": "read_finished_rate",
+}
+_EXTRA = ("impressions", "shares", "ctr", "read_finished_rate")
 _LOCK = threading.Lock()
 
 
@@ -42,6 +49,10 @@ def _archive_paths(directory, modified_ns):
                      and e.name.endswith(".json") and e.is_file())
 
 
+def _beijing_today():
+    return datetime.now(release_windows.ZH_TZ).date()
+
+
 def _fingerprint(root):
     archive = []
     try:
@@ -54,13 +65,15 @@ def _fingerprint(root):
                     archive.append((path, stat.st_mtime_ns, stat.st_size))
     except OSError:
         pass
-    try:
-        stat = (root / "state" / "account_metrics.jsonl").stat()
-        account = stat.st_mtime_ns, stat.st_size
-    except OSError:
-        account = None
-    # 保留每个文件的时间和大小，也能发现非最新日文件被替换或移除。
-    return tuple(sorted(archive)), tuple(sorted(_mirrors(root))), account
+    state = []
+    for filename in ("account_metrics.jsonl", "zhihu_analytics.json"):
+        try:
+            stat = (root / "state" / filename).stat()
+            state.append((stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            state.append(None)
+    # 保留每个文件的时间和大小及当前北京日期，既发现文件变更也在跨日后自动失效缓存。
+    return tuple(sorted(archive)), tuple(sorted(_mirrors(root))), tuple(state), _beijing_today().isoformat()
 
 
 def _work_rows(raw, day):
@@ -214,11 +227,58 @@ def _timeline(daily, followers):
     return points
 
 
+def _merge_timeline(local, followers, official, today_date=None):
+    """保留逐篇高水位计算的独立基线，官方日增量从首日就可计入。"""
+    rows = official.get("daily", {})
+    stamp = official.get("synced_at")
+    today = zhihu_analytics.today_stats(official, today=today_date)
+    summary = {
+        "available": bool(rows), "synced_at": stamp, "today": today,
+        "official_days": len(rows), "level": official.get("level"),
+        "portrait": official.get("portrait"), "homepage_stats": official.get("homepage_stats"),
+        "my_content": official.get("my_content"),
+    }
+    if not rows:
+        return local, summary
+    snapshots = {p["day"]: p for p in local}
+    if today and stamp and stamp[11:16] < "22:30" and today["day"] not in snapshots:
+        rows = {d: r for d, r in rows.items() if d != today["day"]}
+    points = []
+    cum = dict.fromkeys(_COUNTERS, 0)
+    for day in sorted(snapshots.keys() | rows.keys()):
+        snapshot = snapshots.get(day)
+        if snapshot:
+            cum = snapshot["cum"].copy()
+        if day not in rows:
+            for field in ("delta", "daily_rate"):
+                snapshot[field].update(dict.fromkeys(_EXTRA))
+            points.append(dict(snapshot, source="local_snapshot"))
+            continue
+        row = rows[day]
+        delta = {key: row.get(field) for key, field in _OFFICIAL_FIELDS.items()}
+        delta["like_rate"] = (_like_rate(delta) if delta["reads"] and delta["likes"] is not None
+                              else None)
+        count, net, rate = followers.get(date.fromisoformat(day), (None, None, None))
+        delta["followers"] = net
+        if not snapshot:
+            # 只估算展示累计量，遇到真实快照立即重新锚定。
+            cum = {m: cum[m] + (delta[m] or 0) for m in _COUNTERS}
+            cum.update(like_rate=_like_rate(cum), followers=count)
+        points.append({
+            "day": day, "prev_day": points[-1]["day"] if points else None,
+            "source": "official", "gap_days": 1, "is_gap": False,
+            "delta": delta, "daily_rate": dict(delta, followers=rate), "cum": cum,
+            "anomaly_count": snapshot["anomaly_count"] if snapshot else 0,
+        })
+    return points, summary
+
+
 @dataclass
 class _History:
     daily: dict
     followers: dict
     points: list
+    official: dict
 
 
 @lru_cache(maxsize=1)
@@ -226,7 +286,10 @@ def _load(directory, fingerprint):
     root = Path(directory)
     daily = _read_days(root)
     followers = _read_followers(root)
-    return _History(daily, followers, _timeline(daily, followers))
+    today_date = date.fromisoformat(fingerprint[3])
+    points, summary = _merge_timeline(_timeline(daily, followers), followers,
+                                      zhihu_analytics.load(data_dir=root), today_date=today_date)
+    return _History(daily, followers, points, summary)
 
 
 def _history(data_dir):
@@ -268,9 +331,30 @@ def _change(current, previous):
     return round((current - previous) * 100.0 / previous, 1)
 
 
+def _card_intervals(points):
+    """保留曲线上的原始高水位差，卡片只累加跨度中尚未由官方覆盖的部分。"""
+    for index, point in enumerate(points):
+        gap = point["gap_days"]
+        if not gap:
+            continue
+        if gap > 1 and points[index - 1]["day"] > point["prev_day"]:
+            # 先按快照的实际基线扣除已知日增，再切窗口，避免跨窗口重复。
+            delta = point["delta"].copy()
+            for i in range(index - 1, -1, -1):
+                covered = points[i]
+                if covered["day"] <= point["prev_day"]:
+                    break
+                gap -= 1
+                for m in _COUNTERS:
+                    delta[m] = max(0, delta[m] - (covered["delta"][m] or 0))
+            delta["like_rate"] = _like_rate(delta)
+            point = dict(point, gap_days=gap, delta=delta)
+        yield point
+
+
 def _cards(current, previous, cum):
-    totals = {m: sum(p["delta"][m] for p in current) for m in _COUNTERS}
-    prior = {m: sum(p["delta"][m] for p in previous) for m in _COUNTERS} if previous else {}
+    totals = {m: sum(p["delta"][m] or 0 for p in current) for m in _COUNTERS}
+    prior = {m: sum(p["delta"][m] or 0 for p in previous) for m in _COUNTERS} if previous else {}
     elapsed = sum(p["gap_days"] for p in current)
     latest = current[-1] if current else None
     stamp = {"latest_day": latest["day"] if latest else None,
@@ -293,6 +377,47 @@ def _cards(current, previous, cum):
         "change_pp": round(rate - prev_rate, 2) if rate is not None and prev_rate is not None else None,
     }
 
+    return cards
+
+
+def _period_rate(points, metric):
+    numerator = denominator = 0
+    for point in points:
+        delta = point["delta"]
+        pv = delta["reads"]
+        if pv is None:
+            continue
+        if metric == "ctr":
+            if delta.get("impressions") is not None:
+                numerator += pv * 100
+                denominator += delta["impressions"]
+        elif delta.get(metric) is not None:
+            numerator += pv * delta[metric]
+            denominator += pv
+    return round(numerator / denominator, 2) if denominator else None
+
+
+def _official_cards(current, previous):
+    cards = {}
+    for metric in _EXTRA:
+        valid = [p for p in current if p["delta"].get(metric) is not None]
+        latest = valid[-1] if valid else None
+        card = {"available": bool(valid), "latest_day": latest["day"] if latest else None}
+        value = latest["delta"][metric] if latest else None
+        if metric in ("impressions", "shares"):
+            total = sum(p["delta"][metric] for p in valid)
+            prior = [p["delta"][metric] for p in previous if p["delta"].get(metric) is not None]
+            prev = sum(prior) if prior else None
+            card.update(period_total=total, latest_delta=value, latest_gap_days=1 if valid else 0,
+                        daily_avg=round(total / len(valid), 1) if valid else 0.0,
+                        prev_total=prev, change_pct=_change(total, prev) if valid else None)
+        else:
+            rate = _period_rate(current, metric)
+            prev = _period_rate(previous, metric)
+            card.update(available=bool(valid) or rate is not None, period_rate=rate,
+                        latest_rate=value, prev_rate=prev,
+                        change_pp=round(rate - prev, 2) if rate is not None and prev is not None else None)
+        cards[metric] = card
     return cards
 
 
@@ -323,17 +448,19 @@ def _follower_card(followers, first, end, days, has_previous):
     }
 
 
-def get_history_report(window="30d", data_dir=None):
+def get_history_report(window="30d", data_dir=None, *, include_empty_cards=False):
     """按增量区间的结束日划分周期。跨缺口的增量完整保留，不插值。"""
     if window not in _WINDOWS:
         window = "30d"
     history = _history(data_dir)
-    first = next(iter(history.daily), None)
-    last = next(reversed(history.daily), None)
+    first = date.fromisoformat(history.points[0]["day"]) if history.points else None
+    last = date.fromisoformat(history.points[-1]["day"]) if history.points else None
     span = (last - first).days if last else 0
     days = _WINDOWS[window]
     start = first
-    current, previous = history.points[1:], []
+    official = history.official["available"]
+    current = list(_card_intervals(history.points)) if official else history.points[1:]
+    previous = []
     if last and days:
         start = max(first, last - timedelta(days=days - 1))
         cutoff = (last - timedelta(days=days)).isoformat()
@@ -341,21 +468,31 @@ def get_history_report(window="30d", data_dir=None):
         previous = [p for p in current if prev_cutoff < p["day"] <= cutoff]
         current = [p for p in current if p["day"] > cutoff]
 
-    # 仅一日时保留累计值供展示，基线不能参与求和或上周期比较。
+    # 融合时展示完整并集（包括仅有累计量的本地基线），基线不参与区间汇总。
+    visible = current or history.points[:1]
+    if official and start:
+        first_visible = start.isoformat()
+        visible = [p for p in history.points if p["day"] >= first_visible]
     # 调用方可能改动返回值，不能把缓存中可变的指标字典交给它。
     points = [dict(p, cum=p["cum"].copy(), delta=p["delta"].copy(),
-                   daily_rate=p["daily_rate"].copy()) for p in (current or history.points[:1])]
+                   daily_rate=p["daily_rate"].copy()) for p in visible]
     cum = points[-1]["cum"] if points else {}
     followers = {d: obs for d, obs in history.followers.items() if last and d <= last}
     cards = _cards(current, previous, cum)
     cards["followers"] = _follower_card(followers, first, last, days, bool(previous))
+    # 旧 Python 调用在完全空库时依赖原有八个键。HTTP 接口始终提供全套卡片。
+    if include_empty_cards or history.points or official:
+        cards.update(_official_cards(current, previous))
+    extra_meta = {}
+    if official:
+        extra_meta["official_days"] = sum(p["source"] == "official" for p in history.points)
     return {
         "window": window, "available": bool(points), "has_deltas": bool(current),
         "meta": {
             "first_date": first.isoformat() if first else None,
             "last_date": last.isoformat() if last else None,
-            "span_days": span, "snapshot_days": len(history.daily),
-            "missing_days": span + 1 - len(history.daily) if last else 0,
+            "span_days": span, "snapshot_days": len(history.points), **extra_meta,
+            "missing_days": span + 1 - len(history.points) if last else 0,
             "exceeds_zhihu_30d": span > 30,
             "window_start": start.isoformat() if start else None,
             "window_end": last.isoformat() if last else None,
@@ -366,5 +503,5 @@ def get_history_report(window="30d", data_dir=None):
             "follower_days": len(followers),
             "anomaly_points": sum(p["anomaly_count"] > 0 for p in history.points),
         },
-        "cards": cards, "points": points,
+        "cards": cards, "points": points, "official": deepcopy(history.official),
     }

@@ -33,14 +33,18 @@
   };
 
   const METRIC_SPECS = [
-    { key: "published", group: "works", label: "发布数",  unit: "篇", color: "#a78bfa", areaTop: "rgba(167,139,250,0.34)", areaBot: "rgba(167,139,250,0.01)" },
-    { key: "reads",     group: "works", label: "阅读数",  unit: "",   color: "#38bdf8", areaTop: "rgba(56,189,248,0.34)",  areaBot: "rgba(56,189,248,0.01)" },
-    { key: "like_rate", group: "works", label: "赞同率",  unit: "%",  color: "#34d399", areaTop: "rgba(52,211,153,0.32)",  areaBot: "rgba(52,211,153,0.01)", isRate: true },
-    { key: "followers", group: "works", label: "粉丝数",  unit: "人", color: "#f472b6", areaTop: "rgba(244,114,182,0.32)", areaBot: "rgba(244,114,182,0.01)", isFollower: true },
-    { key: "likes",     group: "inter", label: "赞同数",  unit: "",   color: "#fbbf24", areaTop: "rgba(251,191,36,0.32)",  areaBot: "rgba(251,191,36,0.01)" },
-    { key: "collects",  group: "inter", label: "收藏数",  unit: "",   color: "#2dd4bf", areaTop: "rgba(45,212,191,0.32)",  areaBot: "rgba(45,212,191,0.01)" },
-    { key: "comments",  group: "inter", label: "评论数",  unit: "",   color: "#818cf8", areaTop: "rgba(129,140,248,0.32)", areaBot: "rgba(129,140,248,0.01)" },
-    { key: "favors",    group: "inter", label: "喜欢数",  unit: "",   color: "#fb923c", areaTop: "rgba(251,146,60,0.32)",  areaBot: "rgba(251,146,60,0.01)" },
+    { key: "published",          group: "works", label: "发布数",     unit: "篇", color: "#a78bfa", areaTop: "rgba(167,139,250,0.34)", areaBot: "rgba(167,139,250,0.01)" },
+    { key: "impressions",        group: "works", label: "曝光量",     unit: "",   color: "#38bdf8", areaTop: "rgba(56,189,248,0.34)",  areaBot: "rgba(56,189,248,0.01)",  officialOnly: true },
+    { key: "reads",              group: "works", label: "阅读数",     unit: "",   color: "#60a5fa", areaTop: "rgba(96,165,250,0.34)",  areaBot: "rgba(96,165,250,0.01)" },
+    { key: "ctr",                group: "works", label: "点击率 CTR", unit: "%",  color: "#22d3ee", areaTop: "rgba(34,211,238,0.30)",  areaBot: "rgba(34,211,238,0.01)",  isRate: true, officialOnly: true },
+    { key: "read_finished_rate", group: "works", label: "完读率",     unit: "%",  color: "#818cf8", areaTop: "rgba(129,140,248,0.32)", areaBot: "rgba(129,140,248,0.01)", isRate: true, officialOnly: true },
+    { key: "followers",          group: "works", label: "粉丝数",     unit: "人", color: "#f472b6", areaTop: "rgba(244,114,182,0.32)", areaBot: "rgba(244,114,182,0.01)", isFollower: true },
+    { key: "likes",              group: "inter", label: "赞同数",     unit: "",   color: "#fbbf24", areaTop: "rgba(251,191,36,0.32)",  areaBot: "rgba(251,191,36,0.01)" },
+    { key: "like_rate",          group: "inter", label: "赞同率",     unit: "%",  color: "#34d399", areaTop: "rgba(52,211,153,0.32)",  areaBot: "rgba(52,211,153,0.01)",  isRate: true },
+    { key: "collects",           group: "inter", label: "收藏数",     unit: "",   color: "#2dd4bf", areaTop: "rgba(45,212,191,0.32)",  areaBot: "rgba(45,212,191,0.01)" },
+    { key: "comments",           group: "inter", label: "评论数",     unit: "",   color: "#c084fc", areaTop: "rgba(192,132,252,0.32)", areaBot: "rgba(192,132,252,0.01)" },
+    { key: "favors",             group: "inter", label: "喜欢数",     unit: "",   color: "#fb923c", areaTop: "rgba(251,146,60,0.32)",  areaBot: "rgba(251,146,60,0.01)" },
+    { key: "shares",             group: "inter", label: "分享数",     unit: "",   color: "#f43f5e", areaTop: "rgba(244,63,94,0.30)",   areaBot: "rgba(244,63,94,0.01)",   officialOnly: true },
   ];
 
   const WINDOW_LABELS = {
@@ -79,9 +83,11 @@
     metric: _readLS("aqDcMetric", "reads"),
     showMA: _readLS("aqDcShowMA", "1") !== "0",
     overlayRate: _readLS("aqDcOverlayRate", "0") === "1",
+    overlayFinish: _readLS("aqDcOverlayFinish", "0") === "1",
   };
   let histData = null;
   let histReqSeq = 0;
+  let officialSyncBusy = false;
 
   let dashView = _readLS("aqDashView", "stats") === "detail" ? "detail" : "stats";
   let detailLayout = _readLS("aqDashLayout", "table") === "cards" ? "cards" : "table";
@@ -216,9 +222,16 @@
     }
     const rateBtn = $("dcToggleRateOverlay");
     if (rateBtn) {
-      const canOverlay = histState.mode === "delta" && ["reads", "published", "likes"].includes(histState.metric);
+      const canOverlay = histState.mode === "delta" && ["impressions", "reads", "published", "likes"].includes(histState.metric);
       rateBtn.hidden = !canOverlay;
       rateBtn.classList.toggle("on", histState.overlayRate && canOverlay);
+    }
+    const finishBtn = $("dcToggleFinishOverlay");
+    if (finishBtn) {
+      const hasOfficial = !!(histData && histData.official && histData.official.available);
+      const canFinish = hasOfficial && histState.mode === "delta" && ["impressions", "reads", "published", "likes", "ctr"].includes(histState.metric);
+      finishBtn.hidden = !canFinish;
+      finishBtn.classList.toggle("on", histState.overlayFinish && canFinish);
     }
   }
 
@@ -236,6 +249,213 @@
     return '<span class="dc-pop ' + cls + '" title="较上一等长周期变化">' + arrow + esc(txt) + "</span>";
   }
 
+  function renderOfficialLevel(official) {
+    const pill = $("dcLevelPill");
+    if (!pill) return;
+    const lv = official && official.level;
+    if (!lv || lv.level == null) {
+      pill.hidden = true;
+      return;
+    }
+    const deltaTxt = lv.yesterday_updated_score > 0 ? (" · 昨日 +" + fmtExact(lv.yesterday_updated_score)) : "";
+    const ratioTxt = lv.ratio != null ? (" (" + lv.ratio + "%)") : "";
+    pill.hidden = false;
+    pill.innerHTML = "✦ Lv." + esc(lv.level) + " · 创作分 <b>" + fmtExact(lv.score) + "</b>"
+      + (lv.score_upper ? ("/" + fmtExact(lv.score_upper)) : "") + esc(ratioTxt + deltaTxt);
+    pill.title = "知乎官方创作等级与创作分";
+  }
+
+  function renderTodayLiveStrip(official) {
+    const strip = $("dcLiveStrip");
+    if (!strip) return;
+    const today = official && official.today;
+    const hp = (official && official.homepage_stats) || {};
+    if (!today) {
+      strip.hidden = true;
+      return;
+    }
+    const items = [];
+    if (today.show != null) items.push("<span>曝光 <b class=\"hot\">" + fmtCompact(today.show) + "</b></span>");
+    if (today.pv != null) items.push("<span>阅读 <b class=\"hot\">" + fmtCompact(today.pv) + "</b></span>");
+    if (today.click_rate != null) items.push("<span>CTR <b>" + Number(today.click_rate).toFixed(2) + "%</b></span>");
+    if (today.read_finished_rate != null) items.push("<span>完读 <b>" + Number(today.read_finished_rate).toFixed(2) + "%</b></span>");
+    if (today.upvote != null) items.push("<span>赞同 <b class=\"up\">+" + fmtCompact(today.upvote) + "</b></span>");
+    if (today.collect != null) items.push("<span>收藏 <b>+" + fmtCompact(today.collect) + "</b></span>");
+    if (today.comment != null) items.push("<span>评论 <b>+" + fmtCompact(today.comment) + "</b></span>");
+    if (today.share != null) items.push("<span>分享 <b>+" + fmtCompact(today.share) + "</b></span>");
+    if (hp.today_new_follower_count != null) {
+      items.push("<span>新粉 <b class=\"up\">+" + fmtCompact(hp.today_new_follower_count) + "</b></span>");
+    }
+    if (!items.length) {
+      strip.hidden = true;
+      return;
+    }
+    const syncAt = official.synced_at ? String(official.synced_at).slice(11, 16) : "";
+    strip.hidden = false;
+    strip.innerHTML =
+      '<span class="dc-live-tag"><i></i>今日盘中实时 (' + esc((today.day || "").slice(5)) + ")</span>"
+      + '<div class="dc-live-items">' + items.join("") + "</div>"
+      + '<span class="dc-live-time">' + (syncAt ? ("官方同步于 " + esc(syncAt) + " · 盘中数据不拉低上方完整日曲线") : "盘中实时观测") + "</span>";
+  }
+
+  function _normalizePortraitList(list) {
+    if (!Array.isArray(list) || !list.length) return [];
+    const maxV = Math.max(...list.map((x) => Number(x.value || 0)));
+    const scale = maxV > 0 && maxV <= 1.05 ? 100 : 1;
+    return list
+      .map((x) => ({
+        label: String(x.label || x.name || "其他"),
+        pct: Number((Number(x.value || 0) * scale).toFixed(1)),
+        real: x.real_value,
+      }))
+      .filter((x) => x.pct > 0 || (x.real != null && x.real > 0));
+  }
+
+  function renderPortraitCharts(official) {
+    const sec = $("dcPortraitSection");
+    if (!sec) return;
+    const portrait = official && official.portrait;
+    if (!portrait || typeof echarts === "undefined") {
+      sec.hidden = true;
+      return;
+    }
+    const sources = _normalizePortraitList(portrait.source).sort((a, b) => b.pct - a.pct).slice(0, 6);
+    const genders = _normalizePortraitList(portrait.gender).sort((a, b) => b.pct - a.pct);
+    const ageRank = (lbl) => {
+      if (/以下/.test(lbl)) return 10;
+      const m = lbl.match(/(\d+)/);
+      return m ? (parseInt(m[1], 10) + (/以上/.test(lbl) ? 50 : 20)) : 99;
+    };
+    const ages = _normalizePortraitList(portrait.age).sort((a, b) => ageRank(a.label) - ageRank(b.label));
+    if (!sources.length && !genders.length && !ages.length) {
+      sec.hidden = true;
+      return;
+    }
+    sec.hidden = false;
+
+    // 1) 流量来源横向条形图
+    const chSrc = ecInit("chartSource");
+    if (chSrc) {
+      chSrc.setOption({
+        ...ecBase(),
+        grid: { left: 82, right: 48, top: 8, bottom: 8 },
+        tooltip: {
+          ...ecBase().tooltip,
+          trigger: "axis",
+          axisPointer: { type: "shadow" },
+          formatter: (ps) => {
+            const it = ps && ps[0] ? sources[ps[0].dataIndex] : null;
+            if (!it) return "";
+            return "<b>" + esc(it.label) + "</b>：<b>" + it.pct.toFixed(1) + "%</b>"
+              + (it.real != null ? '<div style="font-size:11px;color:#93a3c0">累计访客 ' + fmtExact(it.real) + "</div>" : "");
+          },
+        },
+        xAxis: { type: "value", show: false, max: Math.max(...sources.map((x) => x.pct), 10) * 1.12 },
+        yAxis: {
+          type: "category", inverse: true, data: sources.map((x) => x.label),
+          axisLine: { show: false }, axisTick: { show: false },
+          axisLabel: { color: EC_TXT, fontSize: 11, width: 74, overflow: "truncate" },
+        },
+        series: [{
+          type: "bar", barMaxWidth: 14,
+          data: sources.map((x, idx) => ({
+            value: x.pct,
+            itemStyle: {
+              borderRadius: [0, 5, 5, 0],
+              color: idx === 0
+                ? { type: "linear", x: 0, y: 0, x2: 1, y2: 0, colorStops: [{ offset: 0, color: "#0284c7" }, { offset: 1, color: "#38bdf8" }] }
+                : { type: "linear", x: 0, y: 0, x2: 1, y2: 0, colorStops: [{ offset: 0, color: "#4f46e5" }, { offset: 1, color: "#818cf8" }] },
+            },
+          })),
+          label: { show: true, position: "right", color: EC_MUTED, fontSize: 10.5, formatter: (p) => Number(p.value).toFixed(1) + "%" },
+        }],
+      }, true);
+    }
+
+    // 2) 性别分布环形图
+    const chGen = ecInit("chartGender");
+    if (chGen) {
+      const topG = genders[0] || { label: "—", pct: 0 };
+      const gColor = (lbl) => lbl.includes("女") ? "#f472b6" : (lbl.includes("男") ? "#38bdf8" : "#818cf8");
+      chGen.setOption({
+        ...ecBase(),
+        tooltip: {
+          ...ecBase().tooltip,
+          formatter: (p) => {
+            const it = genders[p.dataIndex];
+            return "<b>" + esc(p.name) + "</b>：<b>" + Number(p.value).toFixed(1) + "%</b>"
+              + (it && it.real != null ? '<div style="font-size:11px;color:#93a3c0">读者数 ' + fmtExact(it.real) + "</div>" : "");
+          },
+        },
+        legend: {
+          orient: "vertical", right: 8, top: "middle", itemWidth: 9, itemHeight: 9,
+          textStyle: { color: EC_MUTED, fontSize: 11 },
+          formatter: (name) => {
+            const g = genders.find((x) => x.label === name);
+            return name + (g ? ("  " + g.pct.toFixed(1) + "%") : "");
+          },
+        },
+        series: [{
+          type: "pie", radius: ["52%", "76%"], center: ["34%", "50%"],
+          itemStyle: { borderColor: "#141c2c", borderWidth: 2, borderRadius: 4 },
+          label: {
+            show: true, position: "center",
+            formatter: () => "{big|" + topG.pct.toFixed(0) + "%}\n{sm|" + topG.label + "读者}",
+            rich: {
+              big: { fontSize: 18, fontWeight: 700, color: "#edf2fb", lineHeight: 22 },
+              sm: { fontSize: 10.5, color: EC_MUTED, lineHeight: 15 },
+            },
+          },
+          labelLine: { show: false },
+          data: genders.map((g) => ({ name: g.label, value: g.pct, itemStyle: { color: gColor(g.label) } })),
+        }],
+      }, true);
+    }
+
+    // 3) 年龄段柱状图
+    const chAge = ecInit("chartAge");
+    if (chAge) {
+      const peakAge = Math.max(...ages.map((x) => x.pct), 0);
+      chAge.setOption({
+        ...ecBase(),
+        grid: { left: 32, right: 12, top: 22, bottom: 26 },
+        tooltip: {
+          ...ecBase().tooltip,
+          trigger: "axis",
+          formatter: (ps) => {
+            const it = ps && ps[0] ? ages[ps[0].dataIndex] : null;
+            if (!it) return "";
+            return "<b>" + esc(it.label) + "</b>：<b>" + it.pct.toFixed(1) + "%</b>"
+              + (it.real != null ? '<div style="font-size:11px;color:#93a3c0">读者数 ' + fmtExact(it.real) + "</div>" : "");
+          },
+        },
+        xAxis: {
+          type: "category", data: ages.map((x) => x.label.replace("岁", "")),
+          axisLine: { lineStyle: { color: EC_BORDER } }, axisTick: { show: false },
+          axisLabel: { color: EC_MUTED, fontSize: 10, interval: 0 },
+        },
+        yAxis: {
+          type: "value", axisLabel: { color: EC_MUTED, fontSize: 10, formatter: "{value}%" },
+          splitLine: { lineStyle: { color: EC_SPLIT, type: "dashed" } },
+        },
+        series: [{
+          type: "bar", barMaxWidth: 26,
+          label: { show: true, position: "top", color: EC_MUTED, fontSize: 10, formatter: (p) => Number(p.value).toFixed(0) + "%" },
+          data: ages.map((x) => ({
+            value: x.pct,
+            itemStyle: {
+              borderRadius: [5, 5, 0, 0],
+              color: x.pct === peakAge
+                ? { type: "linear", x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: "#34d399" }, { offset: 1, color: "#0284c7" }] }
+                : { type: "linear", x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: "#818cf8" }, { offset: 1, color: "#4338ca" }] },
+            },
+          })),
+        }],
+      }, true);
+    }
+    resizeAllCharts();
+  }
+
   function renderDataCenter(d) {
     const badge = $("dcSpanBadge");
     const groupsEl = $("dcMetricGroups");
@@ -243,6 +463,12 @@
     const chartEl = $("chartHistoryTrend");
     const footEl = $("dcFootnote");
     if (!groupsEl) return;
+
+    const official = (d && d.official) || {};
+    const hasOfficial = !!official.available;
+    renderOfficialLevel(official);
+    renderTodayLiveStrip(official);
+    renderPortraitCharts(official);
 
     if (!d || !d.available) {
       if (badge) {
@@ -253,30 +479,49 @@
       if (chartEl) chartEl.hidden = true;
       if (emptyEl) {
         emptyEl.hidden = false;
-        emptyEl.innerHTML = "<span>📡 暂无多日本地历史快照</span>"
-          + '<span style="font-size:11.5px;opacity:.8">每日 23:00 自动刷新或手动刷新 2 天以上后，这里将自动呈现超越知乎 30 日上限的长期趋势曲线</span>';
+        emptyEl.innerHTML = "<span>📡 暂无多日历史快照</span>"
+          + '<span style="font-size:11.5px;opacity:.8">点击右上角「⚡ 同步官方概览」3 秒拉取近 180 天完整日度数据，或每日自动累积本地快照</span>';
       }
-      if (footEl) footEl.innerHTML = "<span>本地数据中心基于 data/feedback_archive 自动累积，不依赖知乎 30 日接口限制。</span>";
+      if (footEl) footEl.innerHTML = "<span>支持本地长期快照 + 知乎官方 180 天日度数据无缝融合，突破知乎 30 日展示限制。</span>";
+      if (window.AutoQuillShell) window.AutoQuillShell.updateDcBadge(0);
       return;
     }
 
     const meta = d.meta || {};
     const cards = d.cards || {};
+    if (window.AutoQuillShell) window.AutoQuillShell.updateDcBadge(meta.span_days || 0);
+
+    // 若当前选中的是官方专属指标，但官方数据不可用，自动回落到 reads
+    const curSpec = METRIC_SPECS.find((s) => s.key === histState.metric);
+    if (curSpec && curSpec.officialOnly && !hasOfficial) {
+      histState.metric = "reads";
+      _writeLS("aqDcMetric", "reads");
+    }
+
     if (badge) {
       const exceeds = !!meta.exceeds_zhihu_30d;
       badge.className = "dc-span-badge" + (exceeds ? " exceeds" : "");
+      const offDays = meta.official_days || official.official_days || 0;
+      const zeroGap = (meta.missing_days || 0) === 0 ? "零缺口" : "";
       badge.innerHTML = '<span class="live-dot"></span>'
-        + "本地监测 <b>" + fmtExact(meta.span_days || 0) + "</b> 天 · "
-        + fmtExact(meta.snapshot_days || 0) + " 个快照日"
+        + "持续监测 <b>" + fmtExact(meta.span_days || 0) + "</b> 天 · "
+        + (hasOfficial ? ("含官方 <b>" + fmtExact(offDays) + "</b> 天" + zeroGap) : (fmtExact(meta.snapshot_days || 0) + " 个快照日"))
         + (exceeds ? " · 已突破知乎 30 日上限" : "");
     }
 
     const renderGroup = (title, tip, groupKey) => {
-      const specs = METRIC_SPECS.filter((s) => s.group === groupKey);
+      const specs = METRIC_SPECS.filter((s) => {
+        if (hasOfficial) return s.group === groupKey;
+        // 兼容未同步官方数据时的经典 4+4 分组
+        if (s.officialOnly) return false;
+        if (s.key === "like_rate") return groupKey === "works";
+        return s.group === groupKey;
+      });
+      const colCls = specs.length === 6 ? " cols-6" : (specs.length === 5 ? " cols-5" : "");
       let html = '<div class="dc-group">'
         + '<div class="dc-group-head"><span class="dc-group-label">' + esc(title)
         + '</span><span class="dc-group-tip">' + esc(tip) + "</span></div>"
-        + '<div class="dc-card-row">';
+        + '<div class="dc-card-row' + colCls + '">';
       for (const spec of specs) {
         const c = cards[spec.key] || {};
         const sel = histState.metric === spec.key ? " sel" : "";
@@ -287,14 +532,18 @@
         let cumText = "";
 
         if (spec.isRate) {
-          const val = histState.mode === "cum" ? c.cum_rate : c.period_rate;
+          const val = (histState.mode === "cum" && c.cum_rate != null) ? c.cum_rate : c.period_rate;
           mainVal = val == null ? "—" : Number(val).toFixed(2) + '<span class="unit">%</span>';
-          popHTML = histState.mode === "delta" ? _popBadgeHTML(c.change_pp, true) : '<span class="dc-pop flat">累计</span>';
+          popHTML = histState.mode === "delta" ? _popBadgeHTML(c.change_pp, true) : '<span class="dc-pop flat">均值</span>';
           if (c.latest_rate != null) {
-            const cls = Number(c.latest_rate) >= 1.5 ? "pos" : (Number(c.latest_rate) > 0 ? "hot" : "");
+            const goodTh = spec.key === "ctr" ? 15 : (spec.key === "read_finished_rate" ? 20 : 1.5);
+            const cls = Number(c.latest_rate) >= goodTh ? "pos" : (Number(c.latest_rate) > 0 ? "hot" : "");
+            latestLabel = c.latest_day ? c.latest_day.slice(5) : latestLabel;
             latestValHTML = '<b class="' + cls + '">' + Number(c.latest_rate).toFixed(2) + "%</b>";
           }
-          cumText = c.cum_rate != null ? "全库 " + Number(c.cum_rate).toFixed(2) + "%" : "";
+          cumText = c.cum_rate != null
+            ? ("全库 " + Number(c.cum_rate).toFixed(2) + "%")
+            : (c.prev_rate != null ? ("上期 " + Number(c.prev_rate).toFixed(2) + "%") : "");
         } else if (spec.isFollower) {
           if (!c.available) {
             mainVal = "—";
@@ -319,11 +568,13 @@
             cumText = c.cum_latest != null ? "当前 " + fmtExact(c.cum_latest) : "";
           }
         } else {
-          const mainRaw = histState.mode === "cum" ? c.cum_latest : c.period_total;
+          const unavailable = !!spec.officialOnly && c.available === false;
+          const mainRaw = unavailable ? null : ((histState.mode === "cum" && c.cum_latest != null) ? c.cum_latest : c.period_total);
           mainVal = mainRaw == null ? "—" : fmtCompact(mainRaw) + (spec.unit ? '<span class="unit">' + esc(spec.unit) + "</span>" : "");
-          popHTML = histState.mode === "delta" ? _popBadgeHTML(c.change_pct, false) : '<span class="dc-pop flat">累计</span>';
+          popHTML = unavailable ? '<span class="dc-pop flat">—</span>'
+            : (histState.mode === "delta" ? _popBadgeHTML(c.change_pct, false) : '<span class="dc-pop flat">累计</span>');
           if (c.latest_delta != null) {
-            const cls = c.latest_delta > 0 ? (spec.key === "reads" || spec.key === "likes" ? "hot" : "pos") : "";
+            const cls = c.latest_delta > 0 ? (["reads", "likes", "impressions"].includes(spec.key) ? "hot" : "pos") : "";
             const gapTag = (c.latest_gap_days && c.latest_gap_days > 1) ? ("(" + c.latest_gap_days + "日)") : "";
             latestLabel = (c.latest_day ? c.latest_day.slice(5) : latestLabel) + gapTag;
             latestValHTML = '<b class="' + cls + '">' + fmtDeltaVal(c.latest_delta, false) + "</b>";
@@ -333,7 +584,7 @@
             ? (histState.mode === "cum"
               ? ("区间 +" + fmtCompact(c.period_total || 0))
               : (cumLabel + fmtCompact(c.cum_latest)))
-            : "";
+            : (c.daily_avg ? ("日均 " + fmtCompact(c.daily_avg)) : "");
         }
 
         html += '<button type="button" class="dc-mcard' + sel + '" data-metric="' + spec.key + '" style="--mc:' + spec.color + '">'
@@ -349,8 +600,8 @@
     };
 
     groupsEl.innerHTML =
-      renderGroup("作品与流量", "点击任意卡片切换下方趋势曲线", "works")
-      + renderGroup("互动表现", "逐篇高水位增量，不受单篇回落干扰", "inter");
+      renderGroup("作品与流量", hasOfficial ? "融合官方曝光 / CTR / 完读率 · 点击任意卡片切换趋势曲线" : "点击任意卡片切换下方趋势曲线", "works")
+      + renderGroup("互动与增长", hasOfficial ? "官方精准日增 + 本地逐篇高水位双源校验" : "逐篇高水位增量，不受单篇回落干扰", "inter");
 
     groupsEl.querySelectorAll(".dc-mcard").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -370,12 +621,15 @@
       const gapNote = winGaps > 0
         ? " · 当前窗口含 <b>" + winGaps + "</b> 处跨日合并点（空心点按日均展示，悬浮看区间实测总量）"
         : " · 当前窗口连续记录无缺口";
+      const offNote = hasOfficial
+        ? (" · 官方同步于 " + esc(String(official.synced_at || "").replace("T", " ").slice(0, 16)))
+        : " · 可点右上角「⚡ 同步官方概览」补全曝光/CTR/完读率与读者画像";
       const anomNote = meta.anomaly_points > 0
         ? " · 已过滤 <b>" + meta.anomaly_points + "</b> 处单篇指标异常回落"
         : "";
       footEl.innerHTML =
-        '<span>本地归档：<b>' + esc(spanTxt) + "</b>（共 " + fmtExact(meta.snapshot_days || 0) + " 个实测日" + gapNote + anomNote + "）</span>"
-        + "<span>突破知乎 30 日限制 · 所有点均为实测快照</span>";
+        '<span>归档跨度：<b>' + esc(spanTxt) + "</b>（共 " + fmtExact(meta.snapshot_days || 0) + " 个实测日" + gapNote + anomNote + offNote + "）</span>"
+        + "<span>突破知乎 30 日展示限制 · 本地永久留档</span>";
     }
   }
 
@@ -425,10 +679,20 @@
     }
 
     const days = pts.map((p) => p.day);
+    let runningSum = 0;
+    let hasRunning = false;
     const yValues = pts.map((p) => {
       if (histState.mode === "cum") {
-        const v = (p.cum || {})[spec.key];
-        return v == null ? null : Number(v);
+        const direct = (p.cum || {})[spec.key];
+        if (direct != null) return Number(direct);
+        const dv = (p.delta || {})[spec.key];
+        if (spec.isRate) return dv == null ? null : Number(dv);
+        if (dv != null) {
+          runningSum += Number(dv);
+          hasRunning = true;
+          return runningSum;
+        }
+        return hasRunning ? runningSum : null;
       }
       const src = p.daily_rate || p.delta || {};
       const v = src[spec.key];
@@ -482,9 +746,15 @@
       metaEl.innerHTML = parts.map((s) => "<span>" + s + "</span>").join("");
     }
 
+    const hasOfficial = !!(d && d.official && d.official.available);
     const canOverlayRate = histState.mode === "delta"
       && histState.overlayRate
-      && ["reads", "published", "likes"].includes(spec.key);
+      && ["impressions", "reads", "published", "likes"].includes(spec.key);
+    const canOverlayFinish = hasOfficial
+      && histState.mode === "delta"
+      && histState.overlayFinish
+      && ["impressions", "reads", "published", "likes", "ctr"].includes(spec.key);
+    const hasRightAxis = canOverlayRate || canOverlayFinish;
 
     const seriesData = pts.map((p, idx) => {
       const v = yValues[idx];
@@ -548,27 +818,45 @@
       },
     ];
 
-    if (canOverlayRate) {
+    if (hasRightAxis) {
+      const rightName = (canOverlayRate && canOverlayFinish) ? "比率(%)" : (canOverlayFinish ? "完读率" : "赞同率");
+      const rightColor = canOverlayFinish && !canOverlayRate ? "#a5b4fc" : "#6ee7b7";
       yAxes.push({
         type: "value",
-        name: "赞同率",
+        name: rightName,
         nameGap: 10,
-        nameTextStyle: { color: "#6ee7b7", fontSize: 10.5 },
-        axisLabel: { color: "#6ee7b7", fontSize: 10.5, formatter: "{value}%" },
+        nameTextStyle: { color: rightColor, fontSize: 10.5 },
+        axisLabel: { color: rightColor, fontSize: 10.5, formatter: "{value}%" },
         splitLine: { show: false },
       });
-      series.push({
-        name: "赞同率(%)",
-        type: "line",
-        yAxisIndex: 1,
-        smooth: 0.3,
-        connectNulls: true,
-        showSymbol: pts.length <= 20,
-        symbolSize: 4,
-        lineStyle: { width: 1.8, color: "#34d399", type: "solid" },
-        itemStyle: { color: "#34d399" },
-        data: pts.map((p) => (p.delta && p.delta.like_rate != null ? p.delta.like_rate : null)),
-      });
+      if (canOverlayRate) {
+        series.push({
+          name: "赞同率(%)",
+          type: "line",
+          yAxisIndex: 1,
+          smooth: 0.3,
+          connectNulls: true,
+          showSymbol: pts.length <= 20,
+          symbolSize: 4,
+          lineStyle: { width: 1.8, color: "#34d399", type: "solid" },
+          itemStyle: { color: "#34d399" },
+          data: pts.map((p) => (p.delta && p.delta.like_rate != null ? p.delta.like_rate : null)),
+        });
+      }
+      if (canOverlayFinish) {
+        series.push({
+          name: "完读率(%)",
+          type: "line",
+          yAxisIndex: 1,
+          smooth: 0.3,
+          connectNulls: true,
+          showSymbol: pts.length <= 20,
+          symbolSize: 4,
+          lineStyle: { width: 1.8, color: "#818cf8", type: "solid" },
+          itemStyle: { color: "#818cf8" },
+          data: pts.map((p) => (p.delta && p.delta.read_finished_rate != null ? p.delta.read_finished_rate : null)),
+        });
+      }
     }
 
     const needZoom = pts.length > 36;
@@ -579,8 +867,8 @@
       ...ecBase(),
       grid: {
         left: 50,
-        right: canOverlayRate ? 52 : 18,
-        top: canOverlayRate ? 32 : 22,
+        right: hasRightAxis ? 52 : 18,
+        top: hasRightAxis ? 32 : 22,
         bottom: needZoom ? 54 : 30,
       },
       tooltip: {
@@ -604,16 +892,23 @@
           const rateVal = (pt.daily_rate || {})[spec.key];
           const cumVal = (pt.cum || {})[spec.key];
           if (histState.mode === "cum") {
-            html += '<div><span style="color:' + spec.color + '">●</span> ' + esc(spec.label) + "累计：<b>"
-              + (spec.isRate ? fmtRate(cumVal, 2) : fmtExact(cumVal)) + "</b></div>";
+            const shownCum = cumVal != null ? cumVal : yValues[idx];
+            html += '<div><span style="color:' + spec.color + '">●</span> ' + esc(spec.label)
+              + (spec.isRate ? "：" : "累计：") + "<b>"
+              + (spec.isRate ? fmtRate(shownCum, 2) : fmtExact(shownCum)) + "</b></div>";
             if (rawDelta != null && !spec.isRate) {
               html += '<div style="color:#93a3c0;font-size:11px">当日增量：' + esc(fmtDeltaVal(rawDelta, false)) + "</div>";
             }
           } else {
             if (spec.isRate) {
-              html += '<div><span style="color:' + spec.color + '">●</span> 当期赞同率：<b>' + fmtRate(rawDelta, 2) + "</b></div>";
-              html += '<div style="color:#93a3c0;font-size:11px">新增赞同 ' + fmtExact((pt.delta || {}).likes)
-                + " / 新增阅读 " + fmtExact((pt.delta || {}).reads) + "</div>";
+              html += '<div><span style="color:' + spec.color + '">●</span> 当期' + esc(spec.label) + "：<b>" + fmtRate(rawDelta, 2) + "</b></div>";
+              if (spec.key === "like_rate") {
+                html += '<div style="color:#93a3c0;font-size:11px">新增赞同 ' + fmtExact((pt.delta || {}).likes)
+                  + " / 新增阅读 " + fmtExact((pt.delta || {}).reads) + "</div>";
+              } else if (spec.key === "ctr") {
+                html += '<div style="color:#93a3c0;font-size:11px">当日阅读 ' + fmtExact((pt.delta || {}).reads)
+                  + " / 当日曝光 " + fmtExact((pt.delta || {}).impressions) + "</div>";
+              }
             } else {
               html += '<div><span style="color:' + spec.color + '">●</span> '
                 + (pt.is_gap ? "折合日均：" : "当日新增：")
@@ -734,12 +1029,12 @@
     const el = $("dashSrcLine");
     if (!el) return;
     const gen = d.generated_at ? d.generated_at.replace("T", " ").slice(0, 16) : "无快照";
-    el.innerHTML = "快照文件：<b>" + esc(baseName(d.source_file)) + "</b><br>抓取时间：" + esc(gen);
+    el.innerHTML = "<span>快照文件：<b>" + esc(baseName(d.source_file)) + "</b> · 抓取时间：" + esc(gen) + "</span>";
     const feedback = d.feedback_refresh || {};
     const statusNames = { done: "完成", error: "失败", running: "进行中", stopped: "已停止", interrupted: "上次中断" };
     const rows = (feedback.history || []).slice(0, 7);
     if (rows.length) {
-      el.innerHTML += '<details style="margin-top:8px"><summary>最近反馈更新节点</summary>'
+      el.innerHTML += '<details><summary>最近反馈更新节点（' + rows.length + '）</summary>'
         + rows.map((node) => "<p>" + esc((node.observed_at || node.finished_at || node.started_at || "").replace("T", " ").slice(0, 16))
           + " · " + (node.source === "automation" ? "每日自动" : "手动") + " · "
           + esc(statusNames[node.status] || node.status)
@@ -830,7 +1125,7 @@
           + " 篇 · 总曝光 <b>" + fmtNum(funnel.sum_impressions || 0) + "</b></span>"
         : "";
       sum.innerHTML =
-        '<span><span class="k">统计口径</span>' + (dashState.genre ? ("题材「" + esc(dashState.genre) + "」+ ") : "") + "左侧筛选条件</span>"
+        '<span><span class="k">统计口径</span>' + (dashState.genre ? ("题材「" + esc(dashState.genre) + "」+ ") : "") + "当前筛选条件</span>"
         + '<span><span class="k">数据窗口</span><b>' + esc(dmin || "—") + " ~ " + esc(dmax || "—") + "</b></span>"
         + '<span><span class="k">快照总量</span><b>' + fmtNum(allTotal || st.total) + "</b> 篇，本次纳入 <b>" + fmtNum(st.total) + "</b> 篇</span>"
         + funnelTag;
@@ -1508,11 +1803,56 @@
     const detail = $("dashViewDetail");
     if (stats) stats.hidden = dashView !== "stats";
     if (detail) detail.hidden = dashView !== "detail";
-    ["dashCount", "dashSnap"].forEach((id) => {
-      const el = $(id);
-      if (el) el.hidden = dashView === "stats";
-    });
+    // 在概览与内容分析之间无缝复用顶部共享筛选条
+    const dock = $("dashFilterDock");
+    if (dock) {
+      if (dashView === "detail") {
+        const slot = $("dashDetailFilterSlot");
+        if (slot && dock.parentNode !== slot) slot.appendChild(dock);
+      } else {
+        const summary = $("dashSummary");
+        if (summary && summary.parentNode && dock.parentNode !== summary.parentNode) {
+          summary.parentNode.insertBefore(dock, summary);
+        }
+      }
+    }
+    if (window.AutoQuillShell && typeof currentLeftMode !== "undefined" && currentLeftMode === "dashboard") {
+      window.AutoQuillShell.syncNavUI("dashboard");
+    }
     resizeAllCharts();
+  }
+
+  async function syncOfficialAnalytics() {
+    if (officialSyncBusy) return;
+    const btn = $("btnDashSyncOfficial");
+    officialSyncBusy = true;
+    const orig = btn ? btn.textContent : "";
+    if (btn) { btn.disabled = true; btn.textContent = "⚡ 同步中…"; }
+    showDashStatus('<span class="spin"></span>正在同步知乎官方 180 天日度数据、今日盘中与读者画像…', "refreshing");
+    try {
+      const r = await fetch("/api/dashboard/sync-official", { method: "POST" });
+      const d = await r.json().catch(() => ({}));
+      if (d.ok) {
+        const msg = "官方数据已同步 · 共覆盖 " + (d.official_days || 0) + " 天"
+          + (d.today && d.today.pv != null ? (" · 今日阅读 " + fmtCompact(d.today.pv)) : "");
+        showDashStatus(esc(msg), "ok", 7000);
+        if (window.AutoQuillShell) window.AutoQuillShell.showToast("✓ " + msg, "ok");
+        await loadHistory(histState.window);
+      } else if (d.need_login) {
+        const errText = "知乎登录已失效：请打开左下角「系统设置 → 知乎与浏览器」重新登录知乎后再同步";
+        showDashStatus(esc(errText), "err", 14000);
+        if (window.AutoQuillShell) window.AutoQuillShell.showToast(errText, "err", 6000);
+      } else {
+        const msg = d.message || "官方数据同步未完成";
+        showDashStatus(esc(msg), d.status === "busy" ? "" : "err", 7000);
+        if (window.AutoQuillShell) window.AutoQuillShell.showToast(msg, "err", 4500);
+      }
+    } catch (e) {
+      showDashStatus("官方数据同步请求失败：" + esc(e.message), "err", 7000);
+    } finally {
+      officialSyncBusy = false;
+      if (btn) { btn.disabled = false; btn.textContent = orig || "⚡ 同步官方概览"; }
+    }
   }
 
   async function refreshDashboard() {
@@ -1525,7 +1865,7 @@
       const d = await r.json();
       if (!d.ok) {
         setRefreshBar(null, d.message || "刷新未启动");
-        showDashStatus(d.message || "刷新未启动", "err", 6000);
+        showDashStatus(esc(d.message || "刷新未启动"), "err", 6000);
         return;
       }
       if (dashPollTimer) clearInterval(dashPollTimer);
@@ -1775,6 +2115,22 @@
       syncDcControls();
       renderHistoryTrendChart(histData);
     });
+    const finishBtn = $("dcToggleFinishOverlay");
+    if (finishBtn) finishBtn.addEventListener("click", () => {
+      histState.overlayFinish = !histState.overlayFinish;
+      _writeLS("aqDcOverlayFinish", histState.overlayFinish ? "1" : "0");
+      syncDcControls();
+      renderHistoryTrendChart(histData);
+    });
+    const syncBtn = $("btnDashSyncOfficial");
+    if (syncBtn) syncBtn.addEventListener("click", syncOfficialAnalytics);
+    const advBtn = $("btnDashAdvToggle");
+    if (advBtn) advBtn.addEventListener("click", () => {
+      const panel = $("dashAdvPanel");
+      if (!panel) return;
+      panel.hidden = !panel.hidden;
+      advBtn.classList.toggle("cyan", !panel.hidden);
+    });
 
     // 2) Top 榜切换
     document.querySelectorAll("#topModeTabs .stat-mini-btn").forEach((b) => {
@@ -1899,7 +2255,9 @@
     init,
     load: (keepPage) => loadDashboard(keepPage, true),
     loadHistory,
+    syncOfficial: syncOfficialAnalytics,
     applyView: applyDashView,
+    getView: () => dashView,
     refresh: refreshDashboard,
     reset: resetDashboard,
     openClearModal,

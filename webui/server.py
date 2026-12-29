@@ -35,6 +35,7 @@ from core import paths
 
 OUTPUT_DIR = Path(paths.data("output"))
 INDEX_HTML = Path(__file__).resolve().parent / "static" / "index.html"
+_STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
 
 HOST = "127.0.0.1"
 from core.ports import WEB_PORT
@@ -195,6 +196,28 @@ def _static_dashboard_js():
     return FileResponse(str(p), media_type="application/javascript",
                         headers={"Cache-Control": "no-store"})
 
+
+@app.get("/v7/{asset_path:path}")
+def _static_v7(asset_path: str):
+    """V7 模块化静态资源，限定在 static/v7 目录内并禁用缓存。"""
+    if (asset_path.startswith("/") or "\\" in asset_path or ":" in asset_path
+            or ".." in asset_path.split("/")):
+        raise HTTPException(404, "资源未找到")
+    try:
+        v7_root = _STATIC_DIR / "v7"
+        target = (v7_root / asset_path).resolve()
+        if not target.is_relative_to(v7_root) or not target.is_file():
+            raise HTTPException(404, "资源未找到")
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(404, "资源未找到") from None
+    media = {
+        ".css": "text/css; charset=utf-8",
+        ".js": "application/javascript; charset=utf-8",
+        ".svg": "image/svg+xml",
+        ".png": "image/png",
+    }.get(target.suffix.lower())
+    return FileResponse(str(target), media_type=media,
+                        headers={"Cache-Control": "no-store"})
 
 
 # —— P0 拆分：业务路由按域装配（实现见各 api_*.py / run_manager.py）

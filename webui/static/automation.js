@@ -14,6 +14,8 @@ let autoTimer = null;
 let autoSaveTimer = null;
 let autoRouteRange = "today";   // "today" | "window"（4 秒轮询期间保持用户所选视角）
 let autoRouteRecentOpen = false;
+let autoRouteEventsOpen = null; // null = 自动（≤4 项展开，否则折叠）
+let autoHistFilter = "all";     // "all" | "done" | "issue"
 
 /* ── 表单编辑保护（2026-09-25 修：用户实测「每日 N 篇」改几遍都弹回旧值）────
    事故链：面板每 4 秒轮询一次状态并**整块重建**配置表单（box.innerHTML=…），
@@ -172,8 +174,10 @@ function renderAutoProgressFact() {
   el.textContent = text;
 }
 
-function startAutoPoll() {  loadAutomation();
-  if (!autoTimer) autoTimer = setInterval(loadAutomation, 4000);
+function startAutoPoll() {
+  if (autoTimer) return;
+  loadAutomation();
+  autoTimer = setInterval(loadAutomation, 4000);
 }
 
 function stopAutoPoll() {
@@ -220,6 +224,9 @@ function renderAutoState() {
     });
     if (cooling.length) hint.textContent += " · " + cooling.join("；") + "，到期自动重试";
   }
+  if (typeof window !== "undefined" && window.AutoQuillShell) {
+    window.AutoQuillShell.updateGlobalAutoSummary(st);
+  }
 }
 
 function renderAutoProgress() {
@@ -260,17 +267,14 @@ function renderAutoProgress() {
   });
   const next = (s.next_job || {});
   const nextLabel = next.type ? ((per[next.type] || {}).label || next.type) : "";
+  const winTag = s.in_window
+    ? ("时段 " + esc(s.window_label || "-") + " 内")
+    : ("时段外待机 · 反馈按点独立采集");
   html += "<div class=\"auto-pcard\"><div class=\"l\">下一次执行</div>"
     + "<div class=\"v\">" + esc(autoClock(next.planned_at)) + "</div>"
     + "<div class=\"d\">" + (next.type
-        ? esc(nextLabel) + " · " + esc(autoCountdown(next.planned_at, st.now))
-        : "今天没有待执行任务") + "</div></div>";
-  html += "<div class=\"auto-pcard\"><div class=\"l\">运行时段</div>"
-    + "<div class=\"v\">" + esc(s.window_label || "-") + "</div>"
-    + "<div class=\"d\">" + (s.in_window
-      ? "当前在写作时段内"
-      : "写作时段外不派活；反馈任务仍按固定时间独立采集，程序未运行不会回填过去观测")
-    + "</div></div>";
+        ? esc(nextLabel) + " · " + esc(autoCountdown(next.planned_at, st.now)) + " · " + winTag
+        : "今天没有待执行任务 · " + winTag) + "</div></div>";
   box.innerHTML = html;
 }
 
@@ -367,9 +371,12 @@ function renderAutoRouteStats() {
     html += "<div class=\"ar-empty\">" + (isWin ? "近 " + winDays + " 天" : "今天")
       + "暂无路由、发信或登录记录（自动化或手动任务运行后实时累计）</div>";
   } else {
-    html += "<div class=\"ar-table-wrap\"><table class=\"ar-table\"><thead><tr>"
-      + "<th>事件来源</th><th>网页路由</th><th>API 路由</th>"
-      + "<th>网页发消息</th><th>登录检测</th><th>触发登录</th><th>异常拦截</th>"
+    const showTbl = autoRouteEventsOpen === null ? (events.length <= 3) : autoRouteEventsOpen;
+    html += "<details class=\"ar-recent ar-events-det\"" + (showTbl ? " open" : "") + ">"
+      + "<summary>事件来源明细（" + events.length + " 项）</summary>"
+      + "<div class=\"ar-table-wrap\"><table class=\"ar-table\"><thead><tr>"
+      + "<th>事件来源</th><th>网页</th><th>API</th>"
+      + "<th>发消息</th><th>检测</th><th>登录</th><th>拦截</th>"
       + "</tr></thead><tbody>";
     events.forEach(function (ev) {
       const grp = AR_GROUP_TAG[ev.group] || AR_GROUP_TAG.other;
@@ -389,11 +396,11 @@ function renderAutoRouteStats() {
         + (evAlerts ? ("失效" + (ev.login_required || 0) + "/限" + (ev.rate_limited || 0)) : "0")
         + "</td></tr>";
     });
-    html += "</tbody></table></div>";
+    html += "</tbody></table></div></details>";
   }
 
   if (recent.length) {
-    html += "<details class=\"ar-recent\"" + (autoRouteRecentOpen ? " open" : "") + ">"
+    html += "<details class=\"ar-recent ar-trace-det\"" + (autoRouteRecentOpen ? " open" : "") + ">"
       + "<summary>今日最近轨迹（" + recent.length + " 条）</summary><div class=\"ar-rec-list\">";
     recent.slice(0, 10).forEach(function (item) {
       html += "<div class=\"ar-rec-row\">"
@@ -414,7 +421,13 @@ function renderAutoRouteStats() {
       renderAutoRouteStats();
     });
   });
-  const det = box.querySelector(".ar-recent");
+  const evDet = box.querySelector(".ar-events-det");
+  if (evDet) {
+    evDet.addEventListener("toggle", function () {
+      autoRouteEventsOpen = evDet.open;
+    });
+  }
+  const det = box.querySelector(".ar-trace-det");
   if (det) {
     det.addEventListener("toggle", function () {
       autoRouteRecentOpen = det.open;
@@ -449,7 +462,7 @@ function renderAutoTimeline() {
       ? (m.enabled ? (m.done + "/" + m.cap + " " + m.unit) : "未启用")
       : "待接入（预留）";
     html += "<div class=\"tl-lane\"><div class=\"tl-lane-label" + off + "\">"
-      + esc(m.label) + "<span class=\"cap\">" + capText + "</span></div>";
+      + esc(m.label) + "<span class=\"cap\">" + esc(capText) + "</span></div>";
     html += "<div class=\"tl-track\">";
     html += "<div class=\"tl-window\" style=\"left:" + (wStart / 1440 * 100)
       + "%;width:" + ((wEnd - wStart) / 1440 * 100) + "%\"></div>";
@@ -458,10 +471,13 @@ function renderAutoTimeline() {
       const mMin = autoMinutes(j.planned_at);
       if (mMin < 0) return;
       const left = Math.max(0, Math.min(99.4, mMin / 1440 * 100));
+      const safeSt = AUTO_STATUS_TEXT[j.status] ? j.status : "planned";
       const title = (AUTO_STATUS_TEXT[j.status] || j.status) + " · " + autoClock(j.planned_at)
         + (j.note ? " · " + j.note : "");
-      html += "<div class=\"tl-block " + j.status + "\" data-key=\"" + esc(j.key)
-        + "\" style=\"left:" + left + "%\" title=\"" + esc(title) + "\"></div>";
+      const pairKey = j.paired_write_key || "";
+      html += "<div class=\"tl-block " + safeSt + "\" data-key=\"" + esc(j.key)
+        + "\"" + (pairKey ? " data-pair=\"" + esc(pairKey) + "\"" : "")
+        + " style=\"left:" + left + "%\" title=\"" + esc(title) + "\"></div>";
     });
     if (nowMin >= 0) {
       html += "<div class=\"tl-now\" style=\"left:" + (nowMin / 1440 * 100) + "%\"></div>";
@@ -475,8 +491,22 @@ function renderAutoTimeline() {
   });
   html += "<span style=\"margin-left:auto\">竖线 = 现在 · 淡紫底 = 运行时段</span></div>";
   box.innerHTML = html;
-  box.querySelectorAll(".tl-block").forEach(function (el) {
+  const blocks = box.querySelectorAll(".tl-block");
+  blocks.forEach(function (el) {
     el.addEventListener("click", function () { showAutoJob(el.dataset.key); });
+    el.addEventListener("mouseenter", function () {
+      const k = el.dataset.key, p = el.dataset.pair;
+      blocks.forEach(function (other) {
+        const match = (p && other.dataset.key === p) || (k && other.dataset.pair === k);
+        if (match) {
+          el.classList.add("pair-hi");
+          other.classList.add("pair-hi");
+        }
+      });
+    });
+    el.addEventListener("mouseleave", function () {
+      blocks.forEach(function (other) { other.classList.remove("pair-hi"); });
+    });
   });
 }
 
@@ -675,9 +705,17 @@ function renderAutoHistory() {
   const box = $("autoHistoryList");
   if (!box) return;
   const st = autoData || {};
-  const rows = (st.ledger || []).filter(function (r) { return r.status !== "running"; });
+  const allRows = (st.ledger || []).filter(function (r) { return r.status !== "running"; });
+  const rows = allRows.filter(function (r) {
+    if (autoHistFilter === "done") return r.status === "done";
+    if (autoHistFilter === "issue") return r.status !== "done";
+    return true;
+  });
   if (!rows.length) {
-    box.innerHTML = "<div class=\"empty-note\">今天还没有执行记录</div>";
+    const tip = !allRows.length
+      ? "今天还没有执行记录"
+      : (autoHistFilter === "issue" ? "今天没有异常或跳过的执行记录" : "当前筛选下暂无执行记录");
+    box.innerHTML = "<div class=\"empty-note\">" + tip + "</div>";
     return;
   }
   const per = ((st.summary || {}).per_type || {});
@@ -944,6 +982,18 @@ function initAutomationPanel() {
     autoPost("/api/automation/run-now", { type: "publish_drafts", dry_run: true });
   });
   $("autoRefreshBtn").addEventListener("click", loadAutomation);
+  const hf = $("autoHistFilters");
+  if (hf) {
+    hf.querySelectorAll(".chip-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        autoHistFilter = btn.dataset.hfilter || "all";
+        hf.querySelectorAll(".chip-btn").forEach(function (b) {
+          b.classList.toggle("sel", b === btn);
+        });
+        renderAutoHistory();
+      });
+    });
+  }
   AUTO_PLAN_INPUT_IDS.forEach(function (id) {
     const el = $(id);
     if (!el) return;
@@ -955,7 +1005,7 @@ function initAutomationPanel() {
 
 /* ---- 接入左侧模式切换：注册「自动化」模式 + 进出时启停轮询 ---- */
 (function registerAutomationMode() {
-  if (typeof LEFT_MODES !== "undefined") {
+  if (typeof LEFT_MODES !== "undefined" && !LEFT_MODES.some(function (m) { return m.id === "automation"; })) {
     LEFT_MODES.push({
       id: "automation",
       name: "自动化",
@@ -965,12 +1015,13 @@ function initAutomationPanel() {
   const baseApply = applyLeftMode;
   applyLeftMode = function (id) {
     baseApply(id);
-    document.body.classList.toggle("auto-mode", id === "automation");
+    if (typeof document !== "undefined" && document.body && document.body.classList) {
+      document.body.classList.toggle("auto-mode", id === "automation");
+    }
     if (id === "automation") startAutoPoll(); else stopAutoPoll();
   };
   initAutomationPanel();
   if (typeof renderLeftMode === "function") {
     renderLeftMode();
-    applyLeftMode(currentLeftMode);
   }
 })();

@@ -102,7 +102,8 @@ class EvolutionUITest(unittest.TestCase):
                     page.on("pageerror", lambda error: errors.append(str(error)))
                     page.route("**/*", route_request)
                     page.goto("http://127.0.0.1:8787/", wait_until="networkidle")
-                    page.select_option("#leftModeSel", "evolution")
+                    page.click('.v7-nav-item[data-nav="datacenter"]')
+                    page.click('.v7-subtab[data-sub="evolution"]')
                     page.wait_for_selector("#evoArticles tbody tr")
                     self.assertEqual(page.locator("#evoArticles tbody tr").count(), 6)
                     self.assertGreater(page.locator("#evoNodeList .evo-time-item").count(), 0)
@@ -174,7 +175,7 @@ class EvolutionUITest(unittest.TestCase):
                         page.wait_for_function("document.getElementById('evoWindowNote').textContent.includes('第 30～33')")
                         page.click('[data-evo-view="release"]')
                         page.click('[data-evo-node="v0.1.1"]')
-                        page.locator(".left-col").evaluate("element => element.scrollTop = 0")
+                        page.locator("#v7Canvas").evaluate("element => element.scrollTop = 0")
                         page.locator("#evoStatus").evaluate("element => element.textContent = '界面测试示例：版本、文章与互动均为合成数据。 ' + element.textContent")
                         page.screenshot(path=screenshot, full_page=True)
                     page.set_viewport_size({"width": 620, "height": 900})
@@ -185,6 +186,7 @@ class EvolutionUITest(unittest.TestCase):
                         page.screenshot(path=str(Path(screenshot).with_name(Path(screenshot).stem + "-narrow.png")), full_page=True)
                     with patch('config._save_webui_state') as save_state, patch.object(story_settings, 'STORY_EDITOR_ENABLE', True):
                         page.click('#btnSetup')
+                        page.click('.settings-tab-btn[data-stab="strategy"]')
                         page.wait_for_selector('#tun_STORY_EDITOR_ENABLE')
                         page.wait_for_function("document.getElementById('tun_STORY_EDITOR_ENABLE').value === '1'")
                         with page.expect_response(lambda r: r.url.endswith('/api/config') and r.request.method == 'POST') as response:

@@ -13,6 +13,9 @@ from webui.browser_tasks import (
 
 log = logging.getLogger(__name__)
 
+# 官方知乎数据同步是短任务，但仍需防止同一进程内并发触发两个浏览器。
+_OFFICIAL_SYNC_LOCK = threading.Lock()
+
 
 class _AidListSpec(BaseModel):
     aids: list[str]
@@ -63,7 +66,35 @@ def register_dashboard(app):
     def api_dashboard_history(window: str = "30d"):
         """按北京时间汇总本地历史观测，不触发抓取。"""
         from webui import dashboard_analytics
-        return dashboard_analytics.get_history_report(window=window)
+        return dashboard_analytics.get_history_report(window=window, include_empty_cards=True)
+
+    @app.post("/api/dashboard/sync-official")
+    def api_dashboard_sync_official():
+        """同步知乎官方创作中心日度分析数据。同步期间不占用既有刷新状态。"""
+        from applications.zhihu_story.browser_adapter import LOGIN_EXPIRED_MSG, ZhihuLoginRequired
+        from webui import zhihu_analytics
+
+        busy = browser_busy()
+        if busy:
+            return {"ok": False, "status": "busy",
+                    "message": "「" + busy[0] + "」任务进行中，请稍后同步"}
+        if not _OFFICIAL_SYNC_LOCK.acquire(blocking=False):
+            return {"ok": False, "status": "busy", "message": "官方数据同步进行中，请稍后再试"}
+        try:
+            try:
+                result = zhihu_analytics.sync_official_analytics()
+            except ZhihuLoginRequired:
+                result = {"ok": False, "need_login": True, "message": LOGIN_EXPIRED_MSG}
+            except Exception as exc:
+                log.warning("官方统计同步未完成 (%s)", type(exc).__name__)
+                return {"ok": False, "message": "官方数据同步失败，请稍后重试"}
+            if result.get("need_login"):
+                mark_zhihu_login_stale(result.get("message") or "请重新登录知乎")
+            elif result.get("ok"):
+                clear_zhihu_login_stale()
+            return result
+        finally:
+            _OFFICIAL_SYNC_LOCK.release()
 
     @app.post("/api/dashboard/refresh")
     def api_dashboard_refresh():

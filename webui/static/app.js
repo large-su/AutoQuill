@@ -43,6 +43,8 @@ function setState(state, message, guide) {
   if (message && state !== "running") $("statusText").textContent = STATE_TEXT[state] || state;
   $("btnRun").disabled = (state === "running" || state === "stopping");
   $("btnStop").disabled = !(state === "running" || state === "stopping");
+  const logBtn = $("btnLogDrawerToggle");
+  if (logBtn) logBtn.classList.toggle("running", state === "running");
   if (state !== "running") {
     stopTaskTimer();
     $("progressWrap").classList.remove("show");
@@ -1207,21 +1209,26 @@ function stopTaskTimer() {
 /* ---------- 左列模式切换（扩展点：新增模式 = 加一项 + 对应 pane 容器） ---------- */
 
 const LEFT_MODES = [
+  { id: "automation", name: "自动化",
+    desc: "24 小时时间轴：到点自动发布草稿 / 全链路撰写（无人化，可随时暂停）" },
+  { id: "dashboard", name: "已发布内容看板",
+    desc: "管理已发布内容：账号概览、内容分析、官方数据融合" },
+  { id: "evolution", name: "演进记录",
+    desc: "查看近期改动、写作方案与公开作品的反馈" },
+  { id: "relay", name: "人工接力",
+    desc: "0 大模型一键备料（精准标签选题 + Prompt）→ 复制给 Gemini 创作 → 贴回自动排版存草稿" },
+  { id: "drafts", name: "草稿箱素材",
+    desc: "预览/筛选/批量删除知乎草稿（不含发布）" },
   { id: "workspace", name: "工作台",
     desc: "故事生成主流程：选题、提取、生成、批量运行" },
   { id: "distill", name: "作者蒸馏",
     desc: "扩展模块：采集作者样本 → 提炼文风签名" },
-  { id: "dashboard", name: "已发布内容看板",
-    desc: "管理已发布内容：查看、刷新、筛选、搜索" },
-  { id: "evolution", name: "演进记录",
-    desc: "查看近期改动、写作方案与公开作品的反馈" },
-  { id: "drafts", name: "草稿箱素材",
-    desc: "预览/筛选/批量删除知乎草稿（不含发布）" },
 ];
-let currentLeftMode = "workspace";
+let currentLeftMode = "automation";
 
 function renderLeftMode() {
   const sel = $("leftModeSel");
+  if (!sel) return;
   sel.innerHTML = "";
   LEFT_MODES.forEach((m) => {
     const opt = document.createElement("option");
@@ -1235,14 +1242,18 @@ function renderLeftMode() {
 
 function applyLeftMode(id) {
   currentLeftMode = id;
+  const sel = $("leftModeSel");
+  if (sel && sel.value !== id) sel.value = id;
   const mode = LEFT_MODES.find((m) => m.id === id);
-  $("leftModeDesc").textContent = mode ? mode.desc : "";
+  const desc = $("leftModeDesc");
+  if (desc) desc.textContent = mode ? mode.desc : "";
   document.querySelectorAll(".mode-pane").forEach((p) => {
     p.hidden = p.id !== "pane-" + id;
   });
   document.body.classList.toggle("dash-mode", id === "dashboard");
   document.body.classList.toggle("drafts-mode", id === "drafts");
   document.body.classList.toggle("evolution-mode", id === "evolution");
+  if (window.AutoQuillShell) window.AutoQuillShell.syncNavUI(id);
   if (id === "dashboard") loadDashboard();
   if (id === "drafts") loadDrafts();
   if (id === "evolution" && window.AutoQuillEvolution) window.AutoQuillEvolution.load();
@@ -1391,8 +1402,10 @@ function renderDraftHeader(d) {
 }
 
 function renderDraftSrc(d) {
+  const el = $("draftSrcLine");
+  if (!el) return;
   const gen = d.generated_at ? d.generated_at.replace("T", " ").slice(0, 16) : "无快照";
-  $("draftSrcLine").innerHTML = "快照文件：<b>" + esc(baseName(d.source_file)) + "</b><br>抓取时间：" + esc(gen);
+  el.innerHTML = "快照：<b>" + esc(baseName(d.source_file)) + "</b> · " + esc(gen);
 }
 
 function dtkpi(label, value, sub) {
@@ -1540,7 +1553,7 @@ async function refreshDrafts() {
     const d = await r.json();
     if (!d.ok) {
       setDrfBar(null, d.message || "刷新未启动");
-      showDraftStatus(d.message || "刷新未启动", "err", 6000);
+      showDraftStatus(esc(d.message || "刷新未启动"), "err", 6000);
       return;
     }
     if (draftPollTimer) clearInterval(draftPollTimer);
@@ -1612,7 +1625,7 @@ async function draftsDeleteSelected() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ qids }) });
     const d = await r.json();
-    if (!d.ok) { showDraftStatus(d.message || "删除未启动", "err", 8000); return; }
+    if (!d.ok) { showDraftStatus(esc(d.message || "删除未启动"), "err", 8000); return; }
     showDraftStatus('<span class="spin"></span>删除中…', "refreshing");
     if (draftPollTimer) clearInterval(draftPollTimer);
     draftPollTimer = setInterval(async () => {
@@ -1623,7 +1636,7 @@ async function draftsDeleteSelected() {
           showDraftStatus('<span class="spin"></span>' + esc(s.progress || "删除中…"), "refreshing");
         } else if (s.status === "done") {
           clearInterval(draftPollTimer); draftPollTimer = null;
-          showDraftStatus(s.progress || ("已删除 " + (s.deleted || 0) + " 个"), "ok", 8000);
+          showDraftStatus(esc(s.progress || ("已删除 " + (s.deleted || 0) + " 个")), "ok", 8000);
           draftSel.clear();
           loadDrafts();
         } else if (s.status === "error") {
@@ -1686,6 +1699,7 @@ function runProfileMode(mode, author) {
       });
     }
     connectSSE();
+    if (window.AutoQuillShell) window.AutoQuillShell.setLogDrawer(true);
     return null;
   }).catch((e) => addLog("无法连接服务：" + e, "error"));
 }
@@ -1736,6 +1750,7 @@ function runCollect() {
       });
     }
     connectSSE();
+    if (window.AutoQuillShell) window.AutoQuillShell.setLogDrawer(true);
     return null;
   }).catch((e) => addLog("无法连接服务：" + e, "error"))
     .finally(() => {
@@ -2160,11 +2175,17 @@ function openSettingsPanel() {
   hideSetupWizard();
   settingsPanelOpen = true;
   $("settingsMask").classList.add("show");
+  if (window.AutoQuillShell) window.AutoQuillShell.selectSettingsTab("model");
   loadConfig(); loadMode(); loadBrowserMode();
   loadAuthors(); loadQuestionSource();
   loadLauncherSettings();
   refreshZhihuLoginState();
 }
+
+window.closeSettingsPanel = () => {
+  settingsPanelOpen = false;
+  $("settingsMask").classList.remove("show");
+};
 
 $("btnSetup").addEventListener("click", openSettingsPanel);
 $("btnOpenSettingsModels").addEventListener("click", openSettingsPanel);
@@ -2614,6 +2635,7 @@ async function run() {
       return;
     }
     connectSSE();
+    if (window.AutoQuillShell) window.AutoQuillShell.setLogDrawer(true);
   } catch (e) {
     addLog("无法连接服务：" + e, "error");
   }
@@ -2659,8 +2681,8 @@ $("modalMask").addEventListener("click", (e) => {
   // 已发布内容看板（事件绑定由 dashboard.js 负责）
   if (window.AutoQuillDashboard) window.AutoQuillDashboard.init();
   // 草稿箱素材
-  $("btnDraftsRefresh").addEventListener("click", refreshDrafts);
-  $("btnDraftsRefresh2").addEventListener("click", refreshDrafts);
+  $("btnDraftsRefresh") && $("btnDraftsRefresh").addEventListener("click", refreshDrafts);
+  $("btnDraftsRefresh2") && $("btnDraftsRefresh2").addEventListener("click", refreshDrafts);
   $("btnDraftsApply").addEventListener("click", () => {
     if (draftDebounce) clearTimeout(draftDebounce);
     loadDrafts();
