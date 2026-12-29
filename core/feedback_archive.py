@@ -6,6 +6,8 @@ import json
 import os
 import re
 import tempfile
+import threading
+from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -18,6 +20,27 @@ _LEGACY_NAME = re.compile(r"^published_answers_(\d{4}-\d{2}-\d{2})\.json$")
 _PRECISIONS = {'day', 'minute', 'second'}
 _SOURCES = {'capture', 'legacy-import', 'state-import'}
 _COMPLETENESS = {'complete', 'unknown'}
+_CACHE_LOCK = threading.Lock()
+_VERIFIED = OrderedDict()
+_revision = 0
+
+
+def _invalidate(target):
+    global _revision
+    with _CACHE_LOCK:
+        _revision += 1
+        resolved = str(target.resolve())
+        for key in list(_VERIFIED):
+            if key[0] == resolved:
+                del _VERIFIED[key]
+
+
+def clear_cache():
+    """清空归档校验缓存并推进版本号，强制下次从磁盘重新校验。"""
+    global _revision
+    with _CACHE_LOCK:
+        _revision += 1
+        _VERIFIED.clear()
 
 
 def _root(archive_dir=None):
@@ -137,6 +160,7 @@ def save(rows, observed_at, *, source='capture', precision='second', completenes
             os.link(str(temporary), str(target))
         except FileExistsError:
             return existing()
+        _invalidate(target)
         return {'ok': True, 'path': str(target), 'sha256': env['sha256'], 'count': env['count'], 'idempotent': False}
     finally:
         try: temporary.unlink(missing_ok=True)
@@ -185,28 +209,97 @@ def initialize(observed_at=None, archive_dir=None):
             if warnings or not current:
                 raise ValueError(warnings[0] if warnings else '归档追踪记录无效')
             return {'ok': True, 'tracking_since': current['tracking_since'], 'idempotent': True}
+        _invalidate(target)
         return {'ok': True, 'tracking_since': item['tracking_since'], 'idempotent': False}
     finally:
         try: temporary.unlink(missing_ok=True)
         except OSError: pass
 
 
-def load(archive_dir=None):
-    root = _root(archive_dir); entries, warnings = [], []
-    if not root.exists():
-        return entries, warnings
-    for directory in sorted(path for path in root.iterdir() if path.is_dir()):
-        for path in sorted(directory.iterdir()):
-            if not path.is_file() or not path.name.startswith('snapshot-'):
-                continue
+def _read_verified(path, raw_bytes):
+    try:
+        text = raw_bytes.decode('utf-8')
+        env = _validate(json.loads(text), path=path)
+        meta = {k: v for k, v in env.items() if k != 'rows'}
+        return (meta, text)
+    except (UnicodeDecodeError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        return '无效归档 %s：%s' % (path, exc)
+
+
+def _scan(root):
+    # Resolve the root once. Keep the actual directory and file names for
+    # _validate, which checks both against the signed envelope.
+    files = []
+    try:
+        with os.scandir(root.resolve()) as children:
+            directories = [e.path for e in children if e.is_dir()]
+    except FileNotFoundError:
+        return ()
+    for directory in directories:
+        try:
+            with os.scandir(directory) as children:
+                for entry in children:
+                    if not entry.name.startswith('snapshot-') or not entry.is_file():
+                        continue
+                    try:
+                        stat = entry.stat()
+                    except FileNotFoundError:
+                        continue
+                    files.append((entry.path, stat.st_mtime_ns, stat.st_size,
+                                  stat.st_ctime_ns, getattr(stat, 'st_ino', 0)))
+        except FileNotFoundError:
+            continue
+    return tuple(sorted(files))
+
+
+def _file_digest(path_str):
+    try:
+        with open(path_str, 'rb') as stream:
+            return hashlib.file_digest(stream, lambda: hashlib.blake2b(digest_size=16)).digest()
+    except OSError:
+        return None
+
+
+def fingerprint(archive_dir=None):
+    root = _root(archive_dir)
+    with _CACHE_LOCK:
+        return _revision, tuple((entry[0], _file_digest(entry[0])) for entry in _scan(root))
+
+
+def _load_entries(archive_dir=None, *, include_rows=True, verify=False):
+    entries, warnings = [], []
+    with _CACHE_LOCK:
+        for file_entry in _scan(_root(archive_dir)):
+            path = Path(file_entry[0])
             if not _NAME.fullmatch(path.name):
                 warnings.append('无效归档文件名 %s' % path)
                 continue
-            item = _read(path)
-            if isinstance(item, str): warnings.append(item)
-            else: entries.append(item)
+            try:
+                raw_bytes = path.read_bytes()
+            except OSError as exc:
+                # 临时文件读异常绝不写入缓存
+                warnings.append('无效归档 %s：%s' % (path, exc))
+                continue
+            digest = hashlib.blake2b(raw_bytes, digest_size=16).digest()
+            key = (file_entry[0], digest)
+            if verify or key not in _VERIFIED:
+                _VERIFIED[key] = _read_verified(path, raw_bytes)
+                if len(_VERIFIED) > 512:
+                    _VERIFIED.popitem(last=False)
+            _VERIFIED.move_to_end(key)
+            item = _VERIFIED[key]
+            if isinstance(item, str):
+                warnings.append(item)
+            else:
+                meta, text = item
+                entries.append(json.loads(text) if include_rows else dict(meta))
     entries.sort(key=lambda item: (item['observed_at'], item['sha256']))
     return entries, warnings
+
+
+def load(archive_dir=None, *, verify=False):
+    """Return fresh isolated envelopes verified against raw file content."""
+    return _load_entries(archive_dir=archive_dir, include_rows=True, verify=verify)
 
 
 def import_legacy(archive_dir=None, data_dir=None):
@@ -237,7 +330,7 @@ def import_legacy(archive_dir=None, data_dir=None):
 def status(as_of=None, *, entries=None, warnings=None, archive_dir=None):
     root = _root(archive_dir)
     if entries is None or warnings is None:
-        entries, loaded_warnings = load(root)
+        entries, loaded_warnings = _load_entries(root, include_rows=False)
         warnings = list(loaded_warnings if warnings is None else warnings)
     else:
         warnings = list(warnings)

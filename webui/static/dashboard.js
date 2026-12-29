@@ -87,7 +87,18 @@
   };
   let histData = null;
   let histReqSeq = 0;
+  let dashReqSeq = 0;
   let officialSyncBusy = false;
+  let lastHistKey = "";
+  let lastHistLoadedAt = 0;
+  let lastDashKey = "";
+  let lastDashLoadedAt = 0;
+  let lastRenderedPage = 1;
+  let lastPortraitSig = "";
+  let chartsDirty = false;
+  let histAbort = null;
+  let dashAbort = null;
+  let resizeTimer = null;
 
   let dashView = _readLS("aqDashView", "stats") === "detail" ? "detail" : "stats";
   let detailLayout = _readLS("aqDashLayout", "table") === "cards" ? "cards" : "table";
@@ -159,51 +170,69 @@
       color: EC_PALETTE,
       textStyle: { color: EC_TXT, fontFamily: '"Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif' },
       tooltip: {
-        backgroundColor: "rgba(18, 24, 38, 0.96)",
+        backgroundColor: "rgba(15, 21, 35, 0.96)",
         borderColor: "rgba(99, 102, 241, 0.35)",
         borderWidth: 1,
         textStyle: { color: EC_TXT, fontSize: 12 },
-        extraCssText: "box-shadow: 0 10px 30px rgba(0,0,0,0.45); border-radius: 10px; backdrop-filter: blur(8px);",
+        extraCssText: "box-shadow: 0 10px 28px rgba(0,0,0,0.45); border-radius: 10px;",
         confine: true,
       },
     };
   }
 
   function resizeAllCharts() {
-    setTimeout(() => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
       Object.values(ecCharts).forEach((c) => {
-        try { if (c && !c.isDisposed()) c.resize(); } catch (_) { /* ignore */ }
+        try {
+          if (!c || c.isDisposed()) return;
+          const dom = c.getDom && c.getDom();
+          if (dom && dom.offsetWidth > 0 && dom.offsetHeight > 0) c.resize();
+        } catch (_) { /* ignore */ }
       });
-    }, 30);
+    }, 60);
   }
 
   /* ============================================================
      一、本地长期数据中心（/api/dashboard/history）
      ============================================================ */
 
-  async function loadHistory(win) {
+  async function loadHistory(win, force) {
     if (win) {
       histState.window = win;
       _writeLS("aqDcWindow", win);
     }
     syncDcControls();
+    if (!force && histData && lastHistKey === histState.window && Date.now() - lastHistLoadedAt < 60000) {
+      return;
+    }
     const seq = ++histReqSeq;
+    if (histAbort) { try { histAbort.abort(); } catch (_) {} }
+    histAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
     try {
-      const r = await fetch("/api/dashboard/history?window=" + encodeURIComponent(histState.window));
+      const r = await fetch(
+        "/api/dashboard/history?window=" + encodeURIComponent(histState.window),
+        histAbort ? { signal: histAbort.signal } : undefined
+      );
       if (!r.ok) throw new Error("HTTP " + r.status);
       const d = await r.json();
       if (seq !== histReqSeq) return;
       // 兼容离线测试 mock 返回不含 cards/points 的情况
       if (!d || typeof d !== "object" || !d.cards || !Array.isArray(d.points)) {
         histData = null;
+        lastHistKey = "";
         renderDataCenter(null);
         return;
       }
       histData = d;
+      lastHistKey = histState.window;
+      lastHistLoadedAt = Date.now();
       renderDataCenter(d);
-    } catch (_) {
+    } catch (e) {
+      if (e && e.name === "AbortError") return;
       if (seq !== histReqSeq) return;
       histData = null;
+      lastHistKey = "";
       renderDataCenter(null);
     }
   }
@@ -317,8 +346,12 @@
     const portrait = official && official.portrait;
     if (!portrait || typeof echarts === "undefined") {
       sec.hidden = true;
+      lastPortraitSig = "";
       return;
     }
+    const sig = JSON.stringify(portrait);
+    if (sig === lastPortraitSig && !sec.hidden) return;
+    lastPortraitSig = sig;
     const sources = _normalizePortraitList(portrait.source).sort((a, b) => b.pct - a.pct).slice(0, 6);
     const genders = _normalizePortraitList(portrait.gender).sort((a, b) => b.pct - a.pct);
     const ageRank = (lbl) => {
@@ -605,10 +638,15 @@
 
     groupsEl.querySelectorAll(".dc-mcard").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (histState.metric === btn.dataset.metric) return;
         histState.metric = btn.dataset.metric;
         _writeLS("aqDcMetric", histState.metric);
+        // 仅切换高亮样式 + 重绘主趋势图，绝不重建 12 张卡与 3 张画像图
+        groupsEl.querySelectorAll(".dc-mcard").forEach((x) => {
+          x.classList.toggle("sel", x.dataset.metric === histState.metric);
+        });
         syncDcControls();
-        renderDataCenter(histData);
+        renderHistoryTrendChart(histData);
       });
     });
 
@@ -981,20 +1019,46 @@
     return p.toString();
   }
 
-  async function loadDashboard(keepPage, reloadHistory) {
+  async function loadDashboard(keepPage, reloadHistory, force) {
+    const reqSeq = ++dashReqSeq;
+    if (dashAbort) { try { dashAbort.abort(); } catch (_) {} dashAbort = null; }
     if (!keepPage) dashState.page = 1;
-    if (reloadHistory !== false) {
-      loadHistory(histState.window);
+    const qs = dashParams();
+    const histFresh = reloadHistory === false;
+    if (!histFresh) {
+      loadHistory(histState.window, !!force);
     }
+    if (!force && dashData && dashData.generated_at !== "" && lastDashKey === qs && Date.now() - lastDashLoadedAt < 60000) {
+      if (!keepPage || dashState.page !== lastRenderedPage) {
+        renderDashDetail(dashData.rows || []);
+      }
+      if (dashView === "stats" && chartsDirty) {
+        chartsDirty = false;
+        renderCharts(dashData.rows || [], dashData.funnel_summary || {});
+      } else {
+        resizeAllCharts();
+      }
+      return;
+    }
+    const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    dashAbort = ctrl;
     try {
-      const r = await fetch("/api/dashboard?" + dashParams());
+      const r = await fetch("/api/dashboard?" + qs, ctrl ? { signal: ctrl.signal } : undefined);
       const d = await r.json();
+      if (reqSeq !== dashReqSeq) return;
       dashData = d;
+      lastDashKey = qs;
+      lastDashLoadedAt = Date.now();
       renderDashHeader(d);
       renderGenreOptions(d.genres || []);
       renderKpis(d.stats || {}, d.all_total || 0, d.funnel_summary || {});
       renderFilterChips();
-      renderCharts(d.rows || [], d.funnel_summary || {});
+      if (dashView === "stats") {
+        chartsDirty = false;
+        renderCharts(d.rows || [], d.funnel_summary || {});
+      } else {
+        chartsDirty = true;
+      }
       renderDashDetail(d.rows || []);
       renderSrcInfo(d);
       const rs = d.refresh || {};
@@ -1010,6 +1074,7 @@
         hideDashStatus();
       }
     } catch (e) {
+      if (e && e.name === "AbortError") return;
       const wrap = $("dashTable");
       if (wrap) wrap.innerHTML = '<div class="dash-empty"><span class="em">⚠️</span>加载失败：' + esc(e.message) + "</div>";
     }
@@ -1635,6 +1700,7 @@
     const pageSize = dashState.pageSize;
     const pages = Math.max(1, Math.ceil(total / pageSize));
     if (dashState.page > pages) dashState.page = pages;
+    lastRenderedPage = dashState.page;
     const start = (dashState.page - 1) * pageSize;
     const end = Math.min(start + pageSize, total);
     const pageRows = rows.slice(start, end);
@@ -1819,7 +1885,14 @@
     if (window.AutoQuillShell && typeof currentLeftMode !== "undefined" && currentLeftMode === "dashboard") {
       window.AutoQuillShell.syncNavUI("dashboard");
     }
-    resizeAllCharts();
+    if (dashView === "stats") {
+      if (chartsDirty && dashData && Array.isArray(dashData.rows)) {
+        chartsDirty = false;
+        renderCharts(dashData.rows, dashData.funnel_summary || {});
+      } else {
+        resizeAllCharts();
+      }
+    }
   }
 
   async function syncOfficialAnalytics() {
@@ -1837,7 +1910,7 @@
           + (d.today && d.today.pv != null ? (" · 今日阅读 " + fmtCompact(d.today.pv)) : "");
         showDashStatus(esc(msg), "ok", 7000);
         if (window.AutoQuillShell) window.AutoQuillShell.showToast("✓ " + msg, "ok");
-        await loadHistory(histState.window);
+        await loadHistory(histState.window, true);
       } else if (d.need_login) {
         const errText = "知乎登录已失效：请打开左下角「系统设置 → 知乎与浏览器」重新登录知乎后再同步";
         showDashStatus(esc(errText), "err", 14000);
@@ -1881,7 +1954,7 @@
             clearInterval(dashPollTimer); dashPollTimer = null;
             setRefreshBar(100, "刷新完成，共 " + (s.count || 0) + " 条", 8000);
             dashJustRefreshed = true;
-            loadDashboard(true, true);
+            loadDashboard(true, true, true);
           } else if (["error", "stopped", "busy"].includes(s.status)) {
             clearInterval(dashPollTimer); dashPollTimer = null;
             const errText = s.need_login
@@ -1889,7 +1962,7 @@
               : ("刷新失败：" + (s.error || ""));
             setRefreshBar(null, errText);
             showDashStatus(esc(errText), "err", s.need_login ? 15000 : 8000);
-            loadDashboard(true, false);
+            loadDashboard(true, false, true);
           }
         } catch (_) { /* ignore */ }
       }, 3000);
@@ -2043,7 +2116,7 @@
       const d = await r.json();
       $("clStatus").textContent = "已移除 " + d.removed + " 条";
       $("dashClearMask").classList.remove("show");
-      loadDashboard(false, false);
+      loadDashboard(false, false, true);
     } catch (e) { $("clStatus").textContent = "移除失败：" + e.message; }
   }
 
@@ -2075,7 +2148,7 @@
             ? ("已删除 " + s.deleted + "/" + s.count + " 条"
                + (s.removed ? "，本地看板同步移除 " + s.removed + " 条" : ""))
             : (s.need_login ? "知乎登录已失效：请到「设置」重新登录知乎" : "删除失败：" + s.error));
-        if (s.status === "done" || s.status === "error") { clearInterval(poll); loadDashboard(false, true); }
+        if (s.status === "done" || s.status === "error") { clearInterval(poll); loadDashboard(false, true, true); }
       } catch (_) { /* ignore */ }
     }, 3000);
   }
@@ -2091,7 +2164,7 @@
 
     // 1) 本地长期数据中心切换
     document.querySelectorAll("#dcWindowSwitch .dc-seg-btn").forEach((b) => {
-      b.addEventListener("click", () => loadHistory(b.dataset.win));
+      b.addEventListener("click", () => loadHistory(b.dataset.win, true));
     });
     document.querySelectorAll("#dcModeSwitch .dc-seg-btn").forEach((b) => {
       b.addEventListener("click", () => {
@@ -2156,7 +2229,7 @@
     // 4) 筛选与排序
     if ($("btnDashApply")) $("btnDashApply").addEventListener("click", () => {
       if (dashDebounce) clearTimeout(dashDebounce);
-      loadDashboard(false, false);
+      loadDashboard(false, false, true);
     });
     if ($("btnDashReset")) $("btnDashReset").addEventListener("click", resetDashboard);
 
@@ -2253,7 +2326,7 @@
 
   window.AutoQuillDashboard = {
     init,
-    load: (keepPage) => loadDashboard(keepPage, true),
+    load: (keepPage, force) => loadDashboard(keepPage, true, !!force),
     loadHistory,
     syncOfficial: syncOfficialAnalytics,
     applyView: applyDashView,

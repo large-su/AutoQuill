@@ -253,6 +253,29 @@ def _register_snapshot_api():
 
 _register_snapshot_api()
 
+def _start_cache_warmup():
+    """后台静默预热重型读缓存，让首次点进数据中心/版本演进同样毫秒响应。
+
+    延迟 0.8s 启动，避免与首屏 `/`、`/api/automation` 抢占磁盘与 CPU；
+    仅在 `run()` 实际监听端口时调用，不影响 `TestClient` 单元测试。
+    """
+    def _worker():
+        time.sleep(0.8)
+        try:
+            from webui import published, dashboard_analytics
+            from core import feedback_archive, evolution
+            published.load()
+            dashboard_analytics.get_history_report("30d")
+            feedback_archive.load()
+            evolution.contract(
+                horizon=30, metric="likes", attribution_basis="publication",
+            )
+        except Exception:          # noqa: BLE001 预热失败绝不影响主服务
+            log.debug("后台缓存预热跳过", exc_info=True)
+
+    threading.Thread(target=_worker, name="aq-cache-warmup", daemon=True).start()
+
+
 def run(host=HOST, port=PORT):
     import uvicorn
     # 本地单机守卫按实际运行端口放行（否则改端口启动会全部 403）
@@ -270,6 +293,8 @@ def run(host=HOST, port=PORT):
         get_scheduler().ensure_running()
     except Exception:          # noqa: BLE001 自动化起不来不能拖垮控制台
         log.exception("自动化调度恢复失败（不影响控制台启动）")
+    if port and os.environ.get("AQ_DISABLE_WARMUP") != "1":
+        _start_cache_warmup()
     print(f"\n  [AutoQuill] Web console: http://{host}:{port}")
     print(f"  Stop: Ctrl+C (interrupts running workflow first)\n")
     uvicorn.run(app, host=host, port=port, log_level="warning")

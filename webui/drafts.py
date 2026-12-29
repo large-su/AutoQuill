@@ -276,6 +276,7 @@ def scrape(progress=None, stop_flag=None):
         _DATA_DIR.mkdir(parents=True, exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(dedup, f, ensure_ascii=False, indent=2)
+        _snap.invalidate(path)
         if progress:
             progress(f"已抓取 {len(dedup)} 个草稿，已保存", 100)
         log.info("草稿箱抓取完成：%d 个 → %s", len(dedup), path)

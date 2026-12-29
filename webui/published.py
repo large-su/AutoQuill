@@ -13,7 +13,7 @@ import os
 import re
 import time
 import threading
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from statistics import median
 
@@ -29,6 +29,14 @@ _URL = "https://www.zhihu.com/creator/manage/creation/answer"
 _FEEDBACK_REFRESH_LOCK = threading.Lock()
 _MAX_SCROLL_ROUNDS = 500
 _SCROLL_BUDGET_SECONDS = 600
+_LOAD_CACHE_LOCK = threading.Lock()
+_LOAD_CACHE = {}
+
+
+def _invalidate_load_cache():
+    with _LOAD_CACHE_LOCK:
+        _LOAD_CACHE.clear()
+
 
 # 抽卡片 JS：每张 .CreationManage-CreationCard 提取 id/标题/发布/正文/互动
 _EXTRACT_JS = r"""
@@ -445,6 +453,7 @@ def _merge_funnel_sidecar(funnel_map, path=None):
         with open(tmp, "w", encoding="utf-8") as handle:
             json.dump(merged, handle, ensure_ascii=False, indent=2)
         os.replace(tmp, fp)
+        _invalidate_load_cache()
         return fp
     except OSError as exc:            # noqa: BLE001 旁路失败不影响主流程
         log.warning("实时漏斗旁路写入失败（不影响快照）：%s", exc)
@@ -462,25 +471,32 @@ def load() -> dict:
 
     返回 {rows(已归一化), total, generated_at, source_file}。
     """
-    d = _snap.load_snapshot(
-        _DATA_DIR, "published_answers_*.json",
-        coerce_row=_coerce_row, id_keys=("aid",),
-        quality_of=_engagement)
-    rows = [_engagement_rates(r) for r in d.get("rows", [])]
-    funnel_map = _load_funnel_sidecar()
-    if funnel_map:
-        merged_rows = []
-        for row in rows:
-            info = funnel_map.get(str(row.get("aid") or ""))
-            if isinstance(info, dict):
-                row = dict(row)
-                for key in _FUNNEL_SIDECAR_FIELDS:
-                    if key in info:
-                        row[key] = info[key]
-            merged_rows.append(row)
-        rows = merged_rows
-    d["rows"] = rows
-    return d
+    day = date.today().isoformat()
+    with _LOAD_CACHE_LOCK:
+        d, source = _snap.load_snapshot(
+            _DATA_DIR, "published_answers_*.json", coerce_row=_coerce_row,
+            id_keys=("aid",), quality_of=_engagement, cache_day=day, with_fingerprint=True)
+        funnel = _funnel_path()
+        try:
+            stat = funnel.stat()
+            sidecar = (str(funnel), stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            sidecar = (str(funnel), None, None)
+        key = (str(_DATA_DIR.resolve()), source, sidecar, day)
+        if key not in _LOAD_CACHE:
+            rows = [_engagement_rates(r) for r in d["rows"]]
+            funnel_map = _load_funnel_sidecar()
+            for row in rows:
+                info = funnel_map.get(str(row.get("aid") or ""))
+                if isinstance(info, dict):
+                    row.update({k: info[k] for k in _FUNNEL_SIDECAR_FIELDS if k in info})
+            _LOAD_CACHE.clear()
+            _LOAD_CACHE[key] = rows
+        d["rows"] = [dict(r) for r in _LOAD_CACHE[key]]
+        for row in d["rows"]:
+            if isinstance(row.get("metrics"), dict):
+                row["metrics"] = dict(row["metrics"])
+        return d
 
 
 def filter_rows(rows: list[dict], q="", start="", end="", min_likes=0,
@@ -606,7 +622,10 @@ def prune_aids(aids):
 
     2026-09-19 起：知乎删除成功后由 dashboard_api 自动调用——网页端删掉了，
     本地看板同步剔除，用户不必再整页重抓一次。"""
-    return _snap.prune_rows(_DATA_DIR, "published_answers_*.json", "aid", aids)
+    removed = _snap.prune_rows(_DATA_DIR, "published_answers_*.json", "aid", aids)
+    if removed:
+        _invalidate_load_cache()
+    return removed
 
 
 def delete_zhihu(aids, progress=None, stop_flag=None):
@@ -969,6 +988,8 @@ def scrape(progress=None, stop_flag=None, result_meta=None):
                 # Preserve explicit zero vs absent fields in the durable daily mirror too.
                 json.dump(raw_dedup, f, ensure_ascii=False, indent=2)
             os.replace(tmp, path)
+            _snap.invalidate(path)
+            _invalidate_load_cache()
         except OSError as exc:
             _meta(observed_at=stamp, count=len(dedup),
                   error="演进观测已保存，但看板快照保存失败：%s" % exc)

@@ -37,6 +37,8 @@
   let lastLoadedTaskId = "";
   let lastLoadedRevision = -1;
   let relayBusyLocal = false;
+  let relayPollInFlight = false;
+  let lastRelayQueueSig = "";
   let lastActionFeedback = { taskId: "", text: "", cls: "" };
   const draftEdits = Object.create(null);
 
@@ -199,6 +201,9 @@
     }
     const box = $("relayQueueList");
     if (!box) return;
+    const queueSig = JSON.stringify([relayFilter, selectedTaskId, list.map((t) => [t.id, t.status, t.revision, t.title])]);
+    if (queueSig === lastRelayQueueSig && box.childNodes.length) return;
+    lastRelayQueueSig = queueSig;
     if (!list.length) {
       const tip = relayFilter === "pending"
         ? "暂无待写任务卡，点上方「一键备料」自动选好高流量故事题"
@@ -509,7 +514,10 @@
     }
   }
 
-  async function loadRelay() {
+  async function loadRelay(force) {
+    if (!force && document.hidden) return;
+    if (relayPollInFlight) return;
+    relayPollInFlight = true;
     try {
       const r = await fetch("/api/relay/tasks");
       if (!r.ok) return;
@@ -518,6 +526,7 @@
       renderQueue();
       renderDetail();
     } catch (_) { /* ignore transient poll errors */ }
+    finally { relayPollInFlight = false; }
   }
 
   async function startPrepare() {
@@ -731,9 +740,9 @@
   }
 
   function startRelayPoll() {
-    loadRelay();
+    loadRelay(true);
     if (!relayPollTimer) {
-      relayPollTimer = setInterval(loadRelay, 3000);
+      relayPollTimer = setInterval(() => loadRelay(false), 4000);
     }
   }
 

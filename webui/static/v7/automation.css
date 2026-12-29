@@ -210,6 +210,7 @@
 
 /* ---------- 3. Unified Full-Width 24h Schedule Timeline ---------- */
 .auto-tl-card {
+  contain: layout style;
   background: linear-gradient(180deg, rgba(18, 25, 40, 0.94), rgba(13, 18, 30, 0.96));
   border: 1px solid var(--border);
   border-radius: 14px;

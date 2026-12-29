@@ -114,6 +114,7 @@ function applyTaskProgress(p) {
 }
 
 async function pollTaskProgress() {
+  if (document.hidden && taskState !== "running") return;
   // SSE 断连时（任务由命令行/其他页面触发）轮询 /api/status 兜底：
   // 以服务端状态为准同步本地状态，并应用当前阶段进度
   try {
@@ -134,7 +135,7 @@ async function pollTaskProgress() {
   } catch (e) { /* ignore */ }
 }
 
-setInterval(pollTaskProgress, 3000);
+setInterval(pollTaskProgress, 5000);
 
 /* ---------- 日志 ---------- */
 
@@ -452,6 +453,18 @@ async function loadModels() {
     providerSel.value = modelCurrent.provider;
     renderModelOptions();
     modelSel.value = modelCurrent.model_id;
+    // 顺手同步首启引导里的 provider 下拉，避免重复请求 /api/models
+    const setupSel = $("setupProviderSel");
+    if (setupSel) {
+      setupSel.innerHTML = "";
+      modelProviders.forEach((p) => {
+        const opt = document.createElement("option");
+        opt.value = p.name;
+        opt.textContent = p.name;
+        setupSel.appendChild(opt);
+      });
+      if (modelCurrent) setupSel.value = modelCurrent.provider;
+    }
   } catch (e) { /* 配置不可用时不显示选择器 */ }
 }
 
@@ -1225,6 +1238,7 @@ const LEFT_MODES = [
     desc: "扩展模块：采集作者样本 → 提炼文风签名" },
 ];
 let currentLeftMode = "automation";
+window.currentLeftMode = currentLeftMode;
 
 function renderLeftMode() {
   const sel = $("leftModeSel");
@@ -1240,8 +1254,11 @@ function renderLeftMode() {
   applyLeftMode(currentLeftMode);
 }
 
+let _workspaceLoaded = false;
+let _distillLoaded = false;
 function applyLeftMode(id) {
   currentLeftMode = id;
+  window.currentLeftMode = id;
   const sel = $("leftModeSel");
   if (sel && sel.value !== id) sel.value = id;
   const mode = LEFT_MODES.find((m) => m.id === id);
@@ -1257,6 +1274,15 @@ function applyLeftMode(id) {
   if (id === "dashboard") loadDashboard();
   if (id === "drafts") loadDrafts();
   if (id === "evolution" && window.AutoQuillEvolution) window.AutoQuillEvolution.load();
+  if (id === "workspace" && !_workspaceLoaded) {
+    _workspaceLoaded = true;
+    loadConfig();
+    loadStories();
+  }
+  if (id === "distill" && !_distillLoaded) {
+    _distillLoaded = true;
+    loadProfileSources();
+  }
 }
 
 /* ---------- 已发布内容看板（共享辅助保留在 app.js，看板主逻辑已迁至 dashboard.js） ---------- */
@@ -1991,14 +2017,20 @@ function renderModeCardState(st) {
   }
 }
 
-async function loadSetupStatus() {
+async function loadSetupStatus(allowFast) {
   try {
-    const r = await fetch("/api/setup/status");
-    const st = await r.json();
+    let r = await fetch(allowFast ? "/api/setup/status?fast=1" : "/api/setup/status");
+    let st = await r.json();
+    // 首启快速探测命中已配置状态直接放行（2ms），仅在需要进一步实测 Web 登录态时才回退完整探测
+    if (allowFast && st.setup_needed && st.edge_ok && st.zhihu_logged_in && !st.llm_configured && !st.web_llm_logged_in) {
+      r = await fetch("/api/setup/status");
+      st = await r.json();
+    }
     setupCache = st;
     if (st.version) $("setupVersion").textContent = "v" + st.version;
     setupNeeded = !!st.setup_needed;
-    if (!st.setup_needed && !manualGuideOpen) { hideSetupWizard(); return; }
+    if (!st.setup_needed && !manualGuideOpen) { hideSetupWizard(); return st; }
+    if (!modelProviders.length) fillSetupProviders();
 
     const edge = $("stepEdge");
     const mode = $("stepMode");
@@ -2106,7 +2138,8 @@ function setZhihuLoginState(text, kind) {
 async function refreshZhihuLoginState() {
   setZhihuLoginState("检测中…", "");
   try {
-    const r = await fetch("/api/setup/status");
+    // 使用 fast=1 只读知乎登录状态，绝不在打开设置时同步拉起无头 Edge 探测大模型
+    const r = await fetch("/api/setup/status?fast=1");
     const st = await r.json();
     if (!st.zhihu_logged_in) {
       setZhihuLoginState("未登录（点右侧「重新登录知乎」）", "err");
@@ -2176,7 +2209,7 @@ function openSettingsPanel() {
   settingsPanelOpen = true;
   $("settingsMask").classList.add("show");
   if (window.AutoQuillShell) window.AutoQuillShell.selectSettingsTab("model");
-  loadConfig(); loadMode(); loadBrowserMode();
+  loadConfig(); loadModels(); loadMode(); loadBrowserMode();
   loadAuthors(); loadQuestionSource();
   loadLauncherSettings();
   refreshZhihuLoginState();
@@ -2672,12 +2705,6 @@ $("modalMask").addEventListener("click", (e) => {
   renderLeftMode();
   $("leftModeSel").addEventListener("change", (e) => applyLeftMode(e.target.value));
   initTunables();
-  loadConfig();
-  loadModels();
-  loadMode();
-  loadBrowserMode();
-  loadAuthors();
-  loadProfileSources();
   // 已发布内容看板（事件绑定由 dashboard.js 负责）
   if (window.AutoQuillDashboard) window.AutoQuillDashboard.init();
   // 草稿箱素材
@@ -2731,10 +2758,8 @@ $("modalMask").addEventListener("click", (e) => {
   $("draftViewMask").addEventListener("click", (e) => {
     if (e.target === $("draftViewMask")) closeDraftView();
   });
-  loadStories();
-  loadLogHistory().then(() => { window.__logHistoryLoaded = true; });  // 页面加载即回放最近日志；标记防首次运行重复回放
-  fillSetupProviders();
-  loadSetupStatus();  // 首启引导（未配置时弹出遮罩）
+  // 按需懒加载：隐藏页签（手动运行 / 文风蒸馏 / 系统设置 / 历史日志）延后到首次访问或抽屉展开
+  loadSetupStatus(true);  // 优先走 fast=1，2ms 完成首启判定
   restoreUpdateStatus().then(checkUpdateOnStartup);
   try {
     const r = await fetch("/api/status");
@@ -2742,9 +2767,15 @@ $("modalMask").addEventListener("click", (e) => {
     setState(st.state, st.message);
     if (st.state === "running") {
       connectSSE();
-      if (st.progress) applyTaskProgress(st.progress);  // SSE 连接前的进度
+      if (st.progress) applyTaskProgress(st.progress);
+    } else {
+      if (st.context && (st.context.title || st.context.profile || st.context.collect)) {
+        renderContext(st.context);
+      }
+      if (st.story && st.story.text) {
+        renderStory(st.story, (st.context || {}).title || null);
+      }
     }
-    else refreshStatus();  // 空闲时恢复上次运行的结果卡片
   } catch (e) {
     setState("error", "无法连接后端");
   }

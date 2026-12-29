@@ -19,7 +19,7 @@
   background: linear-gradient(180deg, #0c111c 0%, #090d16 100%);
   border-right: 1px solid var(--border);
   padding: 12px 10px 12px;
-  transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: width 0.14s ease-out;
   z-index: 20;
   user-select: none;
 }
@@ -324,8 +324,7 @@ body.v7-sidebar-collapsed .v7-nav-util {
   align-items: center;
   gap: 14px;
   padding: 0 20px;
-  background: rgba(11, 16, 26, 0.86);
-  backdrop-filter: blur(12px);
+  background: #0c111d;
   border-bottom: 1px solid var(--border);
   z-index: 15;
 }
@@ -639,11 +638,10 @@ body.v7-sidebar-collapsed .v7-nav-util {
   position: fixed;
   inset: 0;
   z-index: 45;
-  background: rgba(3, 6, 13, 0.62);
-  backdrop-filter: blur(4px);
+  background: rgba(3, 6, 13, 0.72);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.2s ease;
+  transition: opacity 0.16s ease;
   display: flex;
   justify-content: flex-end;
 }
@@ -708,8 +706,7 @@ body.v7-sidebar-collapsed .v7-nav-util {
   position: fixed;
   inset: 0;
   z-index: 55;
-  background: rgba(3, 5, 11, 0.72);
-  backdrop-filter: blur(6px);
+  background: rgba(3, 5, 11, 0.78);
   padding: 32px 40px;
   align-items: center;
   justify-content: center;
@@ -952,8 +949,7 @@ body.v7-sidebar-collapsed .v7-nav-util {
   position: fixed;
   inset: 0;
   z-index: 65;
-  background: rgba(3, 5, 11, 0.80);
-  backdrop-filter: blur(6px);
+  background: rgba(3, 5, 11, 0.84);
   align-items: center;
   justify-content: center;
   padding: 24px;
@@ -1103,10 +1099,9 @@ body.v7-sidebar-collapsed .v7-nav-util {
   border-radius: 10px;
   font-size: 12.5px;
   color: var(--text-strong);
-  background: rgba(18, 25, 40, 0.96);
+  background: #141c2e;
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-md);
-  backdrop-filter: blur(8px);
 }
 .v7-toast.ok { border-color: rgba(52, 211, 153, 0.45); color: #a7f3d0; }
 .v7-toast.err { border-color: rgba(251, 113, 133, 0.48); color: #fecdd3; }

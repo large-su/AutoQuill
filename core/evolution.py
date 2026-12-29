@@ -4,9 +4,12 @@ import hashlib
 import json
 import math
 import os
+import pickle
 import re
 import threading
 import uuid
+from copy import deepcopy
+from functools import lru_cache
 from html.parser import HTMLParser
 from datetime import date, datetime
 from pathlib import Path
@@ -17,6 +20,7 @@ from core.writing_sources import WRITING_FILES, OPTIONAL_WRITING_FILES
 
 
 _LOCK = threading.RLock()
+_revision = 0
 _RUN_ID = uuid.uuid4().hex
 _FILES = WRITING_FILES
 _KEYS = (
@@ -160,11 +164,53 @@ def _load(state_path=None):
         return (None, [f'演进状态无法解析，未覆盖原文件：{exc}'])
 
 def _save(data):
+    global _revision
     p = _path()
     p.parent.mkdir(parents=True, exist_ok=True)
     t = p.with_suffix('.tmp')
-    t.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True), encoding='utf8')
-    os.replace(t, p)
+    with _LOCK:
+        t.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True), encoding='utf8')
+        os.replace(t, p)
+        _revision += 1
+        _cached_refresh.cache_clear()
+        _cached_archive.cache_clear()
+        _cached_contract.cache_clear()
+
+
+def _stat(path):
+    try:
+        stat = path.stat()
+        return str(path), stat.st_mtime_ns, stat.st_size
+    except OSError:
+        return str(path), None, None
+
+
+def read_fingerprint():
+    """All local evidence, including unarchived mirrors and the 23:00 daily cutoff."""
+    root = Path(paths.data()).resolve()
+    data = root / 'data'
+    state = data / 'state'
+    files = (_path(), Path(paths.program('core', 'evolution_history.json')),
+             Path(paths.program('build_info.json')), state / 'release_times.json',
+             state / 'account_metrics.jsonl', state / 'published_topics.jsonl',
+             state / 'automation' / 'ledger.jsonl', data / 'feedback_archive' / 'tracking.json')
+    mirrors = []
+    try:
+        with os.scandir(data) as entries:
+            for entry in entries:
+                if (entry.name.startswith('published_answers_') and
+                        entry.name.endswith('.json') and entry.is_file()):
+                    try:
+                        stat = entry.stat()
+                    except FileNotFoundError:
+                        continue
+                    mirrors.append((entry.path, stat.st_mtime_ns, stat.st_size))
+    except FileNotFoundError:
+        pass
+    now = datetime.now(release_windows.ZH_TZ)
+    return (str(root), _revision, VERSION, _RUN_ID, now.date(), now.hour >= 23,
+            tuple(map(_stat, files)), tuple(sorted(mirrors)), feedback_archive.fingerprint())
+
 
 def _history():
     try:
@@ -541,10 +587,15 @@ def _refresh_payload(data, limit=20):
             'total': len(nodes)}
 
 
+@lru_cache(maxsize=2)
+def _cached_refresh(fingerprint, limit):
+    data, warnings = _load()
+    return dict(_refresh_payload(data or _blank(), limit), warnings=warnings)
+
+
 def refresh_status(limit=20):
     with _LOCK:
-        data, warnings = _load()
-        return dict(_refresh_payload(data or _blank(), limit), warnings=warnings)
+        return deepcopy(_cached_refresh((_stat(_path()), _RUN_ID), limit))
 
 
 def find_refresh(refresh_key, source='automation'):
@@ -690,19 +741,38 @@ def _observation_key(aid, observation):
 
 
 def archive_status(entries=None, warnings=None, refresh_data=None):
+    # Explicit inputs are an in-flight report, not necessarily the disk state.
+    if entries is None and warnings is None and refresh_data is None:
+        with _LOCK:
+            return deepcopy(_cached_archive(read_fingerprint()))
     return dict(feedback_archive.status(entries=entries, warnings=warnings),
                 refreshes=_refresh_payload(refresh_data) if refresh_data is not None else refresh_status())
+
+
+@lru_cache(maxsize=1)
+def _cached_archive(fingerprint):
+    return dict(feedback_archive.status(), refreshes=refresh_status())
+
+
+def _invalidate_caches_locked():
+    global _revision
+    _revision += 1
+    _cached_refresh.cache_clear()
+    _cached_archive.cache_clear()
+    _cached_contract.cache_clear()
 
 
 def rebuild_local():
     """Freeze existing local evidence and recompute without network or state reset."""
     with _LOCK:
+        feedback_archive.clear_cache()
+        _invalidate_caches_locked()
         data, warnings = _load()
         if data is None:
             raise ValueError(warnings[0])
         feedback_archive.initialize()
         imported = feedback_archive.import_legacy()
-        entries, archive_warnings = feedback_archive.load()
+        entries, archive_warnings = feedback_archive.load(verify=True)
         known = {_observation_key(aid, o)
                  for aid, a in _archive_articles(entries).items() for o in a['observations']}
         groups = {}
@@ -720,6 +790,7 @@ def rebuild_local():
         for (stamp, precision, _source), rows in groups.items():
             feedback_archive.save(rows, stamp, source='state-import',
                                   precision=precision, completeness='unknown')
+        _invalidate_caches_locked()
         report = contract(attribution_basis='publication')
         coverage = archive_status()
         coverage['warnings'].extend(imported.get('warnings', []))
@@ -904,6 +975,21 @@ def _observation_change(observations):
 
 
 def contract(horizon=30, metric='likes', since='', until='', aid='', node_id='', as_of=None, version='', attribution_basis='evidence'):
+    with _LOCK:
+        report = _cached_contract(read_fingerprint(), horizon, metric, since, until, aid,
+                                  node_id, as_of, version, attribution_basis)
+    # Only deserialize bytes created by _cached_contract in this process.
+    # This preserves shared observation references inside each independent
+    # copy without a Python deepcopy walk over the entire history.
+    return pickle.loads(report)
+
+
+@lru_cache(maxsize=2)
+def _cached_contract(fingerprint, *query):
+    return pickle.dumps(_build_contract(*query), protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def _build_contract(horizon, metric, since, until, aid, node_id, as_of, version, attribution_basis):
     try:
         horizon = int(horizon)
     except (ValueError, TypeError):
@@ -952,8 +1038,6 @@ def contract(horizon=30, metric='likes', since='', until='', aid='', node_id='',
                     continue
                 x['age_days'] = (od - pub).days if od and pub else None
                 obs.append(x)
-            hovs = {k: _window_observation(obs, horizon, k) for k in _METRICS}
-            hov = hovs[metric]
             generation = gens.get(a.get('generation_id'), {})
             node, attribution, assignment_source, reason, version_confirmed = _resolve_attribution(a, d, gens, by, bool(obs))
             time_attribution = release_windows.infer(a, release_intervals, bool(obs))
@@ -972,6 +1056,8 @@ def contract(horizon=30, metric='likes', since='', until='', aid='', node_id='',
             age = (today - pub).days if pub else None
             windows = {str(h): {k: _window_observation(obs, h, k) for k in _METRICS}
                        for h in (7, 14, 30)}
+            hovs = windows.get(str(horizon)) or {k: _window_observation(obs, horizon, k) for k in _METRICS}
+            hov = hovs[metric]
             window_deltas = {}
             for low, high in ((7, 14), (14, 30)):
                 window_deltas[f'{low}_{high}'] = {}

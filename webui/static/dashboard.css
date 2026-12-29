@@ -208,6 +208,7 @@
 /* ---------- 2. 顶部账号数据中心 Hero ---------- */
 .dc-hero {
   position: relative;
+  contain: layout style;
   border-radius: 15px;
   border: 1px solid rgba(99, 102, 241, 0.26);
   background:
@@ -673,6 +674,7 @@
   align-content: start;
 }
 .stat-card {
+  contain: layout style;
   background: linear-gradient(180deg, rgba(21, 28, 44, 0.92), rgba(15, 21, 34, 0.94));
   border: 1px solid var(--border);
   border-radius: 13px;
@@ -825,6 +827,7 @@
 .dash-table thead th.sortable.active { color: #7dd3fc; }
 .sort-arrow { font-size: 10px; margin-left: 3px; }
 .dash-table tbody td { padding: 8.5px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.dash-table tbody tr { content-visibility: auto; contain-intrinsic-size: auto 44px; }
 .dash-table tbody tr:last-child td { border-bottom: none; }
 .dash-table tbody tr:hover { background: rgba(99, 102, 241, 0.06); }
 .dash-table .t-title { min-width: 0; }
@@ -859,6 +862,9 @@
   padding: 14px;
 }
 .dc-work-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 150px;
+  contain: layout style;
   background: linear-gradient(180deg, #172034, #121928);
   border: 1px solid var(--border);
   border-radius: 12px;

@@ -81,6 +81,7 @@
   }
 
   /* ---------- Sidebar Collapse ---------- */
+  let _sidebarResizeTimer = null;
   function applySidebarCollapsed(collapsed) {
     document.body.classList.toggle("v7-sidebar-collapsed", !!collapsed);
     _writeLS("aqV7SidebarCollapsed", collapsed ? "1" : "0");
@@ -89,7 +90,14 @@
       btn.textContent = collapsed ? "⟩" : "⟨";
       btn.title = collapsed ? "展开侧边栏" : "收起侧边栏";
     }
-    if (window.AutoQuillDashboard) window.AutoQuillDashboard.resize();
+    // 等侧栏 140ms 宽度过渡结束后再统一调整当前可见图表，避免动画过程中同步卡顿
+    clearTimeout(_sidebarResizeTimer);
+    _sidebarResizeTimer = setTimeout(() => {
+      if (activeNav === "datacenter") {
+        if (lastDcSub === "evolution" && window.AutoQuillEvolution) window.AutoQuillEvolution.resize();
+        else if (window.AutoQuillDashboard) window.AutoQuillDashboard.resize();
+      }
+    }, 170);
   }
 
   /* ---------- Top Sub-tabs & Primary Views ---------- */
@@ -172,7 +180,7 @@
   function navigate(navId, subId) {
     if (navId === "automation") {
       if (typeof window.applyLeftMode === "function") window.applyLeftMode("automation");
-      syncNavUI("automation");
+      else syncNavUI("automation");
       return;
     }
     if (navId === "datacenter") {
@@ -181,11 +189,16 @@
       _writeLS("aqV7DcSub", targetSub);
       if (targetSub === "evolution") {
         if (typeof window.applyLeftMode === "function") window.applyLeftMode("evolution");
-        syncNavUI("evolution");
+        else syncNavUI("evolution");
       } else {
+        // 已在数据中心看板内切换「账号概览 ↔ 内容分析」：0ms 纯本地视图切换，禁止重复网络请求
+        const alreadyInDash = (activeNav === "datacenter" && typeof window.currentLeftMode !== "undefined" && window.currentLeftMode === "dashboard");
         if (window.AutoQuillDashboard) window.AutoQuillDashboard.applyView(targetSub);
-        if (typeof window.applyLeftMode === "function") window.applyLeftMode("dashboard");
-        syncNavUI("dashboard");
+        if (!alreadyInDash && typeof window.applyLeftMode === "function") {
+          window.applyLeftMode("dashboard");
+        } else {
+          syncNavUI("dashboard");
+        }
       }
       return;
     }
@@ -194,11 +207,12 @@
       lastStudioSub = targetSub;
       _writeLS("aqV7StudioSub", targetSub);
       if (typeof window.applyLeftMode === "function") window.applyLeftMode(targetSub);
-      syncNavUI(targetSub);
+      else syncNavUI(targetSub);
     }
   }
 
   /* ---------- Global Real-Time Log Drawer ---------- */
+  let _logResizeTimer = null;
   function setLogDrawer(open, tall) {
     logDrawerOpen = !!open;
     if (typeof tall === "boolean") logDrawerTall = tall;
@@ -212,12 +226,21 @@
     const tallBtn = $("btnLogDrawerTall");
     if (tallBtn) tallBtn.textContent = logDrawerTall ? "标准高度" : "展开高度";
     if (logDrawerOpen) {
+      if (!window.__logHistoryLoaded && typeof window.loadLogHistory === "function") {
+        window.__logHistoryLoaded = true;
+        window.loadLogHistory();
+      }
       const box = $("logBox");
       if (box && $("autoScroll") && $("autoScroll").checked) {
         setTimeout(() => { box.scrollTop = box.scrollHeight; }, 60);
       }
     }
-    if (window.AutoQuillDashboard) window.AutoQuillDashboard.resize();
+    clearTimeout(_logResizeTimer);
+    _logResizeTimer = setTimeout(() => {
+      if (activeNav === "datacenter" && lastDcSub !== "evolution" && window.AutoQuillDashboard) {
+        window.AutoQuillDashboard.resize();
+      }
+    }, 210);
   }
 
   function toggleLogDrawer() {
@@ -302,8 +325,8 @@
   }
 
   async function pollGlobalAutoBackground() {
-    // Only poll in background when not on Automation page (Automation page already polls every 4s)
-    if (activeNav === "automation") return;
+    // 页面隐藏（最小化到托盘）或已在自动化页时不重复轮询
+    if (activeNav === "automation" || document.hidden) return;
     try {
       const r = await fetch("/api/automation");
       if (!r.ok) return;

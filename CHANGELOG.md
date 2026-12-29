@@ -5,6 +5,24 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v7.0.1 — 2026-12-29
+
+### Fixed
+
+- **根治 V7 界面点击卡顿、偶发长时间无响应（「时而卡时而不卡」）与加载抖动（全栈前后端性能优化）**：
+  - **消除设置弹窗与首启偶发 4–5 秒冻结（`webui/api_setup.py`、`webui/static/app.js`）**：为 `GET /api/setup/status` 新增 `fast=1` 快速模式（仅读本地状态与新鲜内存缓存，绝不阻塞在浏览器探测锁上，热/快路径耗时从 ~4,778 ms 降至 ~1.4 ms），并将 `_WEB_LLM_CACHE_TTL` 从 120 秒提升至 600 秒同时支持按 Unix 时间戳 / ISO 时间优先采信更新的显式退出态；前端 `refreshZhihuLoginState()` 与首启快路径改为优先走 `?fast=1`（仅在未配置 API 且无缓存态时按需回退完整探测），并去重首启重复请求与懒加载隐藏工作区（创作工坊/日志历史），首启请求数从 32 降至 20；
+  - **根治「版本演进」切页与侧边栏折叠 1.6–4.0 秒假死（`webui/evolution_api.py`、`core/evolution.py`、`core/feedback_archive.py`、`webui/static/evolution.js`）**：
+    - 后端新增 `compact=1` 精简载荷 + HTTP 序列化缓存 + Gzip 协商（传输体积从 **12.5 MB 压缩至 ~163 KB，降幅 98.7%**），`core/evolution.py` 新增复合指纹缓存，`core/feedback_archive.py` 新增基于内容 `BLAKE2b` 指纹的校验缓存与深拷贝隔离（保持同等严格防篡改校验与重建强制重验）；
+    - 前端 `evolution.js` 升级为 `compact=1` 请求、50 篇分页渲染（`.evo-pager`）、`O(N)` `Map` 映射赋值（根除 1,019 行 × 45 选项 = 45,000+ DOM 节点与百万次 `O(N²)` `querySelectorAll` 死循环）、60 秒查询缓存、`AbortController` 与 `rAF` 异步图表缩放；侧边栏折叠/展开从 **3,984 ms 降至 4–8 ms（0 长任务）**；
+  - **消除「数据中心」高频重算与重绘卡顿（`webui/_snapshot.py`、`webui/published.py`、`webui/drafts.py`、`webui/server.py`、`webui/static/dashboard.js`、`webui/static/v7/shell.js`）**：
+    - `webui/_snapshot.py` 与 `webui/published.py` 新增线程安全文件/目录/组合缓存与写后失效（`drafts.py` 写入同步失效，并拒绝越界符号链接写入），热请求从 ~1,116 ms 降至 ~10–24 ms；`webui/server.py::run()` 新增延迟 0.8s 的后台静默缓存预热线程（不阻塞首屏且不影响 `TestClient`），让首次点进数据中心也能 ~22 ms 响应；
+    - `shell.js` 实现「账号概览 ↔ 内容分析」**0 网络请求本地瞬切**并移除重复 `syncNavUI` 与过渡期间同步图表重排；`dashboard.js` 点击 12 张指标卡改为精准仅切换选中态与单张趋势图（不再整块重建 12 卡与 3 张画像图），增加 `dashReqSeq` 防乱序覆盖、缓存命中分页同步校验与隐藏图表延迟渲染；
+  - **消除自动化页每 4 秒轮询吞点击与配置回显失效（`automation/store.py`、`core/route_metrics.py`、`webui/api_library.py`、`webui/static/automation.js`、`webui/static/relay.js`）**：
+    - `automation/store.py` 与 `core/route_metrics.py` 新增指纹缓存且绝不缓存瞬时读错误（文件锁期间跳过落盘，防止误覆盖历史路由统计）；`api_library.py` `/api/stories` 改为单次 `os.scandir`（~47 ms → ~4 ms）；
+    - `automation.js` 与 `relay.js` 增加按区块签名比对（无变化时 **0 次 DOM 重建**，保存排班后自动清签名确保服务端归一化值准确回显）、并发防重入锁与页面不可见自动暂停轮询；
+  - **移除 WebView2 合成卡顿瓶颈（`webui/static/v7/shell.css`、`dashboard.css`、`v7/automation.css`、`v7/studio.css`）**：移除顶栏、遮罩、Toast 与图表 Tooltip 上引发 GPU 重绘掉帧的 `backdrop-filter: blur(...)`，收紧侧边栏过渡至 `140ms ease-out`，并为内容分析卡片/表格行启用 `content-visibility: auto` 与 `contain: layout style`。
+- 新增 `tests/test_v7_performance.py`（13 项缓存正确性、并发隔离、内容防篡改、瞬时锁容错、符号链接防护与 Gzip/Fast 契约回归测试）。
+
 ## v7.0.0 — 2026-12-29
 
 ### Added

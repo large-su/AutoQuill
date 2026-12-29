@@ -8,16 +8,29 @@
      否则用户看到的排班一直变，也无法解释「为什么现在跑」）。
 """
 
+import copy
 import json
 import logging
 import os
+import threading
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from automation.model import normalize_plan
 from core.atomic_file import atomic_write_text
 
 log = logging.getLogger(__name__)
+
+_CACHE_LOCK = threading.Lock()
+
+
+def _file_fingerprint(path: Path):
+    try:
+        st = path.stat()
+        return (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (str(path.resolve()), None, None)
 
 
 def _state_dir() -> Path:
@@ -57,23 +70,32 @@ def _atomic_write(path: Path, text: str, attempts: int = 3):
 
 
 def load_plan() -> dict:
-    """读计划（归一化后返回）。"""
-    path = plan_file()
-    raw = {}
-    if path.exists():
+    """读计划（归一化后返回）。读取异常只告警回退，绝不写入缓存。"""
+    with _CACHE_LOCK:
+        path, mtime_ns, size = _file_fingerprint(plan_file())
+        if mtime_ns is None:
+            return normalize_plan({})
         try:
-            with open(path, encoding="utf-8") as f:
-                raw = json.load(f)
+            plan = _read_plan(path, mtime_ns, size)
         except Exception as exc:      # noqa: BLE001
             log.warning("自动化计划读取失败，已回退默认：%s", exc)
-            raw = {}
+            return normalize_plan({})
+    return copy.deepcopy(plan)
+
+
+@lru_cache(maxsize=1)
+def _read_plan(path, mtime_ns, size):
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
     return normalize_plan(raw)
 
 
 def save_plan(plan: dict) -> dict:
     """写计划（先归一化再落盘，返回值即落盘内容）。"""
     plan = normalize_plan(plan)
-    _atomic_write(plan_file(), json.dumps(plan, ensure_ascii=False, indent=2))
+    with _CACHE_LOCK:
+        _atomic_write(plan_file(), json.dumps(plan, ensure_ascii=False, indent=2))
+        _read_plan.cache_clear()
     return plan
 
 
@@ -150,8 +172,10 @@ def save_day(day: str, data: dict):
 def append_ledger(entry: dict):
     """台账追加一行（作业生命周期：计划/开始/结束/跳过/需要人工）。"""
     try:
-        with open(ledger_file(), "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with _CACHE_LOCK:
+            with open(ledger_file(), "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            _read_ledger.cache_clear()
     except Exception as exc:          # noqa: BLE001
         log.warning("自动化台账写入失败（不影响执行）：%s", exc)
 
@@ -162,28 +186,37 @@ def append_ledger(entry: dict):
 
 
 def load_ledger(day: str = "", limit: int = 0) -> list:
-    """读台账；给了 day 只返回该日期的记录。limit>0 时只取最后 N 条。"""
-    path = ledger_file()
-    if not path.exists():
-        return []
+    """读台账；给了 day 只返回该日期的记录。limit>0 时只取最后 N 条。
+
+    读取异常（如临时文件锁）绝不缓存，避免后续读永久返回空台账。
+    """
+    with _CACHE_LOCK:
+        path, mtime_ns, size = _file_fingerprint(ledger_file())
+        if mtime_ns is None:
+            return []
+        try:
+            rows = _read_ledger(path, mtime_ns, size)
+        except (OSError, UnicodeError) as exc:
+            log.warning("自动化台账读取失败：%s", exc)
+            return []
+    # Filter and slice the private rows before copying the caller's subset.
+    if day:
+        rows = [row for row in rows if str(row.get("day", "")) == day]
+    return copy.deepcopy(rows[-limit:] if limit and limit > 0 else rows)
+
+
+@lru_cache(maxsize=1)
+def _read_ledger(path, mtime_ns, size):
     rows = []
-    try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except Exception:      # noqa: BLE001
-                    continue
-                if day and str(row.get("day", "")) != day:
-                    continue
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
                 rows.append(row)
-    except Exception as exc:          # noqa: BLE001
-        log.warning("自动化台账读取失败：%s", exc)
-        return []
-    return rows[-limit:] if limit and limit > 0 else rows
+    return rows
 
 
 def done_counts(day: str) -> dict:

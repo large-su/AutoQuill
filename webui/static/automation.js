@@ -12,10 +12,19 @@
 let autoData = null;
 let autoTimer = null;
 let autoSaveTimer = null;
+let autoPollInFlight = false;
 let autoRouteRange = "today";   // "today" | "window"（4 秒轮询期间保持用户所选视角）
 let autoRouteRecentOpen = false;
 let autoRouteEventsOpen = null; // null = 自动（≤4 项展开，否则折叠）
 let autoHistFilter = "all";     // "all" | "done" | "issue"
+const _autoSigs = {};           // 按区块签名跳过无变化的 DOM 整块重建，防轮询吞点击/抖动
+
+function _autoChanged(key, payload) {
+  const sig = JSON.stringify(payload);
+  if (_autoSigs[key] === sig) return false;
+  _autoSigs[key] = sig;
+  return true;
+}
 
 /* ── 表单编辑保护（2026-09-25 修：用户实测「每日 N 篇」改几遍都弹回旧值）────
    事故链：面板每 4 秒轮询一次状态并**整块重建**配置表单（box.innerHTML=…），
@@ -107,11 +116,16 @@ function autoCountdown(nextIso, nowIso) {
   return Math.floor(mins / 60) + " 小时 " + (mins % 60) + " 分钟后";
 }
 
-async function loadAutomation() {
+async function loadAutomation(force) {
+  if (!force && typeof document !== "undefined" && document.hidden) return;
+  if (autoPollInFlight) return;
+  autoPollInFlight = true;
   try {
     const r = await fetch("/api/automation");
+    if (!r.ok) return;
     autoData = await r.json();
   } catch (e) { return; }
+  finally { autoPollInFlight = false; }
   renderAutoState();
   renderAutoProgress();
   renderAutoProgressFact();
@@ -176,8 +190,8 @@ function renderAutoProgressFact() {
 
 function startAutoPoll() {
   if (autoTimer) return;
-  loadAutomation();
-  autoTimer = setInterval(loadAutomation, 4000);
+  loadAutomation(true);
+  autoTimer = setInterval(function () { loadAutomation(false); }, 4000);
 }
 
 function stopAutoPoll() {
@@ -235,6 +249,8 @@ function renderAutoProgress() {
   const st = autoData || {};
   const s = st.summary || {};
   const per = s.per_type || {};
+  const nowMinStr = String(st.now || "").slice(0, 16);
+  if (!_autoChanged("progress", [s, nowMinStr, (st.schedule || []).map(function (j) { return [j.type, j.status, j.planned_at]; })])) return;
   const order = Object.keys(per).sort(function (a, b) { return per[a].lane - per[b].lane; });
   let html = "";
   order.forEach(function (t) {
@@ -300,8 +316,10 @@ function renderAutoRouteStats() {
   const rs = (autoData || {}).route_stats;
   if (!rs || (!rs.today && !rs.window)) {
     box.hidden = true;
+    _autoSigs.route = "";
     return;
   }
+  if (!_autoChanged("route", [autoRouteRange, rs])) return;
   box.hidden = false;
   const isWin = autoRouteRange === "window";
   const bucket = (isWin ? rs.window : rs.today) || {};
@@ -443,6 +461,7 @@ function renderAutoTimeline() {
   const per = s.per_type || {};
   const plan = st.plan || {};
   const win = plan.window || {};
+  if (!_autoChanged("timeline", [String(st.now || "").slice(0, 16), win, per, st.schedule || []])) return;
   const wStart = autoHHMMToMin(win.start), wEnd = autoHHMMToMin(win.end);
   const nowMin = autoMinutes(st.now);
   let html = "<div class=\"tl-ruler\"><div></div><div class=\"tl-ticks\">";
@@ -525,6 +544,7 @@ function renderAutoSingleAxis() {
   const st = autoData || {};
   const single = st.single || {};
   const axis = single.axis || [];
+  if (!_autoChanged("singleAxis", [String(st.now || "").slice(0, 16), axis])) return;
   const nowMin = autoMinutes(st.now);
   const hasFeedback = axis.some(function (j) { return j.type === "feedback_refresh"; });
   const head = '<div class="sa-head"><span class="sa-title">◎ 单次任务轴</span>'
@@ -595,6 +615,8 @@ function renderAutoSingleCards() {
   if (!box) return;
   const st = autoData || {};
   const single = st.single || {};
+  if (box.innerHTML && !_autoChanged("singleCards", single)) return;
+  _autoSigs.singleCards = JSON.stringify(single);
   const ck = single.checkin || {};
   const rp = single.replies || {};
   const axis = single.axis || [];
@@ -706,6 +728,7 @@ function renderAutoHistory() {
   if (!box) return;
   const st = autoData || {};
   const allRows = (st.ledger || []).filter(function (r) { return r.status !== "running"; });
+  if (!_autoChanged("history", [autoHistFilter, allRows])) return;
   const rows = allRows.filter(function (r) {
     if (autoHistFilter === "done") return r.status === "done";
     if (autoHistFilter === "issue") return r.status !== "done";
@@ -738,6 +761,7 @@ function renderAutoNotices() {
   const box = $("autoNoticeList");
   if (!box) return;
   const list = (autoData || {}).notices || [];
+  if (!_autoChanged("notices", list)) return;
   if (!list.length) {
     box.innerHTML = "<div class=\"empty-note\">暂无通知</div>";
     return;
@@ -760,6 +784,8 @@ function renderAutoTaskConfig() {
   const st = autoData || {};
   const plan = st.plan || {};
   const per = ((st.summary || {}).per_type || {});
+  if (box.childElementCount > 0 && !_autoChanged("config", [plan, per])) return;
+  _autoSigs.config = JSON.stringify([plan, per]);
   const order = Object.keys(per).sort(function (a, b) { return per[a].lane - per[b].lane; });
   let html = "";
   order.forEach(function (t) {
@@ -941,6 +967,8 @@ async function saveAutoPlan() {
       autoData = d.status;
       autoDirty = false;           // 服务端已确认 → 解除保护
       autoSaveRetry = 0;
+      delete _autoSigs.config;     // 服务端可能归一化/回滚非法输入，强制允许回显确认值
+      autoPendingRender = true;
       renderAutoState(); renderAutoProgress(); renderAutoRouteStats(); renderAutoTimeline();
       renderAutoSingleAxis(); renderAutoSingleCards();
       setTimeout(flushAutoRender, 0);
@@ -981,7 +1009,15 @@ function initAutomationPanel() {
   $("autoDryRunBtn").addEventListener("click", function () {
     autoPost("/api/automation/run-now", { type: "publish_drafts", dry_run: true });
   });
-  $("autoRefreshBtn").addEventListener("click", loadAutomation);
+  $("autoRefreshBtn").addEventListener("click", function () {
+    Object.keys(_autoSigs).forEach(function (k) { delete _autoSigs[k]; });
+    loadAutomation(true);
+  });
+  if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden && autoTimer) loadAutomation(true);
+    });
+  }
   const hf = $("autoHistFilters");
   if (hf) {
     hf.querySelectorAll(".chip-btn").forEach(function (btn) {

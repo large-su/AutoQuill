@@ -10,7 +10,9 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timedelta
+from functools import lru_cache
 import json
 import logging
 from pathlib import Path
@@ -114,17 +116,35 @@ def _now_dt(now=None) -> datetime:
     return datetime.now()
 
 
-def _load_locked() -> dict:
+def _load_locked(*, strict: bool = False) -> dict:
     path = _metrics_path()
-    if not path.exists():
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return {"version": 1, "days": {}}
+    except OSError as exc:
+        if strict:
+            raise
+        log.debug("读取路由统计失败，暂返回空统计：%s", exc)
         return {"version": 1, "days": {}}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("days"), dict):
-            return data
+        return deepcopy(_read_store(path.resolve(), stat.st_mtime_ns, stat.st_size))
+    except OSError as exc:
+        if strict:
+            raise
+        log.debug("读取路由统计失败，暂返回空统计：%s", exc)
+        return {"version": 1, "days": {}}
     except Exception as exc:  # noqa: BLE001
         log.debug("读取路由统计失败，已重建：%s", exc)
-    return {"version": 1, "days": {}}
+        return {"version": 1, "days": {}}
+
+
+@lru_cache(maxsize=1)
+def _read_store(path, mtime_ns, size):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict) and isinstance(data.get("days"), dict):
+        return data
+    raise ValueError("路由统计结构无效")
 
 
 def _prune_days_locked(store: dict, ref_day: str) -> None:
@@ -152,6 +172,9 @@ def _save_locked(store: dict, ref_day: str) -> None:
             json.dumps(store, ensure_ascii=False, separators=(",", ":")),
             attempts=2,
         )
+        # Explicit invalidation covers Windows replacements that retain a
+        # timestamp at the filesystem resolution boundary.
+        _read_store.cache_clear()
     except Exception as exc:  # noqa: BLE001
         log.debug("写入路由统计跳过（不影响主流程）：%s", exc)
 
@@ -211,7 +234,13 @@ def _record(increments: dict, *, event=None, default_event="other",
     ev = _resolve_event(event, default=default_event)
     prov = str(provider or "").strip()
     with _LOCK:
-        store = _load_locked()
+        try:
+            store = _load_locked(strict=True)
+        except OSError as exc:
+            # 现有统计文件暂时不可读（例如 Windows 文件锁）：跳过本次落盘，
+            # 避免用空骨架覆盖已有历史统计。
+            log.debug("路由统计文件暂时不可读，跳过本次记录：%s", exc)
+            return
         bucket = _ensure_day_bucket(store, day)
         _bump(bucket["totals"], increments)
         ev_map = bucket["by_event"].setdefault(ev, _empty_counters())

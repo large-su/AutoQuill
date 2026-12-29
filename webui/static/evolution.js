@@ -2,7 +2,10 @@
 
 // 版本时间窗和真实反馈的本地可视化。网络抓取只由用户主动点击触发。
 window.AutoQuillEvolution = (() => {
-  let data = null, archive = null, view = "release", selected = null, distribution = null, requestNumber = 0, archiveLoadedAt = 0;
+  const PAGE_SIZE = 50;
+  let data = null, archive = null, view = "release", selected = null, distribution = null;
+  let requestNumber = 0, archiveLoadedAt = 0, evoPage = 1;
+  let lastQueryKey = "", lastLoadedAt = 0, loadAbort = null;
   const metricNames = {likes: "赞同", reads: "阅读", comments: "评论", collects: "收藏", favors: "喜欢"};
   const reasons = {daily_release_window: "按发布日推定", time_window: "按发布时间推定", boundary_ambiguous: "处于版本边界", before_history: "早于可用版本历史", missing_publish_time: "缺少发布时间", missing_public_snapshot: "缺少公开快照", verified_chain: "证据已确认", manual: "人工确认", manual_clear: "人工清除", missing_content_evidence: "缺少正文一致性证据", missing_generation: "缺少生成记录", ambiguous_generation: "生成记录有歧义", conflicting_receipt: "发布回执冲突"};
   const el = (id) => document.getElementById(id);
@@ -56,28 +59,53 @@ window.AutoQuillEvolution = (() => {
   }
   async function rebuildArchive(button) {
     if (button) { button.disabled = true; button.textContent = "重建中…"; }
-    try { const r = await fetch("/api/evolution/rebuild", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}); const v = await r.json(); if (!r.ok || !v.ok) throw new Error(v.message || "本地重建未完成"); archive = v.archive || archive; archiveLoadedAt = Date.now(); renderArchive(); if (!await load()) throw new Error("归档已保存，但演进结果读取失败，请重试"); const box = button?.id === "autoArchiveRebuild" ? el("autoArchiveStatus") : el("evoStatus"); if (box) box.textContent = "本地快照更新完成。" + (archiveText(archive) || ""); }
+    try { const r = await fetch("/api/evolution/rebuild", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}); const v = await r.json(); if (!r.ok || !v.ok) throw new Error(v.message || "本地重建未完成"); archive = v.archive || archive; archiveLoadedAt = Date.now(); renderArchive(); if (!await load(true)) throw new Error("归档已保存，但演进结果读取失败，请重试"); const box = button?.id === "autoArchiveRebuild" ? el("autoArchiveStatus") : el("evoStatus"); if (box) box.textContent = "本地快照更新完成。" + (archiveText(archive) || ""); }
     catch (error) { const box = button?.id === "autoArchiveRebuild" ? el("autoArchiveStatus") : el("evoStatus"); if (box) { box.textContent = "本地快照更新未完成：" + error.message; box.classList.add("evo-error"); } }
     finally { if (button) { button.disabled = false; button.textContent = "从本地快照更新"; } }
   }
 
-  async function load() {
+  async function load(force) {
+    const q = new URLSearchParams({
+      horizon: el("evoHorizon").value,
+      metric: el("evoMetric").value,
+      since: el("evoSince").value,
+      until: el("evoUntil").value,
+      attribution_basis: "publication",
+      compact: "1",
+    });
+    const qKey = q.toString();
+    if (!force && data && lastQueryKey === qKey && Date.now() - lastLoadedAt < 60000) {
+      if (distribution) {
+        requestAnimationFrame(() => {
+          if (!el("pane-evolution").hidden && distribution) distribution.resize();
+        });
+      }
+      return true;
+    }
     const request = ++requestNumber;
+    if (loadAbort) { try { loadAbort.abort(); } catch (_) {} }
+    loadAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
     el("evoStatus").textContent = "正在读取本地版本、时间窗和反馈记录…";
     el("evoStatus").classList.remove("evo-error");
     try {
-      const q = new URLSearchParams({horizon: el("evoHorizon").value, metric: el("evoMetric").value, since: el("evoSince").value, until: el("evoUntil").value, attribution_basis: "publication"});
-      const response = await fetch("/api/evolution/feedback?" + q);
+      const response = await fetch("/api/evolution/feedback?" + qKey, loadAbort ? { signal: loadAbort.signal } : undefined);
       if (!response.ok) throw new Error("读取失败（HTTP " + response.status + "）");
       const result = await response.json();
       if (request !== requestNumber) return false;
       data = result;
+      lastQueryKey = qKey;
+      lastLoadedAt = Date.now();
+      evoPage = 1;
       archive = result.archive || archive;
       if (archive) { archiveLoadedAt = Date.now(); renderArchive(); }
       const ids = (view === "release" ? releases() : nodes()).map((x) => view === "release" ? x.tag : x.id);
       if (!ids.includes(selected)) selected = ids.at(-1) || null;
       render(); return true;
-    } catch (error) { if (request === requestNumber) { el("evoStatus").textContent = "读取未完成：" + error.message + "。可点击从本地快照更新重试。"; el("evoStatus").classList.add("evo-error"); } return false; }
+    } catch (error) {
+      if (error && error.name === "AbortError") return false;
+      if (request === requestNumber) { el("evoStatus").textContent = "读取未完成：" + error.message + "。可点击从本地快照更新重试。"; el("evoStatus").classList.add("evo-error"); }
+      return false;
+    }
   }
 
   function render() {
@@ -143,11 +171,47 @@ window.AutoQuillEvolution = (() => {
     el("evoDetail").innerHTML = '<div class="evo-detail-kicker">' + (view === "release" ? "按发布日推定" : "证据链归属") + '</div><h3>' + h(view === "release" ? x.tag : (x.label || x.id)) + '</h3>' + timing + '<p class="evo-muted">' + h(view === 'release' && x.release_count > 1 ? '同日 ' + x.release_count + ' 个版本的全部改动已合并，可展开下方记录查看。' : (x.summary || x.summaries?.[0] || '暂无改动摘要')) + '</p><dl><div><dt>' + name() + '中位数</dt><dd>' + num(m.median) + '</dd></div><div><dt>P25 · 较低四分位</dt><dd>' + num(m.p25) + '</dd></div><div><dt>阶段有效观测</dt><dd>' + num(m.observed) + '</dd></div><div><dt>归属作品</dt><dd>' + num(ids.length) + '</dd></div></dl>' + link + releaseDetails + '<details><summary>数据口径与缺失</summary><p>最小评价间隔为自然日：同日所有版本并入当天最后发布的版本节点，作品按发布日归属。已归属 ' + num(m.assigned ?? ids.length) + ' 篇；有效观测 ' + num(m.observed) + ' 篇；尚未成熟 ' + num(m.immature) + ' 篇；缺少阶段指标 ' + num(m.missing) + ' 篇。篇均 ' + num(m.mean) + '，最高篇占比 ' + (m.top_share == null ? '—' : num(m.top_share * 100) + '%') + '。方案视图保留生成证据与人工方案归属。缺失指标与未成熟作品不按零处理。</p></details>';
   }
 
-  function articles() {
-    const all = data.articles || [], values = el("evoOnlySelected").checked ? all.filter(belongs) : all, options = ['<option value="">未确认方案</option>'].concat(nodes().map((n) => '<option value="' + h(n.id) + '">' + h(n.label || n.id) + '</option>'));
-    if (!values.length) { el("evoArticles").innerHTML = '<p class="evo-muted">当前筛选没有作品。可取消“只看所选版本或方案”查看全部记录。</p>'; chart([]); return; }
-    el("evoArticles").innerHTML = '<table class="evo-table"><thead><tr><th>作品 / 发布时间</th><th>版本归属</th><th class="evo-num">当前' + name() + '</th><th class="evo-num">阶段' + name() + '</th><th>观测状态</th><th>方案证据</th></tr></thead><tbody>' + values.map((a) => { const title = publicLink(a.url) ? '<a class="evo-title" href="' + h(publicLink(a.url)) + '" target="_blank" rel="noopener">' + h(a.title || "未命名作品") + " ↗</a>" : '<span class="evo-title">' + h(a.title || "未命名作品") + "</span>"; const time = a.time_attribution || {}, version = versionOf(a), status = a.horizon_observation && metric(a)[key()] != null ? "第 " + num(a.horizon_observation.age_days) + " 天实际观测" : a.age_days != null && a.age_days < data.horizon ? "尚未到观察日" : "缺少窗口内有效观测"; const inference = (reasons[time.reason] || reasons[a.attribution_reason] || "待核对") + (time.precision ? " · " + ({day:"日", minute:"分钟", second:"秒"}[time.precision] || time.precision) + "精度" : "") + (time.source ? " · " + sourceLabel(time.source) : ""); const evidence = reasons[a.attribution_reason] || "生成证据待确认"; return '<tr><td>' + title + '<span class="evo-muted">' + h(a.publish_time || a.publish_date || "发布时间未知") + (a.generation_version ? " · 生成记录 v" + h(String(a.generation_version).replace(/^v/, "")) : "") + '</span></td><td><span class="evo-state ' + (version ? "confirmed" : "") + '">' + h(version || reasons[time.reason] || reasons[a.attribution_reason] || "待核对") + '</span><small class="evo-muted">' + h(inference) + '</small></td><td class="evo-num">' + num((a.latest?.metrics || a.latest || {})[key()]) + '</td><td class="evo-num">' + num(metric(a)[key()]) + '</td><td>' + h(status) + '</td><td><div class="evo-assignment-box"><select class="evo-assignment" data-evo-aid="' + h(a.aid) + '">' + options.join("") + '</select><button class="btn ghost" data-evo-save="' + h(a.aid) + '">确认</button></div><small class="evo-muted">' + h(evidence) + '</small></td></tr>'; }).join("") + "</tbody></table>";
-    values.forEach((a) => { const s = [...el("evoArticles").querySelectorAll("select[data-evo-aid]")].find((x) => x.dataset.evoAid === String(a.aid)); if (s) s.value = a.node_id || ""; }); chart(values);
+  function articles(skipChart) {
+    const all = data.articles || [];
+    const values = el("evoOnlySelected").checked ? all.filter(belongs) : all;
+    if (!values.length) {
+      el("evoArticles").innerHTML = '<p class="evo-muted" style="padding:14px">当前筛选没有作品。可取消“只看所选版本或方案”查看全部记录。</p>';
+      if (!skipChart) chart([]);
+      return;
+    }
+    const pages = Math.max(1, Math.ceil(values.length / PAGE_SIZE));
+    if (evoPage > pages) evoPage = pages;
+    if (evoPage < 1) evoPage = 1;
+    const start = (evoPage - 1) * PAGE_SIZE;
+    const end = Math.min(start + PAGE_SIZE, values.length);
+    const pageRows = values.slice(start, end);
+    const optionsHtml = ['<option value="">未确认方案</option>'].concat(
+      nodes().map((n) => '<option value="' + h(n.id) + '">' + h(n.label || n.id) + '</option>')
+    ).join("");
+    const pagerHtml = pages > 1
+      ? '<div class="evo-pager"><span>第 <b>' + (start + 1) + '–' + end + '</b> 篇 / 共 <b>' + num(values.length) + '</b> 篇</span>'
+        + '<div class="evo-pager-ops">'
+        + '<button type="button" class="btn ghost xs" data-evo-page="prev"' + (evoPage <= 1 ? ' disabled' : '') + '>‹ 上一页</button>'
+        + '<span class="evo-pg-no">' + evoPage + ' / ' + pages + '</span>'
+        + '<button type="button" class="btn ghost xs" data-evo-page="next"' + (evoPage >= pages ? ' disabled' : '') + '>下一页 ›</button>'
+        + '</div></div>'
+      : '';
+    const rowsHtml = pageRows.map((a) => {
+      const link = publicLink(a.url);
+      const title = link ? '<a class="evo-title" href="' + h(link) + '" target="_blank" rel="noopener">' + h(a.title || "未命名作品") + " ↗</a>" : '<span class="evo-title">' + h(a.title || "未命名作品") + "</span>";
+      const time = a.time_attribution || {}, version = versionOf(a);
+      const status = a.horizon_observation && metric(a)[key()] != null ? "第 " + num(a.horizon_observation.age_days) + " 天实际观测" : a.age_days != null && a.age_days < data.horizon ? "尚未到观察日" : "缺少窗口内有效观测";
+      const inference = (reasons[time.reason] || reasons[a.attribution_reason] || "待核对") + (time.precision ? " · " + ({day:"日", minute:"分钟", second:"秒"}[time.precision] || time.precision) + "精度" : "") + (time.source ? " · " + sourceLabel(time.source) : "");
+      const evidence = reasons[a.attribution_reason] || "生成证据待确认";
+      return '<tr><td>' + title + '<span class="evo-muted">' + h(a.publish_time || a.publish_date || "发布时间未知") + (a.generation_version ? " · 生成记录 v" + h(String(a.generation_version).replace(/^v/, "")) : "") + '</span></td><td><span class="evo-state ' + (version ? "confirmed" : "") + '">' + h(version || reasons[time.reason] || reasons[a.attribution_reason] || "待核对") + '</span><small class="evo-muted">' + h(inference) + '</small></td><td class="evo-num">' + num((a.latest?.metrics || a.latest || {})[key()]) + '</td><td class="evo-num">' + num(metric(a)[key()]) + '</td><td>' + h(status) + '</td><td><div class="evo-assignment-box"><select class="evo-assignment" data-evo-aid="' + h(a.aid) + '">' + optionsHtml + '</select><button class="btn ghost" data-evo-save="' + h(a.aid) + '">确认</button></div><small class="evo-muted">' + h(evidence) + '</small></td></tr>';
+    }).join("");
+    el("evoArticles").innerHTML = pagerHtml + '<table class="evo-table"><thead><tr><th>作品 / 发布时间</th><th>版本归属</th><th class="evo-num">当前' + name() + '</th><th class="evo-num">阶段' + name() + '</th><th>观测状态</th><th>方案证据</th></tr></thead><tbody>' + rowsHtml + "</tbody></table>" + pagerHtml;
+    // O(N) 单次遍历设置下拉选中值（取代旧 O(N²) 百万级 DOM 查找）
+    const nodeByAid = new Map(pageRows.map((a) => [String(a.aid), a.node_id || ""]));
+    el("evoArticles").querySelectorAll("select[data-evo-aid]").forEach((s) => {
+      s.value = nodeByAid.get(s.dataset.evoAid) || "";
+    });
+    if (!skipChart) chart(values);
   }
 
   function chart(values) {
@@ -185,11 +249,45 @@ window.AutoQuillEvolution = (() => {
     }, true);
     distribution.resize();
   }
-  async function save(aid, button) { const select = [...el("evoArticles").querySelectorAll("select[data-evo-aid]")].find((x)=>x.dataset.evoAid===aid); if (!select) return; button.disabled=true; button.textContent="保存中…"; try { const r=await fetch("/api/evolution/assign",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({aid,node_id:select.value||null})}), result=await r.json(); if (!r.ok) throw new Error(result.detail||"保存失败"); await load(); } catch(error) { el("evoStatus").textContent="方案归属未保存："+error.message; el("evoStatus").classList.add("evo-error"); button.disabled=false; button.textContent="确认"; } }
-  el("evoRefresh").textContent="从本地快照更新"; el("evoRefresh").addEventListener("click",()=>rebuildArchive(el("evoRefresh")));
-  el("autoArchiveRebuild")?.addEventListener("click",()=>rebuildArchive(el("autoArchiveRebuild")));
-  ["evoHorizon","evoMetric","evoSince","evoUntil"].forEach((id)=>el(id).addEventListener("change",load)); el("evoOnlySelected").addEventListener("change",()=>data&&articles());
-  el("evoReleaseRefresh").addEventListener("click",async()=>{const b=el("evoReleaseRefresh"); b.disabled=true;b.textContent="同步中…";try{const r=await fetch("/api/evolution/releases/refresh",{method:"POST"}),v=await r.json();if(!r.ok||!v.ok)throw new Error(v.message||"同步未完成");await load();}catch(e){el("evoSyncStatus").textContent="版本时间同步未完成："+e.message;}finally{b.disabled=false;b.textContent="同步版本时间";}});
-  el("evoFeedbackRefresh").addEventListener("click",async()=>{const b=el("evoFeedbackRefresh");b.disabled=true;try{const r=await fetch("/api/dashboard/refresh",{method:"POST"}),v=await r.json();if(!r.ok||!v.ok)throw new Error(v.message||"刷新未启动");el("evoFeedbackStatus").textContent="正在从知乎采集反馈，可离开此页；完成后会保存新的观测节点。";while(true){await new Promise((ok)=>setTimeout(ok,3000));const s=await(await fetch("/api/dashboard/refresh/status")).json();if(s.status==="running"){el("evoFeedbackStatus").textContent=s.progress||"正在采集…";continue;}if(!await load()||s.status!=="done")throw new Error(s.error||"本次采集未完成，已有观测仍保留");break;}}catch(e){el("evoFeedbackStatus").textContent="反馈采集未完成："+e.message;}finally{b.disabled=false;}});
-  el("evoViewSwitch").addEventListener("click",(e)=>{const b=e.target.closest("[data-evo-view]");if(!b)return;view=b.dataset.evoView;el("evoViewSwitch").querySelectorAll("button").forEach((x)=>{x.classList.toggle("sel",x===b);x.setAttribute("aria-selected",String(x===b));});el("evoOnlySelected").parentElement.lastChild.textContent="只看所选"+(view==="release"?"版本":"方案");selected=null;if(data){selected=(view==="release"?releases().at(-1)?.tag:nodes().at(-1)?.id)||null;render();}}); el("evoNodeList").addEventListener("click",(e)=>{const b=e.target.closest("[data-evo-node]");if(b){selected=b.dataset.evoNode;timeline();detail();articles();}}); el("evoArticles").addEventListener("click",(e)=>{const b=e.target.closest("[data-evo-save]");if(b)save(b.dataset.evoSave,b);}); loadArchive(); window.addEventListener("resize",()=>{if(!el("pane-evolution").hidden)distribution?.resize();}); return {load, resize: () => distribution?.resize()};
+  async function save(aid, button) {
+    const select = el("evoArticles").querySelector('select[data-evo-aid="' + CSS.escape(String(aid)) + '"]');
+    if (!select) return;
+    button.disabled = true; button.textContent = "保存中…";
+    try {
+      const r = await fetch("/api/evolution/assign", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({aid, node_id: select.value || null})});
+      const result = await r.json();
+      if (!r.ok) throw new Error(result.detail || "保存失败");
+      await load(true);
+    } catch (error) {
+      el("evoStatus").textContent = "方案归属未保存：" + error.message;
+      el("evoStatus").classList.add("evo-error");
+      button.disabled = false; button.textContent = "确认";
+    }
+  }
+  el("evoRefresh").textContent = "从本地快照更新";
+  el("evoRefresh").addEventListener("click", () => rebuildArchive(el("evoRefresh")));
+  el("autoArchiveRebuild")?.addEventListener("click", () => rebuildArchive(el("autoArchiveRebuild")));
+  ["evoHorizon","evoMetric","evoSince","evoUntil"].forEach((id) => el(id).addEventListener("change", () => load(true)));
+  el("evoOnlySelected").addEventListener("change", () => { evoPage = 1; if (data) articles(); });
+  el("evoReleaseRefresh").addEventListener("click", async () => { const b = el("evoReleaseRefresh"); b.disabled = true; b.textContent = "同步中…"; try { const r = await fetch("/api/evolution/releases/refresh", {method:"POST"}), v = await r.json(); if (!r.ok || !v.ok) throw new Error(v.message || "同步未完成"); await load(true); } catch (e) { el("evoSyncStatus").textContent = "版本时间同步未完成：" + e.message; } finally { b.disabled = false; b.textContent = "同步版本时间"; } });
+  el("evoFeedbackRefresh").addEventListener("click", async () => { const b = el("evoFeedbackRefresh"); b.disabled = true; try { const r = await fetch("/api/dashboard/refresh", {method:"POST"}), v = await r.json(); if (!r.ok || !v.ok) throw new Error(v.message || "刷新未启动"); el("evoFeedbackStatus").textContent = "正在从知乎采集反馈，可离开此页；完成后会保存新的观测节点。"; while (true) { await new Promise((ok) => setTimeout(ok, 3000)); const s = await (await fetch("/api/dashboard/refresh/status")).json(); if (s.status === "running") { el("evoFeedbackStatus").textContent = s.progress || "正在采集…"; continue; } if (!await load(true) || s.status !== "done") throw new Error(s.error || "本次采集未完成，已有观测仍保留"); break; } } catch (e) { el("evoFeedbackStatus").textContent = "反馈采集未完成：" + e.message; } finally { b.disabled = false; } });
+  el("evoViewSwitch").addEventListener("click", (e) => { const b = e.target.closest("[data-evo-view]"); if (!b) return; view = b.dataset.evoView; evoPage = 1; el("evoViewSwitch").querySelectorAll("button").forEach((x) => { x.classList.toggle("sel", x === b); x.setAttribute("aria-selected", String(x === b)); }); el("evoOnlySelected").parentElement.lastChild.textContent = "只看所选" + (view === "release" ? "版本" : "方案"); selected = null; if (data) { selected = (view === "release" ? releases().at(-1)?.tag : nodes().at(-1)?.id) || null; render(); } });
+  el("evoNodeList").addEventListener("click", (e) => { const b = e.target.closest("[data-evo-node]"); if (b) { selected = b.dataset.evoNode; evoPage = 1; timeline(); detail(); articles(); } });
+  el("evoArticles").addEventListener("click", (e) => {
+    const pg = e.target.closest("[data-evo-page]");
+    if (pg) {
+      evoPage += pg.dataset.evoPage === "next" ? 1 : -1;
+      if (data) articles(true);
+      return;
+    }
+    const b = e.target.closest("[data-evo-save]");
+    if (b) save(b.dataset.evoSave, b);
+  });
+  let _evoResizeTimer = null;
+  window.addEventListener("resize", () => {
+    if (el("pane-evolution").hidden || !distribution) return;
+    clearTimeout(_evoResizeTimer);
+    _evoResizeTimer = setTimeout(() => { if (!el("pane-evolution").hidden) distribution?.resize(); }, 120);
+  });
+  return { load, loadArchive, resize: () => { if (!el("pane-evolution").hidden) distribution?.resize(); } };
 })();

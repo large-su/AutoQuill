@@ -34,7 +34,7 @@ _login_driver = ""
 # 反复拉起 Edge（_WEB_LLM_CACHE_TTL 秒内复用结果）。
 # ★ 按驱动名分别缓存（2026-09 修复）：DeepSeek 已登录 ≠ Doubao 已登录，
 # 切换网页版大模型后若沿用旧缓存会误放行（用户实测：切豆包不弹登录）。
-_WEB_LLM_CACHE_TTL = 120.0
+_WEB_LLM_CACHE_TTL = 600.0
 _web_llm_cache = {}           # {驱动名: {"ts": float, "ok": bool}}
 # 检查浏览器起不来/导航失败不等于退出登录。短时记住诊断，避免状态轮询反复
 # 拉起 Edge；与上面的登录事实缓存分开，不能覆盖最后一次明确判断结果。
@@ -187,8 +187,55 @@ def _web_account_status_for(driver):
             "checked_at": None}
 
 
+def _parse_checked_ts(value):
+    if value is None or value == "" or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(value)
+    except (ValueError, TypeError):
+        pass
+    try:
+        from datetime import datetime
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt.timestamp()
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _last_web_login(driver, status):
+    # 探测线程在整个浏览器会话期间持锁。缓存项总是整体替换，
+    # 单次 get 取得上一次结果即可，快速轮询不能等待探测锁。
+    now = time.time()
+    cached = _web_llm_cache.get(driver)
+    fresh_cached = (
+        cached is not None and (now - float(cached.get("ts") or 0.0)) < _WEB_LLM_CACHE_TTL
+    )
+    status_val = status.get("status") if isinstance(status, dict) else None
+    status_known = status_val not in (None, "", "unknown")
+    if fresh_cached:
+        if status_known:
+            status_ts = _parse_checked_ts(status.get("checked_at"))
+            cache_ts = float(cached.get("ts") or 0.0)
+            if status_ts is not None and status_ts >= cache_ts:
+                return status_val == "ready"
+        return bool(cached.get("ok"))
+    if status_known:
+        return status_val == "ready"
+    from core import paths
+    try:
+        records = json.loads(Path(paths.data("data", "state", "account_status.json")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(records, dict):
+        return False
+    entry = records if records.get("provider") == driver else records.get(driver)
+    return isinstance(entry, dict) and entry.get("status") == "ready"
+
+
 @router.get("/api/setup/status")
-def api_setup_status():
+def api_setup_status(fast: bool = False):
     """引导状态：Edge / API Key / 知乎登录 / Web 登录 就绪检查。
 
     setup_needed 语义（Web 为默认通道，但已配置任一通道即放行）：
@@ -201,17 +248,18 @@ def api_setup_status():
     edge_ok = bool(EDGE_PATH)
     zhihu_logged_in = os.path.exists(STORAGE_STATE_PATH)
     # v6.6 双路由隔离：API 模式下不触发网页版大模型浏览器探活，仅读取已有内存缓存
-    if LLM_MODE == "api":
-        with _web_llm_cache_lock:
-            cached = _web_llm_cache.get(WEB_DRIVER_NAME)
-        web_ok = bool(cached.get("ok")) if cached else False
+    if fast or LLM_MODE == "api":
+        account_status = _web_account_status_for(WEB_DRIVER_NAME)
+        web_ok = (_last_web_login(WEB_DRIVER_NAME, account_status) if fast else
+                  bool((_web_llm_cache.get(WEB_DRIVER_NAME) or {}).get("ok")))
         web_check_error = None
     else:
         web_ok = _web_llm_logged_in_cached() if edge_ok else False
         web_check_error = _web_llm_check_error() if edge_ok else None
-    account_status = _web_account_status_for(WEB_DRIVER_NAME)
+        account_status = _web_account_status_for(WEB_DRIVER_NAME)
     from config import WEB_DRIVERS
-    web_accounts = [_web_account_status_for(name) for name in sorted(WEB_DRIVERS)]
+    web_accounts = [account_status if name == WEB_DRIVER_NAME else _web_account_status_for(name)
+                    for name in sorted(WEB_DRIVERS)]
     login_running = (_login_thread is not None and _login_thread.is_alive())
     # 登录态失效标记（2026-09-19）：cookie 还在但服务端已不认时，抓取/删除链路
     # 会把页面跳登录页的事实记下来，这里带给前端提示「重新登录知乎」。
