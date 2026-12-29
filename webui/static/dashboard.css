@@ -1,0 +1,875 @@
+/* ============================================================
+   dashboard.css —— 已发布内容看板 · 本地长期数据中心 + 内容分析
+   深色旗舰数据美学：借鉴知乎数据中心交互心智，突破 30 日上限。
+   ============================================================ */
+
+/* ---------- 1. 顶部账号数据中心 Hero ---------- */
+.dc-hero {
+  position: relative;
+  border-radius: 14px;
+  border: 1px solid rgba(99, 102, 241, 0.24);
+  background:
+    radial-gradient(560px 180px at 14% 0%, rgba(56, 189, 248, 0.10), transparent 72%),
+    radial-gradient(520px 180px at 88% 0%, rgba(167, 139, 250, 0.09), transparent 72%),
+    linear-gradient(180deg, #161d2c 0%, #121723 100%);
+  padding: 16px 18px 14px;
+  margin-bottom: 16px;
+  box-shadow: 0 10px 28px rgba(4, 7, 14, 0.34);
+}
+
+.dc-hero-head {
+  display: flex;
+  align-items: center;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.dc-hero-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dc-hero-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #edf2fb;
+  letter-spacing: 0.3px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.dc-hero-title .dc-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.24), rgba(99, 102, 241, 0.24));
+  border: 1px solid rgba(99, 102, 241, 0.35);
+  color: #7dd3fc;
+  font-size: 12px;
+}
+
+.dc-span-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: #7dd3fc;
+  background: rgba(56, 189, 248, 0.10);
+  border: 1px solid rgba(56, 189, 248, 0.26);
+  border-radius: 999px;
+  padding: 2.5px 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dc-span-badge.exceeds {
+  color: #6ee7b7;
+  background: rgba(52, 211, 153, 0.10);
+  border-color: rgba(52, 211, 153, 0.30);
+}
+
+.dc-span-badge .live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 8px currentColor;
+  flex: none;
+}
+
+.dc-hero-controls {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dc-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: rgba(11, 14, 20, 0.72);
+  border: 1px solid rgba(52, 65, 96, 0.65);
+}
+
+.dc-seg-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+
+.dc-seg-btn:hover {
+  color: var(--text);
+}
+
+.dc-seg-btn.sel {
+  color: #fff;
+  background: linear-gradient(135deg, #4f46e5, #6366f1);
+  box-shadow: 0 2px 8px rgba(99, 102, 241, 0.35);
+}
+
+.dc-seg-btn.long-win.sel {
+  background: linear-gradient(135deg, #0284c7, #6366f1);
+  box-shadow: 0 2px 8px rgba(56, 189, 248, 0.32);
+}
+
+/* ---------- 2. 可点选指标卡分组（作品与流量 / 互动数据） ---------- */
+.dc-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  margin-bottom: 13px;
+}
+
+.dc-group-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.dc-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.7px;
+  color: #93a3c0;
+}
+
+.dc-group-tip {
+  font-size: 10.5px;
+  color: var(--muted);
+  opacity: 0.85;
+}
+
+.dc-card-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.dc-mcard {
+  --mc: #38bdf8;
+  appearance: none;
+  position: relative;
+  text-align: left;
+  width: 100%;
+  font-family: inherit;
+  color: var(--text);
+  background: rgba(15, 20, 32, 0.76);
+  border: 1px solid rgba(51, 64, 94, 0.52);
+  border-radius: 11px;
+  padding: 10px 12px 9px;
+  cursor: pointer;
+  overflow: hidden;
+  transition: transform 0.14s ease, border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+
+.dc-mcard::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 2px;
+  background: var(--mc);
+  opacity: 0.28;
+  transition: opacity 0.16s ease, height 0.16s ease;
+}
+
+.dc-mcard:hover {
+  transform: translateY(-1px);
+  border-color: rgba(114, 134, 182, 0.68);
+  background: rgba(20, 27, 42, 0.92);
+}
+
+.dc-mcard:hover::before {
+  opacity: 0.65;
+}
+
+.dc-mcard.sel {
+  border-color: var(--mc);
+  background: linear-gradient(180deg, rgba(24, 33, 52, 0.96), rgba(15, 21, 35, 0.96));
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.04) inset,
+    0 6px 20px rgba(4, 7, 15, 0.42);
+}
+
+.dc-mcard.sel::before {
+  opacity: 1;
+  height: 2.5px;
+  box-shadow: 0 0 10px var(--mc);
+}
+
+.dc-mcard.sel::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(240px 80px at 20% 0%, var(--mc), transparent 72%);
+  opacity: 0.11;
+}
+
+.dc-mc-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.dc-mc-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: #a6b4ce;
+}
+
+.dc-mc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mc);
+  opacity: 0.72;
+  flex: none;
+}
+
+.dc-mcard.sel .dc-mc-name {
+  color: #edf2fb;
+  font-weight: 600;
+}
+
+.dc-mcard.sel .dc-mc-dot {
+  opacity: 1;
+  box-shadow: 0 0 8px var(--mc);
+}
+
+.dc-pop {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.dc-pop.up {
+  color: #6ee7b7;
+  background: rgba(52, 211, 153, 0.12);
+  border: 1px solid rgba(52, 211, 153, 0.25);
+}
+
+.dc-pop.down {
+  color: #fda4af;
+  background: rgba(244, 63, 94, 0.10);
+  border: 1px solid rgba(244, 63, 94, 0.22);
+}
+
+.dc-pop.flat {
+  color: var(--muted);
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.dc-mc-val {
+  margin-top: 5px;
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: #f1f5fd;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dc-mc-val .unit {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--muted);
+  margin-left: 2px;
+}
+
+.dc-mc-foot {
+  margin-top: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.dc-mc-latest {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.dc-mc-latest b {
+  font-weight: 600;
+  color: #93a3c0;
+}
+
+.dc-mc-latest b.hot {
+  color: #fb7185;
+}
+
+.dc-mc-latest b.pos {
+  color: #34d399;
+}
+
+.dc-mc-cum {
+  font-size: 10.5px;
+  color: #6d7c99;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---------- 3. 主趋势图区域 ---------- */
+.dc-chart-box {
+  background: rgba(10, 14, 22, 0.72);
+  border: 1px solid rgba(40, 50, 74, 0.85);
+  border-radius: 12px;
+  padding: 12px 14px 10px;
+}
+
+.dc-chart-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+
+.dc-chart-left {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dc-chart-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #e8eef9;
+}
+
+.dc-chart-title .dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #38bdf8;
+  box-shadow: 0 0 8px currentColor;
+}
+
+.dc-chart-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.dc-chart-meta b {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.dc-chart-opts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dc-opt-btn {
+  appearance: none;
+  border: 1px solid rgba(56, 70, 102, 0.7);
+  background: rgba(20, 26, 40, 0.75);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.dc-opt-btn:hover {
+  color: var(--text);
+  border-color: rgba(129, 140, 248, 0.55);
+}
+
+.dc-opt-btn.on {
+  color: #a5f3fc;
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.dc-opt-btn.on.rate {
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.55);
+  background: rgba(52, 211, 153, 0.12);
+}
+
+.dc-trend-canvas {
+  height: 266px;
+  width: 100%;
+}
+
+.dc-trend-empty {
+  height: 150px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.dc-footnote {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px dashed rgba(44, 56, 82, 0.75);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: #7484a3;
+  line-height: 1.5;
+}
+
+.dc-footnote b {
+  color: #9eb0cf;
+  font-weight: 600;
+}
+
+/* ---------- 4. 作品库结构分析分区 ---------- */
+.dash-section-bar {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 4px 0 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(35, 43, 61, 0.9);
+}
+
+.dash-section-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #e4ecf8;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.dash-section-title .bar-accent {
+  width: 3px;
+  height: 14px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, var(--accent), #38bdf8);
+}
+
+.dash-section-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+/* 升级 6 卡 KPI */
+.stats-kpis .kpi-card {
+  background: linear-gradient(180deg, #1b2334, #161d2b);
+  border-color: rgba(45, 57, 84, 0.85);
+  border-radius: 11px;
+  transition: border-color 0.15s;
+}
+
+.stats-kpis .kpi-card:hover {
+  border-color: rgba(99, 102, 241, 0.45);
+}
+
+/* 图表卡片头部小切换 */
+.stat-mini-tabs {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: rgba(11, 14, 20, 0.65);
+  border: 1px solid var(--border);
+}
+
+.stat-mini-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 10.5px;
+  padding: 2px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.stat-mini-btn:hover {
+  color: var(--text);
+}
+
+.stat-mini-btn.sel {
+  color: #fff;
+  background: rgba(99, 102, 241, 0.72);
+}
+
+/* ---------- 5. 内容分析 / 明细视图（题材快筛 + 表格 / 知乎风卡片） ---------- */
+.dash-genre-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.genre-pill-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  padding: 3.5px 11px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.14s ease;
+}
+
+.genre-pill-btn:hover {
+  color: var(--text);
+  border-color: #3d4f77;
+}
+
+.genre-pill-btn.sel {
+  color: #eef2ff;
+  border-color: var(--accent);
+  background: rgba(99, 102, 241, 0.20);
+}
+
+.genre-pill-btn .cnt {
+  font-size: 10.5px;
+  opacity: 0.78;
+  font-variant-numeric: tabular-nums;
+}
+
+.detail-ctl-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.detail-sort-sel {
+  padding: 4px 24px 4px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 7px center;
+}
+
+.layout-switch {
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+
+.layout-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  padding: 3px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.layout-btn:hover {
+  color: var(--text);
+}
+
+.layout-btn.sel {
+  color: #fff;
+  background: rgba(99, 102, 241, 0.78);
+}
+
+/* 可点击表头排序与近 7 日增量小标 */
+.dash-table thead th.sortable {
+  cursor: pointer;
+  user-select: none;
+  transition: color 0.14s;
+}
+
+.dash-table thead th.sortable:hover {
+  color: var(--text);
+}
+
+.dash-table thead th.sortable.active {
+  color: #93c5fd;
+}
+
+.sort-arrow {
+  font-size: 10px;
+  margin-left: 3px;
+  opacity: 0.85;
+}
+
+.delta-sub {
+  display: block;
+  font-size: 10px;
+  color: #34d399;
+  font-weight: 500;
+  margin-top: 1px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rate-pill {
+  display: inline-block;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 6px;
+  color: var(--muted);
+}
+
+.rate-pill.good {
+  color: #6ee7b7;
+  background: rgba(52, 211, 153, 0.12);
+}
+
+.rate-pill.mid {
+  color: #fcd34d;
+  background: rgba(251, 191, 36, 0.10);
+}
+
+.funnel-cell {
+  font-size: 11.5px;
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.funnel-cell .ctr-sub {
+  display: block;
+  font-size: 10px;
+  color: #7dd3fc;
+}
+
+.muted-dash {
+  color: #52607a;
+}
+
+/* 紧凑高密度数据表：确保 1440px 下 10 列完整可见，无右缘裁切 */
+#dashTable .dash-table thead th,
+#dashTable .dash-table tbody td {
+  padding: 7px 8px;
+}
+
+#dashTable .t-title-line .title-text {
+  max-width: 265px;
+}
+
+#dashTable .cell-metric {
+  gap: 5px;
+}
+
+#dashTable .cell-metric .v {
+  min-width: 34px;
+}
+
+#dashTable .cell-metric .b {
+  width: 28px;
+}
+
+/* ---------- 6. 知乎「内容分析」升级卡片流 ---------- */
+.dash-cards-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+}
+
+.dc-work-card {
+  background: linear-gradient(180deg, #171f2f, #131926);
+  border: 1px solid rgba(45, 57, 84, 0.85);
+  border-radius: 12px;
+  padding: 13px 16px 12px;
+  transition: border-color 0.15s, transform 0.14s, background 0.15s;
+}
+
+.dc-work-card:hover {
+  border-color: rgba(99, 102, 241, 0.52);
+  background: linear-gradient(180deg, #1a2336, #151c2b);
+}
+
+.dc-wc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.dc-wc-hot {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #6ee7b7;
+  background: rgba(52, 211, 153, 0.10);
+  border: 1px solid rgba(52, 211, 153, 0.25);
+  border-radius: 999px;
+  padding: 1.5px 9px;
+}
+
+.dc-wc-title {
+  display: block;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #edf2fb;
+  text-decoration: none;
+  line-height: 1.45;
+  margin-bottom: 5px;
+}
+
+.dc-wc-title:hover {
+  color: var(--accent-2);
+  text-decoration: underline;
+}
+
+.dc-wc-excerpt {
+  font-size: 12.5px;
+  color: #93a3c0;
+  line-height: 1.65;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-bottom: 11px;
+}
+
+.dc-wc-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+  gap: 6px;
+  padding-top: 9px;
+  border-top: 1px solid rgba(40, 50, 74, 0.72);
+}
+
+.dc-wc-m {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: rgba(11, 14, 22, 0.45);
+}
+
+.dc-wc-m .k {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.dc-wc-m .v {
+  font-size: 14px;
+  font-weight: 700;
+  color: #e6edf8;
+  font-variant-numeric: tabular-nums;
+}
+
+.dc-wc-m.likes .v {
+  color: var(--amber);
+}
+
+.dc-wc-m.rate .v {
+  color: #6ee7b7;
+}
+
+.dc-wc-m.funnel .v {
+  color: #7dd3fc;
+}
+
+/* ---------- 响应式适配（1280×820 桌面窗 / 窄窗） ---------- */
+@media (max-width: 1440px) {
+  .dc-hero {
+    padding: 13px 15px 12px;
+  }
+  .dc-mc-val {
+    font-size: 19px;
+  }
+  .dc-trend-canvas {
+    height: 226px;
+  }
+}
+
+@media (max-width: 1120px) {
+  .dc-card-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .dc-trend-canvas {
+    height: 215px;
+  }
+}

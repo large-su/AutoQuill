@@ -176,6 +176,26 @@ def _static_relay_js():
                         headers={"Cache-Control": "no-store"})
 
 
+@app.get("/dashboard.css")
+def _static_dashboard_css():
+    """已发布内容看板样式（独立文件，禁用缓存）。"""
+    p = Path(__file__).resolve().parent / "static" / "dashboard.css"
+    if not p.is_file():
+        raise HTTPException(404, "dashboard.css 未找到")
+    return FileResponse(str(p), media_type="text/css; charset=utf-8",
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.get("/dashboard.js")
+def _static_dashboard_js():
+    """已发布内容看板与本地长期数据中心前端。"""
+    p = Path(__file__).resolve().parent / "static" / "dashboard.js"
+    if not p.is_file():
+        raise HTTPException(404, "dashboard.js 未找到")
+    return FileResponse(str(p), media_type="application/javascript",
+                        headers={"Cache-Control": "no-store"})
+
+
 
 # —— P0 拆分：业务路由按域装配（实现见各 api_*.py / run_manager.py）
 from webui.dashboard_api import register_dashboard

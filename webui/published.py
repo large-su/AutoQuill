@@ -15,6 +15,7 @@ import time
 import threading
 from datetime import datetime
 from pathlib import Path
+from statistics import median
 
 from core import paths
 from webui import _snapshot as _snap
@@ -178,12 +179,17 @@ def _coerce_row(r):
 
 
 def _engagement_rates(r):
-    """按发布天数归一互动（P2：看板新增'日均赞'列，与反馈闭环同口径）。
+    """补充赞读比、正文预览，并按发布天数归一互动。
 
     在原行上追加 likes_per_day / reads_per_day / engagement_per_day
     （互动分 = 赞 + 3×评 + 2.5×藏 + 2×喜欢，/天数）；无法解析日期返回 0。
     """
     out = dict(r)
+    likes = _to_number(r.get("likes"))
+    reads = _to_number(r.get("reads"))
+    out["like_rate"] = round(likes * 100.0 / reads, 2) if reads > 0 else 0.0
+    text = " ".join((r.get("content") or "").split())
+    out["excerpt"] = text[:120] + ("…" if len(text) > 120 else "")
     pd = r.get("publish_date") or ""
     try:
         y, mo, d = (int(x) for x in pd.split("-"))
@@ -195,12 +201,11 @@ def _engagement_rates(r):
         out["reads_per_day"] = 0.0
         out["engagement_per_day"] = 0.0
         return out
-    likes = _to_number(r.get("likes"))
     comments = _to_number(r.get("comments"))
     collects = _to_number(r.get("collects"))
     favors = _to_number(r.get("favors"))
     out["likes_per_day"] = round(likes / age, 2)
-    out["reads_per_day"] = round(_to_number(r.get("reads")) / age, 2)
+    out["reads_per_day"] = round(reads / age, 2)
     out["engagement_per_day"] = round(
         (likes + 3.0 * comments + 2.5 * collects + 2.0 * favors) / age, 2)
     return out
@@ -480,18 +485,19 @@ def load() -> dict:
 
 def filter_rows(rows: list[dict], q="", start="", end="", min_likes=0,
                 min_reads=0, min_comments=0, min_collects=0, min_favors=0,
-                sort="newest", direction="desc") -> list[dict]:
+                sort="newest", direction="desc", genre: str = "") -> list[dict]:
     """筛选 + 搜索 + 排序。
 
     q 匹配标题/正文；start/end 为 YYYY-MM-DD（含）。
     各 min_* 门槛：>0 时生效，0 表示不限。
-    sort: newest | oldest | likes | reads | comments | collects | favors。
-    时间类排序固定新→旧/旧→新；指标类排序默认降序，direction 可传 asc。
+    题材精确匹配。指标类排序默认降序，缺测值在两个方向都排在末尾。
     次级排序：指标类取发布时间，时间类取赞同，让同值条目顺序稳定。
     """
     q = (q or "").strip().lower()
     out = []
     for r in rows:
+        if genre and r.get("genre") != genre:
+            continue
         if q and q not in r["title"].lower() and q not in r["content"].lower():
             continue
         if min_likes and r["likes"] < min_likes:
@@ -511,35 +517,26 @@ def filter_rows(rows: list[dict], q="", start="", end="", min_likes=0,
             continue
         out.append(r)
     sort = sort or "newest"
-    metric = {
-        "likes": "likes", "reads": "reads", "comments": "comments",
-        "collects": "collects", "favors": "favors",
-    }.get(sort)
-    if metric:
-        def key(r):
-            return (r[metric], r["publish_date"] or "0000-00-00")
-        default_dir = "desc"
-    else:
-        def key(r):
-            return (r["publish_date"] or "0000-00-00", r["likes"], r["reads"])
-        default_dir = "asc" if sort == "oldest" else "desc"
-    direction = (direction or default_dir).lower()
-    if direction not in ("asc", "desc"):
-        direction = default_dir
-    out.sort(key=key, reverse=(direction == "desc"))
+    if sort in {"likes", "reads", "comments", "collects", "favors", "like_rate",
+                "likes_per_day", "recent_reads_7d", "recent_likes_7d", "impressions", "ctr"}:
+        known = [r for r in out if r.get(sort) is not None]
+        known.sort(key=lambda r: (r[sort], r["publish_date"] or "0000-00-00"),
+                   reverse=(direction or "").lower() != "asc")
+        known.extend(r for r in out if r.get(sort) is None)
+        return known
+    out.sort(key=lambda r: (r["publish_date"] or "0000-00-00", r["likes"], r["reads"]),
+             reverse=sort != "oldest" and (direction or "").lower() != "asc")
     return out
 
 
 def summarize(rows) -> dict:
     """汇总统计（供看板 KPI 卡使用）。"""
-    if not rows:
-        return {"total": 0, "liked": 0, "sum_likes": 0, "sum_reads": 0,
-                "sum_comments": 0, "sum_collects": 0, "sum_favors": 0,
-                "avg_likes": 0, "avg_reads": 0, "liked_ratio": 0,
-                "date_min": "", "date_max": ""}
     n = len(rows)
     likes = sum(r["likes"] for r in rows)
     reads = sum(r["reads"] for r in rows)
+    comments = sum(r["comments"] for r in rows)
+    collects = sum(r["collects"] for r in rows)
+    favors = sum(r["favors"] for r in rows)
     liked = sum(1 for r in rows if r["likes"] > 0)
     dates = [r["publish_date"] for r in rows if r["publish_date"]]
     return {
@@ -547,14 +544,32 @@ def summarize(rows) -> dict:
         "liked": liked,
         "sum_likes": likes,
         "sum_reads": reads,
-        "sum_comments": sum(r["comments"] for r in rows),
-        "sum_collects": sum(r["collects"] for r in rows),
-        "sum_favors": sum(r["favors"] for r in rows),
+        "sum_comments": comments,
+        "sum_collects": collects,
+        "sum_favors": favors,
+        "like_rate": round(likes * 100.0 / reads, 2) if reads > 0 else 0.0,
+        "collect_rate": round(collects * 100.0 / reads, 2) if reads > 0 else 0.0,
+        "avg_engage": round((likes + comments + collects + favors) / n, 1) if n else 0.0,
+        "median_likes": int(median(r["likes"] for r in rows)) if n else 0,
+        "median_reads": int(median(r["reads"] for r in rows)) if n else 0,
         "avg_likes": int(likes / n) if n else 0,
         "avg_reads": int(reads / n) if n else 0,
         "liked_ratio": int(liked * 100 / n) if n else 0,
         "date_min": min(dates) if dates else "",
         "date_max": max(dates) if dates else "",
+    }
+
+
+def summarize_funnel(rows) -> dict:
+    """只在有曝光观测的作品上计算加权点击率（百分数）。"""
+    covered = [r for r in rows if r.get("impressions") is not None]
+    impressions = sum(r["impressions"] for r in covered)
+    reads = sum(r["reads"] for r in covered)
+    return {
+        "covered": len(covered), "total": len(rows),
+        "sum_impressions": impressions, "sum_reads_covered": reads,
+        "avg_ctr": round(reads * 100.0 / impressions, 2) if impressions > 0 else None,
+        "sum_new_follows": sum(r.get("new_follows") or 0 for r in covered),
     }
 
 

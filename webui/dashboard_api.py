@@ -2,6 +2,7 @@
 import logging
 import re
 import threading
+from collections import Counter
 
 from pydantic import BaseModel
 
@@ -23,13 +24,21 @@ def register_dashboard(app):
                       min_likes: int = 0, min_reads: int = 0,
                       min_comments: int = 0, min_collects: int = 0,
                       min_favors: int = 0, sort: str = "newest",
-                      direction: str = "desc"):
+                      direction: str = "desc", genre: str = ""):
         """已发布内容看板：读最新快照 + 筛选/搜索/排序 + 汇总。"""
-        from webui import published
+        from webui import dashboard_analytics, published
         from core import evolution
         d = published.load()
+        recent, span = dashboard_analytics.get_recent_work_deltas(days=7)
+        genres = Counter()
+        for row in d["rows"]:
+            genres[row["genre"]] += 1
+            delta = recent.get(str(row["aid"]))
+            row["recent_reads_7d"] = delta["reads"] if delta is not None else None
+            row["recent_likes_7d"] = delta["likes"] if delta is not None else None
+            row["recent_span_days"] = span if delta is not None else None
         rows = published.filter_rows(
-            d["rows"], q=q, start=start, end=end,
+            d["rows"], q=q, start=start, end=end, genre=genre,
             min_likes=min_likes, min_reads=min_reads,
             min_comments=min_comments, min_collects=min_collects,
             min_favors=min_favors, sort=sort, direction=direction)
@@ -41,11 +50,20 @@ def register_dashboard(app):
             "total": len(rows),
             "all_total": d["total"],
             "stats": published.summarize(rows),
+            "genres": [{"name": name, "count": n} for name, n in genres.most_common()],
+            "funnel_summary": published.summarize_funnel(rows),
+            "recent_span_days": span or None,
             "generated_at": d["generated_at"],
             "source_file": d["source_file"],
             "refresh": _DASH_REFRESH,
             "feedback_refresh": evolution.refresh_status(),
         }
+
+    @app.get("/api/dashboard/history")
+    def api_dashboard_history(window: str = "30d"):
+        """按北京时间汇总本地历史观测，不触发抓取。"""
+        from webui import dashboard_analytics
+        return dashboard_analytics.get_history_report(window=window)
 
     @app.post("/api/dashboard/refresh")
     def api_dashboard_refresh():

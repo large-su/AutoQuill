@@ -5,6 +5,26 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v6.11.0 — 2026-12-29
+
+### Added
+
+- **本地长期监测数据中心（突破知乎 30 日上限，`webui/dashboard_analytics.py`、`webui/dashboard_api.py`）**：
+  - 新增只读历史监测分析引擎 `webui/dashboard_analytics.py` 及 `GET /api/dashboard/history?window=7d|30d|90d|180d|all` 接口，合并 `data/feedback_archive` 与历史 `published_answers_*.json` 快照、按 UTC+08:00 自然日去重并采用线程安全指纹缓存（73 个快照日 × 500 篇实测缓存命中 P95 约 2.6 ms）；
+  - 采用逐篇高水位增量算法计算每日新增阅读、赞同、收藏、评论、喜欢、赞同率与发布数，自动免疫个别回答展示数值异常回落及早期截断旧文重现污染，跨日未抓取缺口保留实测合并总量并以日均速率展示，绝不插值伪造缺失日；
+  - 整合 `data/state/account_metrics.jsonl` 账号粉丝观测（不暴露账号标识，且在上一对比周期覆盖不足时自动抑制失真环比），提供等长周期环比（百分比与百分点 `pp`）及单篇近 7 日新增阅读/赞同追踪。
+- **「已发布内容看板」全面重构为旗舰深色数据中心 + 内容分析双视图（`webui/static/dashboard.css`、`webui/static/dashboard.js`、`webui/static/index.html`、`webui/server.py`）**：
+  - **账号概览**：顶部新增「账号数据中心」Hero，支持 `近7日 / 近30日 / 近90日 / 近180日 / 全部` 与 `每日新增 / 累计走势` 切换，分组呈现 8 张可点选指标卡（作品与流量：发布数、阅读数、赞同率、粉丝数；互动表现：赞同数、收藏数、评论数、喜欢数），点击任意卡片即切换下方平滑渐变面积趋势图，并支持 `7日均线` 与 `叠加赞同率` 双轴叠加及长周期底部缩放滑块；
+  - **作品库结构分析**：保留筛选口径摘要条、6 维核心 KPI（补充中位数与漏斗 CTR）与 6 张 ECharts 结构图，全面升级为月度发布节奏+月赞同率组合图、含真实曝光/CTR 的横向内容转化漏斗、题材分布扇区点击联动筛选、支持 `赞同 / 阅读 / 赞同率 / 近7日蹿升` 切换且可点击打开原文的高表现榜单，以及带中位数四象限与悬停标题的阅读×赞同散点图；
+  - **内容分析（明细视图）**：新增顶部题材快筛药丸条、快捷排序下拉（新增赞同率、日均赞、近 7 日阅读/赞同增量、曝光、点击率）、可点击排序表头、近 7 日绿色增量小标与曝光/CTR 列，并支持一键在「高密度表格」与知乎内容分析风「带双行正文预览与 8 维指标条的卡片流」之间切换。
+- 新增 `tests/test_dashboard_analytics.py`（15 项离线回归测试）并同步扩展 `tests/test_dashboard_views.py`（9 项结构回归测试）。
+
+### Changed
+
+- **看板代码解耦与接口扩展（`webui/published.py`、`webui/dashboard_api.py`、`webui/static/app.js`）**：
+  - 将看板前端逻辑从 `app.js` 独立拆分至 `dashboard.js` 与 `dashboard.css` 并于 `webui/server.py` 挂载无缓存静态路由；
+  - `GET /api/dashboard` 保持原有字段完全兼容，扩展 `genre` 筛选、`genres` 计数列表、`excerpt` 正文摘要、`like_rate`、`recent_reads_7d` / `recent_likes_7d` 与 `funnel_summary` 漏斗汇总。
+
 ## v6.10.0 — 2026-12-28
 
 ### Added

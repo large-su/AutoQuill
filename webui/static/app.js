@@ -1248,7 +1248,7 @@ function applyLeftMode(id) {
   if (id === "evolution" && window.AutoQuillEvolution) window.AutoQuillEvolution.load();
 }
 
-/* ---------- 已发布内容看板 ---------- */
+/* ---------- 已发布内容看板（共享辅助保留在 app.js，看板主逻辑已迁至 dashboard.js） ---------- */
 
 const trimZero = (s) => {
   if (s.indexOf(".") < 0) return s;
@@ -1263,34 +1263,6 @@ const fmtNum = (v) => {
   return String(n);
 };
 
-const SORT_META = {
-  newest:   { label: "最新发布", dir: "desc" },
-  oldest:   { label: "最早发布", dir: "asc" },
-  likes:    { label: "赞同最多", dir: "desc" },
-  reads:    { label: "阅读最多", dir: "desc" },
-  comments: { label: "评论最多", dir: "desc" },
-  collects: { label: "收藏最多", dir: "desc" },
-  favors:   { label: "喜欢最多", dir: "desc" },
-};
-
-let dashState = {
-  q: "", start: "", end: "",
-  minLikes: 0, minReads: 0, minComments: 0,
-  sort: "newest", direction: "desc",
-  page: 1, pageSize: 50,
-};
-let dashData = { rows: [], total: 0, all_total: 0, stats: {}, generated_at: "", source_file: "" };
-// 看板视图：stats（统计：KPI + 图表）/ detail（明细：筛选 + 表格）。
-// 用户在标题栏切换，选择记 localStorage —— 两个视图互不干扰（2026-09-19 布局重构）
-function _loadDashView() {
-  try { return localStorage.getItem("aqDashView") === "detail" ? "detail" : "stats"; }
-  catch (e) { return "stats"; }
-}
-let dashView = _loadDashView();
-let dashDebounce = null;
-let dashPollTimer = null;
-let dashJustRefreshed = false;
-
 const BS = String.fromCharCode(92);
 function baseName(p) {
   const s = p || "";
@@ -1298,33 +1270,18 @@ function baseName(p) {
   return i >= 0 ? s.slice(i + 1) : (s || "-");
 }
 
-function dashParams() {
-  const p = new URLSearchParams();
-  p.set("q", dashState.q.trim());
-  p.set("start", dashState.start);
-  p.set("end", dashState.end);
-  p.set("min_likes", dashState.minLikes || 0);
-  p.set("min_reads", dashState.minReads || 0);
-  p.set("min_comments", dashState.minComments || 0);
-  p.set("sort", dashState.sort);
-  p.set("direction", dashState.direction);
-  return p.toString();
-}
-
 function _showTaskStatus(elId, html, cls, autoHideMs) {
   const el = $(elId);
+  if (!el) return;
   el.className = "dash-status show" + (cls ? " " + cls : "");
   el.innerHTML = html;
   if (autoHideMs) setTimeout(() => {
     if (el.classList.contains("show")) el.className = "dash-status";
   }, autoHideMs);
 }
-function showDashStatus(html, cls, autoHideMs) { _showTaskStatus("dashStatus", html, cls, autoHideMs); }
-function hideDashStatus() { $("dashStatus").className = "dash-status"; }
 function showDraftStatus(html, cls, autoHideMs) { _showTaskStatus("draftStatus", html, cls, autoHideMs); }
 function hideDraftStatus() { const el = $("draftStatus"); if (el) el.className = "dash-status"; }
 
-const dashHideTimer = { current: null };
 const draftHideTimer = { current: null };
 
 function refreshBarHTML(pct, text) {
@@ -1337,6 +1294,7 @@ function _setTaskBar(pct, text, keepMs, wrapId, fillId, txtId, timerRef) {
   const wrap = $(wrapId);
   const fill = $(fillId);
   const t = $(txtId);
+  if (!wrap || !fill || !t) return;
   if (pct === null || pct === undefined) {
     fill.style.width = "";
     fill.className = "dp-fill indet";
@@ -1349,60 +1307,7 @@ function _setTaskBar(pct, text, keepMs, wrapId, fillId, txtId, timerRef) {
   clearTimeout(timerRef.current);
   if (keepMs) timerRef.current = setTimeout(() => { wrap.hidden = true; }, keepMs);
 }
-function setRefreshBar(pct, text, keepMs) { _setTaskBar(pct, text, keepMs, "dashRefreshHint", "dpFill", "dpText", dashHideTimer); }
 function setDrfBar(pct, text, keepMs) { _setTaskBar(pct, text, keepMs, "draftRefreshHint", "drfFill", "drfText", draftHideTimer); }
-
-async function loadDashboard(keepPage) {
-  if (!keepPage) dashState.page = 1;
-  try {
-    const r = await fetch("/api/dashboard?" + dashParams());
-    const d = await r.json();
-    dashData = d;
-    renderDashHeader(d);
-    renderKpis(d.stats || {}, d.all_total || 0);
-    renderFilterChips();
-    renderCharts(d.rows || []);
-    renderDashTable(d.rows || []);
-    renderSrcInfo(d);
-    const rs = d.refresh || {};
-    if (dashJustRefreshed) {
-      dashJustRefreshed = false;
-      showDashStatus("刷新完成，共 " + (rs.count || 0) + " 条", "ok", 6000);
-    } else if (rs.status === "running") {
-      showDashStatus(refreshBarHTML(rs.pct, rs.progress), "refreshing");
-      setRefreshBar(rs.pct, rs.progress);
-    } else if (rs.status === "error") {
-      showDashStatus("上次刷新失败：" + esc(rs.error), "err", 8000);
-    } else {
-      hideDashStatus();
-    }
-  } catch (e) {
-    $("dashTable").innerHTML = '<div class="dash-empty"><span class="em">⚠️</span>加载失败：' + esc(e.message) + "</div>";
-  }
-}
-
-function renderDashHeader(d) {
-  $("dashCount").innerHTML = "显示 <b>" + (d.total || 0) + "</b> / 共 <b>" + (d.all_total || 0) + "</b> 条";
-  const snap = d.generated_at ? "快照 " + d.generated_at.slice(0, 10) : "快照 · 暂无";
-  $("dashSnap").textContent = snap;
-  $("dashSnap").classList.toggle("ok", !!d.generated_at);
-}
-
-function renderSrcInfo(d) {
-  const gen = d.generated_at ? d.generated_at.replace("T", " ").slice(0, 16) : "无快照";
-  $("dashSrcLine").innerHTML = "快照文件：<b>" + esc(baseName(d.source_file)) + "</b><br>抓取时间：" + esc(gen);
-  const feedback = d.feedback_refresh || {};
-  const statusNames = {done: "完成", error: "失败", running: "进行中", stopped: "已停止", interrupted: "上次中断"};
-  const rows = (feedback.history || []).slice(0, 7);
-  if (rows.length) {
-    $("dashSrcLine").innerHTML += '<details style="margin-top:8px"><summary>最近反馈更新节点</summary>'
-      + rows.map((node) => '<p>' + esc((node.observed_at || node.finished_at || node.started_at || "").replace("T", " ").slice(0, 16))
-        + " · " + (node.source === "automation" ? "每日自动" : "手动") + " · "
-        + esc(statusNames[node.status] || node.status)
-        + (node.status === "done" ? " · " + fmtNum(node.count || 0) + " 篇" : " · " + esc(node.message || "")) + '</p>').join("")
-      + '</details>';
-  }
-}
 
 function kpiCard(label, value, sub, barPct) {
   let bar = "";
@@ -1411,211 +1316,6 @@ function kpiCard(label, value, sub, barPct) {
     bar = '<div class="kpi-bar"><i style="width:' + p + '%"></i></div>';
   }
   return '<div class="kpi-card"><div class="kpi-label">' + esc(label) + '</div><div class="kpi-value">' + value + '</div><div class="kpi-sub">' + esc(sub) + '</div>' + bar + "</div>";
-}
-
-function renderKpis(st, allTotal) {
-  const box = $("dashKpis");
-  const sum = $("dashSummary");
-  if (!st || !st.total) {
-    box.innerHTML = kpiCard("当前结果", "0", "无匹配内容，调整左侧筛选试试");
-    if (sum) sum.innerHTML = "";
-    return;
-  }
-  // 互动率 = 赞同 / 阅读；篇均互动 = (赞+评+藏+喜) / 篇
-  const likeRate = st.sum_reads ? (st.sum_likes * 100 / st.sum_reads) : 0;
-  const engage = st.sum_likes + st.sum_comments + st.sum_collects + st.sum_favors;
-  box.innerHTML =
-    kpiCard("已发布", fmtNum(st.total) + '<span class="sub"> 篇</span>',
-            "有赞 " + st.liked + " · 覆盖 " + st.liked_ratio + "%", st.liked_ratio) +
-    kpiCard("阅读合计", fmtNum(st.sum_reads), "篇均 " + fmtNum(st.avg_reads)) +
-    kpiCard("赞同合计", fmtNum(st.sum_likes), "篇均 " + fmtNum(st.avg_likes)) +
-    kpiCard("评论合计", fmtNum(st.sum_comments),
-            "藏 " + fmtNum(st.sum_collects) + " / 喜 " + fmtNum(st.sum_favors)) +
-    kpiCard("赞同率", likeRate.toFixed(1) + "%", "赞同 ÷ 阅读", likeRate) +
-    kpiCard("篇均互动", fmtNum(Math.round(engage / st.total)), "赞+评+藏+喜 / 篇");
-  if (sum) {
-    const dmin = (st.date_min || "").slice(0, 10), dmax = (st.date_max || "").slice(0, 10);
-    sum.innerHTML =
-      '<span><span class="k">统计口径</span>左侧筛选条件（清空即全量）</span>' +
-      '<span><span class="k">数据窗口</span><b>' + esc(dmin || "—") + " ~ " + esc(dmax || "—") + "</b></span>" +
-      '<span><span class="k">快照总量</span><b>' + fmtNum(allTotal || st.total) + "</b> 篇，本次纳入 <b>" + fmtNum(st.total) + "</b> 篇</span>";
-  }
-}
-
-function activeFilterItems() {
-  const items = [];
-  if (dashState.q.trim()) {
-    items.push({ key: "q", label: "关键词：" + dashState.q.trim(),
-      clean: () => { dashState.q = ""; $("dashQ").value = ""; } });
-  }
-  if (dashState.start || dashState.end) {
-    items.push({ key: "date", label: "时间：" + (dashState.start || "…") + " ~ " + (dashState.end || "…"),
-      clean: () => { dashState.start = ""; dashState.end = ""; $("dashStart").value = ""; $("dashEnd").value = ""; syncQuickSel(); } });
-  }
-  if (dashState.minLikes > 0) {
-    items.push({ key: "minLikes", label: "赞同 ≥ " + dashState.minLikes,
-      clean: () => { dashState.minLikes = 0; $("dashMinLikes").value = "0"; } });
-  }
-  if (dashState.minReads > 0) {
-    items.push({ key: "minReads", label: "阅读 ≥ " + dashState.minReads,
-      clean: () => { dashState.minReads = 0; $("dashMinReads").value = "0"; } });
-  }
-  if (dashState.minComments > 0) {
-    items.push({ key: "minComments", label: "评论 ≥ " + dashState.minComments,
-      clean: () => { dashState.minComments = 0; $("dashMinComments").value = "0"; } });
-  }
-  if (dashState.sort !== "newest") {
-    const meta = SORT_META[dashState.sort] || {};
-    items.push({ key: "sort", label: "排序：" + (meta.label || dashState.sort),
-      clean: () => { dashState.sort = "newest"; dashState.direction = "desc"; $("dashSort").value = "newest"; } });
-  }
-  return items;
-}
-
-function renderFilterChips() {
-  const bar = $("dashFilterbar");
-  const items = activeFilterItems();
-  if (!items.length) { bar.className = "dash-filterbar"; bar.innerHTML = ""; return; }
-  bar.className = "dash-filterbar show";
-  let html = "";
-  for (const it of items) {
-    html += '<span class="f-chip">' + esc(it.label) + '<button data-key="' + it.key + '" title="移除条件">×</button></span>';
-  }
-  html += '<button class="f-btn" id="dashClearAll">清除全部条件</button>';
-  bar.innerHTML = html;
-  bar.querySelectorAll(".f-chip button").forEach((b) => b.addEventListener("click", () => {
-    const it = items.find((x) => x.key === b.dataset.key);
-    if (it) { it.clean(); loadDashboard(); }
-  }));
-  $("dashClearAll").addEventListener("click", () => {
-    dashState.q = ""; dashState.start = ""; dashState.end = "";
-    dashState.minLikes = 0; dashState.minReads = 0; dashState.minComments = 0;
-    dashState.sort = "newest"; dashState.direction = "desc";
-    $("dashQ").value = ""; $("dashStart").value = ""; $("dashEnd").value = "";
-    $("dashMinLikes").value = "0"; $("dashMinReads").value = "0"; $("dashMinComments").value = "0";
-    $("dashSort").value = "newest";
-    syncQuickSel();
-    loadDashboard();
-  });
-}
-
-function renderDashTable(rows) {
-  const total = rows.length;
-  const pageSize = dashState.pageSize;
-  const pages = Math.max(1, Math.ceil(total / pageSize));
-  if (dashState.page > pages) dashState.page = pages;
-  const start = (dashState.page - 1) * pageSize;
-  const end = Math.min(start + pageSize, total);
-  const pageRows = rows.slice(start, end);
-
-  $("dashTableInfo").innerHTML = total
-    ? "第 <b>" + (start + 1) + "-" + end + "</b> 条 / 共 <b>" + total + "</b> 条"
-    : "无匹配内容";
-  $("dashPageNo").textContent = dashState.page + "/" + pages;
-  $("dashPrev").disabled = dashState.page <= 1;
-  $("dashNext").disabled = dashState.page >= pages;
-
-  const wrap = $("dashTable");
-  if (!pageRows.length) {
-    wrap.innerHTML = '<div class="dash-empty"><span class="em">🔍</span>无匹配内容，试试放宽筛选条件</div>';
-    return;
-  }
-  const maxBy = (k) => Math.max(1, ...rows.map((r) => r[k] || 0));
-  const maxLikes = maxBy("likes"), maxReads = maxBy("reads");
-  const maxComments = maxBy("comments"), maxCollects = maxBy("collects"), maxFavors = maxBy("favors");
-  const medals = {};
-  [...rows].sort((a, b) => b.likes - a.likes).slice(0, 3).forEach((r, i) => {
-    medals[r.aid] = ["🥇", "🥈", "🥉"][i];
-  });
-
-  let html = '<table class="dash-table"><thead><tr>'
-    + "<th>标题</th><th>发布时间</th>"
-    + '<th class="t-num">阅读</th><th class="t-num">赞同</th>'
-    + '<th class="t-num">评论</th><th class="t-num">收藏</th><th class="t-num">喜欢</th>'
-    + '<th class="t-num" title="发布后日均赞同（互动分=赞+3×评+2.5×藏+2×喜欢）">日均赞</th>'
-    + "</tr></thead><tbody>";
-  for (const r of pageRows) {
-    html += "<tr>"
-      + '<td class="t-title"><div class="t-title-line">'
-      + (medals[r.aid] ? '<span class="t-medal">' + medals[r.aid] + "</span>" : "")
-      + '<span class="title-text"><a href="' + esc(r.url) + '" target="_blank" rel="noopener" title="' + esc(r.title) + '">' + esc(r.title || "(无标题)") + "</a></span>"
-      + (r.genre ? '<span class="genre-chip">' + esc(r.genre) + "</span>" : "")
-      + "</div></td>"
-      + '<td class="t-date">' + esc(r.publish_date || "-") + "</td>"
-      + metricCell(r.reads, maxReads)
-      + metricCell(r.likes, maxLikes, true)
-      + metricCell(r.comments, maxComments)
-      + metricCell(r.collects, maxCollects)
-      + metricCell(r.favors, maxFavors)
-      + '<td class="t-num"><span class="v">'
-      + (r.likes_per_day == null ? "0.00" : r.likes_per_day.toFixed(2))
-      + '</span><span class="rate-hint" title="日均互动 ' + (r.engagement_per_day || 0) + '">/天</span></td>'
-      + "</tr>";
-  }
-  html += "</tbody></table>";
-  wrap.innerHTML = html;
-}
-
-function metricCell(v, maxv, highlight) {
-  const pct = maxv > 0 ? Math.min(100, Math.round((v / maxv) * 100)) : 0;
-  const cls = highlight ? "cell-metric likes" : "cell-metric";
-  return '<td class="t-num"><span class="' + cls + '"><span class="v">' + fmtNum(v || 0) + '</span><span class="b"><i style="width:' + pct + '%"></i></span></span></td>';
-}
-
-async function refreshDashboard() {
-  const btns = [$("btnDashRefresh"), $("btnDashRefresh2")].filter(Boolean);
-  btns.forEach((b) => (b.disabled = true));
-  setRefreshBar(null, "正在后台抓取…（约 1-3 分钟，可离开此页）");
-  showDashStatus(refreshBarHTML(null, "正在后台抓取最新内容…"), "refreshing");
-  try {
-    const r = await fetch("/api/dashboard/refresh", { method: "POST" });
-    const d = await r.json();
-    if (!d.ok) {
-      setRefreshBar(null, d.message || "刷新未启动");
-      showDashStatus(d.message || "刷新未启动", "err", 6000);
-      return;
-    }
-    if (dashPollTimer) clearInterval(dashPollTimer);
-    dashPollTimer = setInterval(async () => {
-      try {
-        const sr = await fetch("/api/dashboard/refresh/status");
-        const s = await sr.json();
-        if (s.status === "running") {
-          const stage = s.progress || "正在抓取…";
-          setRefreshBar(s.pct ?? null, stage);
-          showDashStatus(refreshBarHTML(s.pct, stage), "refreshing");
-        } else if (s.status === "done") {
-          clearInterval(dashPollTimer); dashPollTimer = null;
-          setRefreshBar(100, "刷新完成，共 " + (s.count || 0) + " 条", 8000);
-          dashJustRefreshed = true;
-          loadDashboard(true);
-        } else if (["error", "stopped", "busy"].includes(s.status)) {
-          clearInterval(dashPollTimer); dashPollTimer = null;
-          // 登录态失效（need_login）：直接给可执行指引，别只说「刷新失败」
-          const errText = s.need_login
-            ? "知乎登录已失效：请点右上角「设置」重新登录知乎，再回来刷新"
-            : ("刷新失败：" + (s.error || ""));
-          setRefreshBar(null, errText);
-          showDashStatus(esc(errText), "err", s.need_login ? 15000 : 8000);
-          loadDashboard(true);
-        }
-      } catch (e) { /* ignore */ }
-    }, 3000);
-  } finally {
-    btns.forEach((b) => (b.disabled = false));
-  }
-}
-
-function resetDashboard() {
-  dashState.q = ""; dashState.start = ""; dashState.end = "";
-  dashState.minLikes = 0; dashState.minReads = 0; dashState.minComments = 0;
-  dashState.sort = "newest"; dashState.direction = "desc";
-  $("dashQ").value = ""; $("dashStart").value = ""; $("dashEnd").value = "";
-  $("dashMinLikes").value = "0"; $("dashMinReads").value = "0"; $("dashMinComments").value = "0";
-  $("dashSort").value = "newest";
-  syncQuickSel();
-  if (dashDebounce) clearTimeout(dashDebounce);
-  loadDashboard();
 }
 
 function isoDate(d) {
@@ -1629,330 +1329,12 @@ function rangeFor(from) {
   if (from === "year") return { start: now.getFullYear() + "-01-01", end: isoDate(now) };
   if (from === "today-7") { const d = new Date(now); d.setDate(d.getDate() - 7); return { start: isoDate(d), end: isoDate(now) }; }
   if (from === "today-30") { const d = new Date(now); d.setDate(d.getDate() - 30); return { start: isoDate(d), end: isoDate(now) }; }
+  if (from === "today-90") { const d = new Date(now); d.setDate(d.getDate() - 90); return { start: isoDate(d), end: isoDate(now) }; }
   return { start: "", end: "" };
 }
-function applyQuick(from) {
-  const r = rangeFor(from);
-  dashState.start = r.start; dashState.end = r.end;
-  $("dashStart").value = r.start; $("dashEnd").value = r.end;
-  syncQuickSel();
-  loadDashboard();
-}
-function syncQuickSel() {
-  document.querySelectorAll(".df-quick .chip-btn").forEach((b) => {
-    const r = rangeFor(b.dataset.from);
-    const active = b.dataset.from === "all"
-      ? (!dashState.start && !dashState.end)
-      : (r.start === dashState.start && r.end === dashState.end);
-    b.classList.toggle("sel", active);
-  });
-}
 
-/* ---------- 已发布内容看板：图表 ---------- */
-
-const EC_TXT = "#dbe3f0", EC_MUTED = "#8a97b3", EC_BORDER = "#2b3550",
-      EC_SPLIT = "#1f2740", EC_PALETTE =
-        ["#6366f1", "#a78bfa", "#34d399", "#fbbf24", "#fb923c",
-         "#f87171", "#60a5fa", "#f472b6"];
-let ecCharts = {};
-
-function ecInit(id) {
-  if (typeof echarts === "undefined") return null;
-  if (!ecCharts[id]) ecCharts[id] = echarts.init(document.getElementById(id));
-  return ecCharts[id];
-}
-function ecBase() {
-  return {
-    color: EC_PALETTE,
-    textStyle: { color: EC_TXT },
-    tooltip: {
-      backgroundColor: "#1a2130", borderColor: EC_BORDER,
-      textStyle: { color: EC_TXT }, confine: true,
-    },
-  };
-}
-
-function applyDashView(view) {
-  dashView = view === "detail" ? "detail" : "stats";
-  try { localStorage.setItem("aqDashView", dashView); } catch (e) { /* 无痕模式忽略 */ }
-  document.querySelectorAll("#dashViewSwitch .view-btn").forEach((b) => {
-    const sel = b.dataset.view === dashView;
-    b.classList.toggle("sel", sel);
-    b.setAttribute("aria-selected", sel ? "true" : "false");
-  });
-  const stats = $("dashViewStats"), detail = $("dashViewDetail");
-  if (stats) stats.hidden = dashView !== "stats";
-  if (detail) detail.hidden = dashView !== "detail";
-  // 统计视图的摘要条已含「总量/筛选口径」，标题栏那两颗 pill 会重复（明细视图保留，
-  // 因为它与表格的「第 X-Y 条 / 共 N 条」口径一致）
-  ["dashCount", "dashSnap"].forEach((id) => {
-    const el = $(id);
-    if (el) el.hidden = dashView === "stats";
-  });
-  // 容器在 hidden 状态下尺寸为 0：切换后必须让 echarts 重新量一次
-  setTimeout(() => Object.values(ecCharts).forEach((c) => c && c.resize()), 30);
-}
-
-function _monthCounts(rows) {
-  const map = {};
-  rows.forEach((r) => {
-    const m = (r.publish_date || "").slice(0, 7);
-    if (m) map[m] = (map[m] || 0) + 1;
-  });
-  const keys = Object.keys(map).sort();
-  return { labels: keys, values: keys.map((k) => map[k]) };
-}
-
-function _bucket(likes) {
-  if (likes <= 0) return "0";
-  if (likes <= 10) return "1-10";
-  if (likes <= 50) return "11-50";
-  if (likes <= 100) return "51-100";
-  if (likes <= 500) return "101-500";
-  return "500+";
-}
-
-function renderCharts(rows) {
-  if (typeof echarts === "undefined") return;
-  const emptyEl = $("dashChartsEmpty");
-  if (!rows.length) {
-    if (emptyEl) emptyEl.hidden = false;
-    Object.keys(ecCharts).forEach((id) => { const c = ecCharts[id]; if (c) c.clear(); });
-    return;
-  }
-  if (emptyEl) emptyEl.hidden = true;
-
-  // 1) 发布量趋势（按月）
-  const tr = _monthCounts(rows);
-  ecInit("chartTrend").setOption({
-    ...ecBase(), grid: { left: 40, right: 16, top: 22, bottom: 34 },
-    tooltip: { ...ecBase().tooltip, trigger: "axis" },
-    xAxis: { type: "category", data: tr.labels,
-      axisLine: { lineStyle: { color: EC_BORDER } },
-      axisLabel: { color: EC_MUTED, interval: Math.max(0, Math.ceil(tr.labels.length / 12) - 1) } },
-    yAxis: { type: "value", axisLabel: { color: EC_MUTED },
-      splitLine: { lineStyle: { color: EC_SPLIT } } },
-    series: [{ type: "bar", data: tr.values, name: "发布数",
-      barMaxWidth: 42,
-      itemStyle: { borderRadius: [4, 4, 0, 0] } }],
-  }, true);
-
-  // 2) 互动分布（赞同分桶）
-  const buckets = ["0", "1-10", "11-50", "51-100", "101-500", "500+"];
-  const counts = buckets.map((b) => rows.filter((r) => _bucket(r.likes) === b).length);
-  const peak = Math.max(...counts);            // 最高峰高亮，扫一眼就知道主区间
-  ecInit("chartDist").setOption({
-    ...ecBase(), grid: { left: 40, right: 16, top: 22, bottom: 34 },
-    xAxis: { type: "category", data: buckets,
-      axisLine: { lineStyle: { color: EC_BORDER } }, axisLabel: { color: EC_MUTED } },
-    yAxis: { type: "value", axisLabel: { color: EC_MUTED },
-      splitLine: { lineStyle: { color: EC_SPLIT } } },
-    series: [{ type: "bar", name: "篇数", barMaxWidth: 42,
-      data: counts.map((v) => ({
-        value: v,
-        itemStyle: {
-          borderRadius: [4, 4, 0, 0],
-          color: v === peak && peak > 0 ? "#a78bfa" : "#5b6796",
-        },
-      })) }],
-  }, true);
-
-  // 3) 互动转化漏斗（篇均）
-  const n = Math.max(rows.length, 1);
-  const avg = (k) => rows.reduce((s, r) => s + (r[k] || 0), 0) / n;
-  ecInit("chartFunnel").setOption({
-    ...ecBase(), tooltip: { ...ecBase().tooltip, formatter: "{b}: {c}" },
-    series: [{ type: "funnel", left: "8%", width: "84%", top: 10, bottom: 10, gap: 2,
-      minSize: "18%", maxSize: "96%", sort: "descending",
-      // 标签放形状内 + 浅色分段：窄卡片下不会被容器边缘裁掉（原来「阅读 1013」被截断）
-      label: { position: "inside", color: "#0f1424", fontWeight: 600, fontSize: 11,
-               formatter: "{b} {c}" },
-      itemStyle: { borderWidth: 0 },
-      data: [
-        { value: Math.round(avg("reads")), name: "阅读", itemStyle: { color: "#a5b4fc" } },
-        { value: Math.round(avg("likes")), name: "赞同", itemStyle: { color: "#c4b5fd" } },
-        { value: Math.round(avg("comments")), name: "评论", itemStyle: { color: "#6ee7b7" } },
-        { value: Math.round(avg("collects")), name: "收藏", itemStyle: { color: "#fcd34d" } },
-        { value: Math.round(avg("favors")), name: "喜欢", itemStyle: { color: "#fdba74" } },
-      ] }],
-  }, true);
-
-  // 4) 阅读 · 赞同 散点
-  const scatter = rows.slice(0, 600).map((r) => [r.reads, r.likes]);
-  ecInit("chartScatter").setOption({
-    ...ecBase(), grid: { left: 46, right: 20, top: 22, bottom: 40 },
-    xAxis: { type: "value", name: "阅读", nameTextStyle: { color: EC_MUTED },
-      axisLabel: { color: EC_MUTED }, splitLine: { lineStyle: { color: EC_SPLIT } } },
-    yAxis: { type: "value", name: "赞同", nameTextStyle: { color: EC_MUTED },
-      axisLabel: { color: EC_MUTED }, splitLine: { lineStyle: { color: EC_SPLIT } } },
-    series: [{ type: "scatter", data: scatter, symbolSize: 6,
-      itemStyle: { color: "rgba(99,102,241,0.65)" } }],
-  }, true);
-
-  // 5) Top 20（按赞同）
-  const top = [...rows].sort((a, b) => b.likes - a.likes).slice(0, 20);
-  const topLabels = top.map((r) => (r.title || "(无标题)").slice(0, 16));
-  ecInit("chartTop").setOption({
-    ...ecBase(), grid: { left: 156, right: 46, top: 8, bottom: 22 },
-    tooltip: { ...ecBase().tooltip, trigger: "axis", axisPointer: { type: "shadow" } },
-    xAxis: { type: "value", axisLabel: { color: EC_MUTED },
-      splitLine: { lineStyle: { color: EC_SPLIT } } },
-    yAxis: { type: "category", data: topLabels, inverse: true,
-      axisLabel: { color: EC_TXT, fontSize: 11, width: 140, overflow: "truncate" },
-      axisLine: { lineStyle: { color: EC_BORDER } } },
-    series: [{ type: "bar", data: top.map((r) => r.likes),
-      barMaxWidth: 22,
-      itemStyle: { borderRadius: [0, 4, 4, 0] } }],
-  }, true);
-
-  // 6) 题材分布（后端已按标题 + 正文识别）
-  const gmap = {};
-  rows.forEach((r) => { const g = r.genre || "其他"; gmap[g] = (gmap[g] || 0) + 1; });
-  const keys = Object.keys(gmap);
-  // 题材种类多、卡片不高：图例竖排放右侧，扇区不再挂外标签（避免拥挤与被裁）
-  ecInit("chartGenre").setOption({
-    ...ecBase(), tooltip: { ...ecBase().tooltip, formatter: "{b}: {c} 篇 ({d}%)" },
-    legend: { orient: "vertical", right: 4, top: "middle", itemWidth: 8, itemHeight: 8,
-              itemGap: 6, textStyle: { color: EC_MUTED, fontSize: 11 } },
-    series: [{ type: "pie", radius: ["46%", "70%"], center: ["34%", "50%"],
-      avoidLabelOverlap: true, label: { show: false }, labelLine: { show: false },
-      data: keys.map((k) => ({ name: k, value: gmap[k] })) }],
-  }, true);
-
-  // 视图刚切换/容器刚显示时尺寸可能为 0 → 统一重算一次
-  Object.values(ecCharts).forEach((c) => c && c.resize());
-}
-
-/* ---------- 已发布内容：筛选待清理 / 删除 ---------- */
-let clRows = [];
-let _clArmPrune = false, _clArmDel = false;
-
-function openClearModal() {
-  if (!$("clBefore").value) {
-    const d = new Date(); d.setMonth(d.getMonth() - 6);
-    $("clBefore").value = d.toISOString().slice(0, 10);
-  }
-  _clArmPrune = _clArmDel = false;
-  $("clPruneBtn").textContent = "移除出看板（本地）";
-  $("clDeleteZhihuBtn").textContent = "从知乎删除（不可逆）";
-  $("clList").innerHTML = '<div class="empty-note">设置条件后点「开始筛选」</div>';
-  $("clCount").textContent = ""; $("clStatus").textContent = "";
-  updateClButtons();
-  $("dashClearMask").classList.add("show");
-}
-
-function clReset() {
-  $("clBefore").value = ""; $("clLikes").value = 5; $("clReads").value = 100;
-  $("clComments").value = 1; $("clCollects").value = 0; $("clFavors").value = 0;
-  openClearModal();
-}
-
-async function runClFilter() {
-  const p = new URLSearchParams({
-    before: $("clBefore").value,
-    max_likes: $("clLikes").value || 0,
-    max_reads: $("clReads").value || 0,
-    max_comments: $("clComments").value || 0,
-    max_collects: $("clCollects").value || 0,
-    max_favors: $("clFavors").value || 0,
-  });
-  _clArmPrune = _clArmDel = false;
-  $("clList").innerHTML = '<div class="empty-note">筛选中…</div>';
-  try {
-    const r = await fetch("/api/dashboard/poor?" + p.toString());
-    const d = await r.json();
-    clRows = d.rows || [];
-    renderClList();
-    $("clCount").textContent = "共 " + d.count + " 条（全部 " + d.all_total + "）";
-  } catch (e) {
-    $("clList").innerHTML = '<div class="empty-note">筛选失败：' + esc(e.message) + "</div>";
-  }
-}
-
-function renderClList() {
-  const box = $("clList");
-  if (!clRows.length) {
-    box.innerHTML = '<div class="empty-note">无匹配内容，试试调低阈值/放宽范围</div>';
-    updateClButtons(); return;
-  }
-  box.innerHTML = clRows.map((r) =>
-    '<div class="cl-item"><label><input type="checkbox" class="cl-check" value="' + esc(r.aid) + '">'
-    + '<span class="ct" title="' + esc(r.title) + '">' + esc(r.title) + "</span>"
-    + (r.genre ? '<span class="genre-chip">' + esc(r.genre) + "</span>" : "")
-    + "</label>"
-    + '<span class="cm">' + esc(r.publish_date) + " · 赞" + fmtNum(r.likes) + " · 读" + fmtNum(r.reads) + " · 评" + fmtNum(r.comments) + "</span></div>"
-  ).join("");
-  box.querySelectorAll(".cl-check").forEach((cb) => cb.addEventListener("change", updateClButtons));
-  updateClButtons();
-}
-
-function selectedAids() {
-  return Array.from(document.querySelectorAll(".cl-check"))
-    .filter((c) => c.checked).map((c) => c.value);
-}
-function setAll(v) {
-  document.querySelectorAll(".cl-check").forEach((c) => (c.checked = v));
-  updateClButtons();
-}
-function updateClButtons() {
-  const n = selectedAids().length;
-  $("clPruneBtn").disabled = n === 0;
-  $("clDeleteZhihuBtn").disabled = n === 0;
-  $("clStatus").textContent = n ? "已选 " + n + " 条" : "";
-}
-
-async function clPrune() {
-  const aids = selectedAids();
-  if (!aids.length) return;
-  if (!_clArmPrune) {
-    _clArmPrune = true; _clArmDel = false;
-    $("clPruneBtn").textContent = "再点一次确认移除 " + aids.length + " 篇";
-    $("clDeleteZhihuBtn").textContent = "从知乎删除（不可逆）";
-    $("clStatus").textContent = "将从看板移除 " + aids.length + " 篇（仅本地，可重新刷新恢复）";
-    return;
-  }
-  try {
-    const r = await fetch("/api/dashboard/prune", { method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ aids }) });
-    const d = await r.json();
-    $("clStatus").textContent = "已移除 " + d.removed + " 条";
-    $("dashClearMask").classList.remove("show");
-    loadDashboard();
-  } catch (e) { $("clStatus").textContent = "移除失败：" + e.message; }
-}
-
-async function clDeleteZhihu() {
-  const aids = selectedAids();
-  if (!aids.length) return;
-  if (!_clArmDel) {
-    _clArmDel = true; _clArmPrune = false;
-    $("clDeleteZhihuBtn").textContent = "再点一次确认删除 " + aids.length + " 篇";
-    $("clPruneBtn").textContent = "移除出看板（本地）";
-    $("clStatus").textContent = "⚠ 将从知乎删除 " + aids.length + " 篇，不可恢复！";
-    return;
-  }
-  const r = await fetch("/api/dashboard/delete-zhihu", { method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ aids }) });
-  const d = await r.json();
-  if (!d.ok) { $("clStatus").textContent = d.message || "未启动"; return; }
-  $("clStatus").textContent = "删除中…"; _clArmDel = false;
-  $("clDeleteZhihuBtn").textContent = "从知乎删除（不可逆）";
-  const poll = setInterval(async () => {
-    try {
-      const sr = await fetch("/api/dashboard/delete-zhihu/status");
-      const s = await sr.json();
-      $("clStatus").textContent = s.status === "running"
-        ? "删除中：" + s.progress : (s.status === "done"
-          ? ("已删除 " + s.deleted + "/" + s.count + " 条"
-           + (s.removed ? "，本地看板同步移除 " + s.removed + " 条" : ""))
-        : (s.need_login
-           ? "知乎登录已失效：请到「设置」重新登录知乎"
-           : "删除失败：" + s.error));
-      if (s.status === "done" || s.status === "error") { clearInterval(poll); loadDashboard(); }
-    } catch (e) { /* ignore */ }
-  }, 3000);
+function loadDashboard(keepPage) {
+  if (window.AutoQuillDashboard) return window.AutoQuillDashboard.load(keepPage);
 }
 
 /* ---------- 草稿箱素材管理 ---------- */
@@ -3274,73 +2656,8 @@ $("modalMask").addEventListener("click", (e) => {
   loadBrowserMode();
   loadAuthors();
   loadProfileSources();
-  // 已发布内容看板
-  $("btnDashRefresh").addEventListener("click", refreshDashboard);
-  $("btnDashRefresh2").addEventListener("click", refreshDashboard);
-  $("btnDashClean").addEventListener("click", openClearModal);
-  $("btnDashClean2").addEventListener("click", openClearModal);
-  $("btnDashApply").addEventListener("click", () => {
-    if (dashDebounce) clearTimeout(dashDebounce);
-    loadDashboard();
-  });
-  $("btnDashReset").addEventListener("click", resetDashboard);
-  ["dashQ", "dashStart", "dashEnd", "dashMinLikes", "dashMinReads", "dashMinComments", "dashSort"].forEach((id) => {
-    const el = $(id);
-    el.addEventListener("change", () => {
-      if (id === "dashQ") dashState.q = el.value;
-      else if (id === "dashStart") dashState.start = el.value;
-      else if (id === "dashEnd") dashState.end = el.value;
-      else if (id === "dashMinLikes") dashState.minLikes = parseInt(el.value || "0", 10) || 0;
-      else if (id === "dashMinReads") dashState.minReads = parseInt(el.value || "0", 10) || 0;
-      else if (id === "dashMinComments") dashState.minComments = parseInt(el.value || "0", 10) || 0;
-      else if (id === "dashSort") { dashState.sort = el.value; dashState.direction = (SORT_META[el.value] || {}).dir || "desc"; }
-      syncQuickSel();
-      if (dashDebounce) clearTimeout(dashDebounce);
-      dashDebounce = setTimeout(() => loadDashboard(), 400);
-    });
-  });
-  $("dashQ").addEventListener("input", () => {
-    dashState.q = $("dashQ").value;
-    if (dashDebounce) clearTimeout(dashDebounce);
-    dashDebounce = setTimeout(() => loadDashboard(), 600);
-  });
-  $("dashQ").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      if (dashDebounce) clearTimeout(dashDebounce);
-      loadDashboard();
-    }
-  });
-  document.querySelectorAll("#pane-dashboard .df-quick .chip-btn").forEach((b) =>
-    b.addEventListener("click", () => applyQuick(b.dataset.from)));
-  document.querySelectorAll("#dashViewSwitch .view-btn").forEach((b) =>
-    b.addEventListener("click", () => applyDashView(b.dataset.view)));
-  applyDashView(dashView);
-  $("dashPrev").addEventListener("click", () => {
-    if (dashState.page > 1) { dashState.page--; renderDashTable(dashData.rows || []); }
-  });
-  $("dashNext").addEventListener("click", () => {
-    const pages = Math.max(1, Math.ceil((dashData.rows || []).length / dashState.pageSize));
-    if (dashState.page < pages) { dashState.page++; renderDashTable(dashData.rows || []); }
-  });
-  $("dashPageSize").addEventListener("change", (e) => {
-    dashState.pageSize = parseInt(e.target.value, 10) || 50;
-    dashState.page = 1;
-    renderDashTable(dashData.rows || []);
-  });
-  window.addEventListener("resize", () => {
-    Object.values(ecCharts).forEach((c) => c && c.resize());
-  });
-  // 已发布内容·筛选待清理
-  $("dashClearClose").addEventListener("click", () => $("dashClearMask").classList.remove("show"));
-  $("dashClearMask").addEventListener("click", (e) => {
-    if (e.target === $("dashClearMask")) $("dashClearMask").classList.remove("show");
-  });
-  $("clFilterBtn").addEventListener("click", runClFilter);
-  $("clResetBtn").addEventListener("click", clReset);
-  $("clAllBtn").addEventListener("click", () => setAll(true));
-  $("clNoneBtn").addEventListener("click", () => setAll(false));
-  $("clPruneBtn").addEventListener("click", clPrune);
-  $("clDeleteZhihuBtn").addEventListener("click", clDeleteZhihu);
+  // 已发布内容看板（事件绑定由 dashboard.js 负责）
+  if (window.AutoQuillDashboard) window.AutoQuillDashboard.init();
   // 草稿箱素材
   $("btnDraftsRefresh").addEventListener("click", refreshDrafts);
   $("btnDraftsRefresh2").addEventListener("click", refreshDrafts);
