@@ -158,7 +158,7 @@ class PureWebFiveSendLoopAndHygieneTest(unittest.TestCase):
         self.assertTrue(result["studio_meta"]["local_verified"])
         self.assertEqual(result["studio_meta"]["web_sends"], 3)
         self.assertEqual(result["studio_meta"]["execution_mode"], "web_soul_form_two_step")
-        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.10.0-soul-form")
+        self.assertEqual(result["studio_meta"]["rubric_version"], "v7.1.0-soul-engine-2")
         self.assertEqual([c.kwargs["reuse_session"] for c in writer.generate.call_args_list],
                          [False, True, True])
         iso.assert_not_called()

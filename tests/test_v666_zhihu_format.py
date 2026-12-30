@@ -182,7 +182,7 @@ class StudioZhihuSpecIntegrationTest(unittest.TestCase):
 
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["studio_meta"]["web_sends"], 2)
-        self.assertEqual(result["studio_meta"]["rubric_version"], "v6.10.0-soul-form")
+        self.assertEqual(result["studio_meta"]["rubric_version"], "v7.1.0-soul-engine-2")
         story = result["story"]
         self.assertNotIn("“", story)
         self.assertNotIn("”", story)

@@ -3017,27 +3017,28 @@
       "writing_files_changed": [],
       "writing_code_id": "4fb52cd1652f73c445327f479064feaca712877f8f4ddc0d5830d5670a8816a9",
       "provenance": "git-tag",
-      "interval_end": "2026-12-29T03:51:21+00:00"
+      "interval_end": "2026-12-29T11:51:21+08:00"
     },
     {
       "version": "7.0.1",
       "tag": "v7.0.1",
-      "commit": null,
-      "source_commit": null,
+      "commit": "fcf25ca9161b1f811617a877634eae3e1320c1cc",
+      "source_commit": "fcf25ca9161b1f811617a877634eae3e1320c1cc",
       "parent": "7617652a7802fab846fc56cedd17f301620467e9",
       "date": "2026-12-29",
-      "released_at": "2026-12-29T03:51:21+00:00",
-      "release_time_source": "build-time-estimate",
+      "released_at": "2026-12-29T11:51:21+08:00",
+      "release_time_source": "git-commit",
       "summary": "v7.0.1: 全栈丝滑响应优化，根治点击卡顿、偶发冻结与轮询抖动 [skip ci]",
       "summaries": [
         "v7.0.1: 全栈丝滑响应优化，根治点击卡顿、偶发冻结与轮询抖动 [skip ci]"
       ],
-      "changed_file_count": 26,
+      "changed_file_count": 27,
       "changed_files": [
         "CHANGELOG.md",
         "README.md",
         "automation/store.py",
         "core/evolution.py",
+        "core/evolution_history.json",
         "core/feedback_archive.py",
         "core/route_metrics.py",
         "core/version.py",
@@ -3064,6 +3065,41 @@
       "change_kind": "engineering",
       "writing_files_changed": [],
       "writing_code_id": "4fb52cd1652f73c445327f479064feaca712877f8f4ddc0d5830d5670a8816a9",
+      "provenance": "git-tag",
+      "interval_end": "2026-12-30T03:00:18+00:00"
+    },
+    {
+      "version": "7.1.0",
+      "tag": "v7.1.0",
+      "commit": null,
+      "source_commit": null,
+      "parent": "fcf25ca9161b1f811617a877634eae3e1320c1cc",
+      "date": "2026-12-30",
+      "released_at": "2026-12-30T03:00:18+00:00",
+      "release_time_source": "build-time-estimate",
+      "summary": "v7.1.0: 升级 Soul Engine 2.1（五件套灵魂蓝图 + 2026 Top 9 情绪同频异构校准 + 题目硬承诺锁死）",
+      "summaries": [
+        "v7.1.0: 升级 Soul Engine 2.1（五件套灵魂蓝图 + 2026 Top 9 情绪同频异构校准 + 题目硬承诺锁死）"
+      ],
+      "changed_file_count": 11,
+      "changed_files": [
+        "CHANGELOG.md",
+        "README.md",
+        "core/detectors.py",
+        "core/story_studio.py",
+        "core/version.py",
+        "installer/AutoQuill.iss",
+        "tests/test_v610_soul_form_two_step.py",
+        "tests/test_v64_yanxuan_and_isolation.py",
+        "tests/test_v65_hooks_and_antiquant.py",
+        "tests/test_v666_zhihu_format.py",
+        "tests/test_v710_soul_engine_v2.py"
+      ],
+      "change_kind": "mixed",
+      "writing_files_changed": [
+        "core/story_studio.py"
+      ],
+      "writing_code_id": "a4cfa868879baf36eb55c1612d07a87c7ab35dc59f2eb120baf18cc16cff32f2",
       "provenance": "working-tree",
       "pending": true,
       "interval_end": null

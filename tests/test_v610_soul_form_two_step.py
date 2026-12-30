@@ -26,12 +26,12 @@ STEP1_REPLY = (
 class SoulStep1AndCrossGenreCalibrationV610Test(unittest.TestCase):
     def test_cross_genre_slices_stay_unrelated_and_zero_pink_elephants(self):
         cases = (
-            ("有没有甜到爆的睡前小短文？", "高烈度反差甜宠", "口吐鸡血", "洗衣服"[:-1]),
-            ("有没有好看的甜的双男主小说？", "高烈度甜向双男主", "口吐鸡血", "洗衣机"),
-            ("有没有什么主角沙雕还有点大病的搞笑文啊？", "高烈度沙雕爆笑", "口吐鸡血", "母债子偿"),
-            ("有没有平平淡淡细水长流的古言小说？", "细水长流古言", "强取豪夺", "洗衣机"),
-            ("有没有女主是恶毒女配的小说？", "清醒恶毒女配/大女主", "强取豪夺", "洗衣机"),
-            ("有没有超级有意思的悬疑小说？", "现实心理悬疑", "备考女官", "强取豪夺"),
+            ("有没有甜到爆的睡前小短文？", "荷尔蒙拉满·双向偏爱高甜", "守宫砂", "口吐鸡血"),
+            ("有没有好看的甜的双男主小说？", "高张力甜向双男主", "守宫砂", "口吐鸡血"),
+            ("有没有什么主角沙雕还有点大病的搞笑文啊？", "真爆笑·清奇脑回路与连环乌龙喜剧", "口吐鸡血", "修仙世界"),
+            ("有没有平平淡淡细水长流的古言小说？", "细水长流古言", "普通社畜", "修仙世界"),
+            ("有没有女主是恶毒女配的小说？", "大格局清醒大女主爽文", "鸡子黄", "修仙世界"),
+            ("有没有超级有意思的悬疑小说？", "现实心理悬疑", "觉空大师", "鸡子黄"),
         )
         pink_elephants = (
             "殡仪馆", "遗体化妆", "凶宅", "鬼屋", "红嫁衣棺材",
@@ -47,8 +47,8 @@ class SoulStep1AndCrossGenreCalibrationV610Test(unittest.TestCase):
             self.assertIn(f"赛道：{expected_track}", p, title)
             self.assertIn(slice_hit_1, p, (title, slice_hit_1))
             self.assertIn(slice_hit_2, p, (title, slice_hit_2))
-            self.assertIn("严禁冒号说明书开场", p)
-            self.assertIn("测谎/读心/听心声", p)
+            self.assertIn("冒号说明书开场", p)
+            self.assertIn("测谎/读心超能力", p)
             self.assertIn("*晚/*舟/*洲/*砚", p)
             self.assertIn("周屿", p)
             self.assertIn("读心测谎", p)
@@ -57,11 +57,11 @@ class SoulStep1AndCrossGenreCalibrationV610Test(unittest.TestCase):
 
     def test_step1_high_voltage_bans_and_mandated_opening_punctuation(self):
         sweet = studio.build_web_soul_step1_prompt("有没有甜到爆的睡前小短文？")
-        self.assertIn("借住半个月", sweet)
-        self.assertIn("多煮一碗饭", sweet)
+        self.assertIn("相亲带清单", sweet)
+        self.assertIn("护工家庭剧", sweet)
 
         comedy = studio.build_web_soul_step1_prompt("有没有沙雕搞笑文？")
-        self.assertIn("合租室友磨牙打呼", comedy)
+        self.assertIn("合租室友磨牙拌嘴", comedy)
 
         mandated = studio.build_web_soul_step1_prompt("以「我死了……」开头写一个悬疑故事")
         self.assertIn("一字不差（含省略号等全部标点）", mandated)
@@ -84,21 +84,21 @@ class FormStep2AndColdStartBenchmarkV610Test(unittest.TestCase):
         for needle in (
             "首句绝不加冒号",
             "导语区 0 具象数字",
-            "单段不超过 38 字",
-            "22%–34%",
+            "单段不超过 36 字",
+            "24%–38%",
             "严禁引入新配角或新支线",
             "4000–5200 字",
-            "严禁丧葬白事、骨灰与灵异鬼怪",
+            "严禁丧葬白事、亲人遗像、骨灰与灵异鬼怪",
         ):
             self.assertIn(needle, p_reuse, needle)
         self.assertNotIn("可选声口微调", p_reuse)
-        self.assertNotIn("【选定开篇与走势蓝图", p_reuse)
+        self.assertNotIn("【选定开篇与五件套蓝图", p_reuse)
 
         p_standalone = studio.build_web_form_step2_prompt(
             "有没有甜到爆的睡前小短文？",
             step1_plan=STEP1_REPLY,
         )
-        self.assertIn("【选定开篇与走势蓝图", p_standalone)
+        self.assertIn("【选定开篇与五件套蓝图", p_standalone)
         self.assertIn("我刚把离婚协议拍到陆停桌角", p_standalone)
 
         p_explicit = studio.build_web_form_step2_prompt("写一个不超过800字的悬疑小故事")
@@ -176,19 +176,19 @@ class WebTwoStepExecutionV610Test(unittest.TestCase):
         self.assertEqual(res["studio_meta"]["web_sends"], 2)
         self.assertFalse(res["studio_meta"]["polished"])
         self.assertEqual(res["studio_meta"]["execution_mode"], "web_soul_form_two_step")
-        self.assertEqual(res["studio_meta"]["rubric_version"], "v6.10.0-soul-form")
+        self.assertEqual(res["studio_meta"]["rubric_version"], "v7.1.0-soul-engine-2")
         self.assertEqual([c.kwargs["reuse_session"] for c in writer.generate.call_args_list],
                          [False, True])
-        # Step 1 发逼神竞选，Step 2 同会话无需重复贴蓝图
-        self.assertIn("【主编终选】", writer.generate.call_args_list[0].args[0])
-        self.assertNotIn("【选定开篇与走势蓝图", writer.generate.call_args_list[1].args[0])
+        # Step 1 发逼神五件套蓝图，Step 2 同会话无需重复贴蓝图
+        self.assertIn("【终选五件套灵魂蓝图】", writer.generate.call_args_list[0].args[0])
+        self.assertNotIn("【选定开篇与五件套蓝图", writer.generate.call_args_list[1].args[0])
 
     def test_broken_session_between_step1_and_step2_passes_plan_standalone(self):
         res, writer = self._run_web([STEP1_REPLY, CLEAN_STORY], can_reuse=False)
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["studio_meta"]["web_sends"], 2)
         step2_prompt = writer.generate.call_args_list[1].args[0]
-        self.assertIn("【选定开篇与走势蓝图", step2_prompt)
+        self.assertIn("【选定开篇与五件套蓝图", step2_prompt)
         self.assertIn("我刚把离婚协议拍到陆停桌角", step2_prompt)
 
     def test_dirty_step2_triggers_send3_polish_and_budget_2_caps_at_two_sends(self):
