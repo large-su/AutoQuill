@@ -39,7 +39,7 @@ let autoSaveRetry = 0;          // 保存失败重试次数（有界，避免死
 
 const AUTO_PLAN_INPUT_IDS = ["autoWinStart", "autoWinEnd", "autoMinGap",
                              "autoGapRatio", "autoJitter", "autoCatchUp",
-                             "autoPauseBusy", "autoPairWritePublish"];
+                             "autoPauseBusy", "autoPairWritePublish", "autoScheduleMode"];
 
 function autoFormBusy() {
   const el = document.activeElement;
@@ -774,6 +774,14 @@ function renderAutoNotices() {
   box.innerHTML = html;
 }
 
+function renderAutoScheduleHint() {
+  const hint = $("autoScheduleHint");
+  if (!hint) return;
+  hint.textContent = ($("autoScheduleMode") || {}).value === "offpeak_peak"
+    ? "按北京时间，优先在 DeepSeek 闲时 5 折时段（12:00–14:00、18:00–09:00）写作，在知乎午晚阅读高峰发布。每天一篇优先晚间，具体分钟随机。"
+    : "排班会把时段等分并随机抖动，保留同类任务的最小间隔。时段外也可提前点「开始自动化」待命。";
+}
+
 function renderAutoTaskConfig() {
   const box = $("autoTaskConfig");
   if (!box) return;
@@ -885,6 +893,8 @@ function renderAutoTaskConfig() {
   if ($("autoCatchUp")) $("autoCatchUp").value = plan.catch_up || "same_day";
   if ($("autoPauseBusy")) $("autoPauseBusy").checked = plan.pause_when_user_busy !== false;
   if ($("autoPairWritePublish")) $("autoPairWritePublish").checked = plan.pair_write_publish !== false;
+  if ($("autoScheduleMode")) $("autoScheduleMode").value = plan.schedule_mode || "random";
+  renderAutoScheduleHint();
   box.querySelectorAll("input,select").forEach(function (el) {
     // input = 边打边存（500ms 防抖）；change = 失焦/回车兜底
     el.addEventListener("input", queueAutoSave);
@@ -909,6 +919,7 @@ function collectAutoPlan() {
   plan.catch_up = ($("autoCatchUp") || {}).value || "same_day";
   plan.pause_when_user_busy = !!($("autoPauseBusy") || {}).checked;
   plan.pair_write_publish = !!($("autoPairWritePublish") || {}).checked;
+  plan.schedule_mode = ($("autoScheduleMode") || {}).value || "random";
   plan.tasks = plan.tasks || {};
   document.querySelectorAll("#autoTaskConfig .auto-task").forEach(function (el) {
     const t = el.dataset.type;
@@ -1030,6 +1041,7 @@ function initAutomationPanel() {
       });
     });
   }
+  if ($("autoScheduleMode")) $("autoScheduleMode").addEventListener("change", renderAutoScheduleHint);
   AUTO_PLAN_INPUT_IDS.forEach(function (id) {
     const el = $(id);
     if (!el) return;

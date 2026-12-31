@@ -153,8 +153,21 @@ def hhmm(t):
     return "%02d:%02d" % (t.hour, t.minute)
 
 
+SCHEDULE_MODES = ("random", "offpeak_peak")
+
+# 北京本地时间，含起止分钟。按配额优先级排列，每档依次为撰写窗口和发布窗口。
+# 一篇优先晚间，两篇午晚各一，深夜用于加量或补位，四篇起才使用早间。
+OFFPEAK_PEAK_SLOTS = {
+    "lunch":   (("12:02", "12:30"), ("12:35", "13:35")),
+    "evening": (("18:08", "19:15"), ("19:30", "21:30")),
+    "night":   (("21:40", "22:25"), ("22:30", "23:20")),
+    "morning": (("08:05", "08:45"), ("09:00", "10:30")),
+}
+
+
 DEFAULT_PLAN = {
     "enabled": False,                 # 总开关（用户点「开始」才置 True）
+    "schedule_mode": "random",
     "window": {"start": "08:00", "end": "23:30"},
     "jitter_minutes": 8,              # 触发点随机抖动上限（±）
     "min_gap_minutes": 60,            # 同类任务最小间隔（用户要求 ≥1 小时）
@@ -195,6 +208,15 @@ def _norm_task(task_type, raw):
         gap = 0
     else:
         gap = raw.get("min_gap_minutes")                 # None = 用计划全局值
+        if gap is not None:
+            try:
+                value = float(gap)
+                if not 5 <= value <= 720:              # 同时排除 NaN 和正负无穷
+                    gap = None
+                elif isinstance(gap, str):
+                    gap = int(value) if value.is_integer() else value
+            except (TypeError, ValueError, OverflowError):
+                gap = None
     out = {
         "enabled": enabled,
         # 每天只有一次的项（打卡）：次数固定 1、不可配
@@ -223,6 +245,8 @@ def normalize_plan(raw):
     raw = raw if isinstance(raw, dict) else {}
     plan = copy.deepcopy(DEFAULT_PLAN)
     plan["enabled"] = bool(raw.get("enabled", False))
+    mode = str(raw.get("schedule_mode") or "").strip().lower()
+    plan["schedule_mode"] = mode if mode in SCHEDULE_MODES else "random"
     win = raw.get("window") if isinstance(raw.get("window"), dict) else {}
     start = parse_hhmm(win.get("start"), parse_hhmm(DEFAULT_PLAN["window"]["start"]))
     end = parse_hhmm(win.get("end"), parse_hhmm(DEFAULT_PLAN["window"]["end"]))

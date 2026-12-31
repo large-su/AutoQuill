@@ -66,6 +66,12 @@ data/state/route_metrics.tmp
 data/state/route_metrics.json.*.tmp
 data/state/relay_tasks.json
 data/state/relay_tasks.json.tmp
+data/state/route_metrics.lock
+data/state/exemplar_recent.json
+data/state/exemplar_recent.tmp
+data/state/exemplar_recent.json.*
+data/state/story_tropes.json
+data/state/story_tropes.*
 
 # Python
 __pycache__/

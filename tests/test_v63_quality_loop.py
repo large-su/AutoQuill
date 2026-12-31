@@ -44,6 +44,8 @@ class StudioStructureGateTest(unittest.TestCase):
         enter(patch.multiple(settings, STORY_DIVERSITY_LEDGER_ENABLE=False,
                              RECENT_NAMES_AVOID_ENABLE=False, STORY_QUALITY_GATE_ENABLE=True,
                              STORY_QUALITY_GATE_MODE="polish_and_shadow",
+                             STORY_QUALITY_V8_ENABLE=False,
+                             STORY_API_EXEMPLAR_MODE="off",
                              STORY_STUDIO_MAX_POLISH_ROUNDS=0,
                              STORY_STUDIO_HYBRID_API_AUX=True))
         enter(patch("llm_client.resolve_kb_llm_config", return_value=AUX))

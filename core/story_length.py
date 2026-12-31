@@ -61,7 +61,7 @@ def explicit_bounds(question):
     return None
 
 
-def resolve_studio_length_policy(title):
+def resolve_studio_length_policy(title, *, manifold_mode=False):
     """Keep question contracts separate from the default editorial targets."""
     bounds = explicit_bounds(title)
     if bounds:
@@ -69,6 +69,13 @@ def resolve_studio_length_policy(title):
         return dict(explicit=True, short_form=high is not None and high <= 1200,
                     target=bounds, floor=low, hard_floor=low, ceiling=high,
                     min_chapters=0, target_chapters=None)
+    if manifold_mode:
+        from config import story as settings
+        floor = int(getattr(settings, "STORY_API_MANIFOLD_MIN_CHARS", 6000) or 6000)
+        ceiling = int(getattr(settings, "STORY_API_MANIFOLD_MAX_CHARS", 11500) or 11500)
+        return dict(explicit=False, short_form=False, target=(7000, 9200),
+                    floor=floor, hard_floor=3500, ceiling=ceiling,
+                    min_chapters=5, target_chapters=8)
     return dict(explicit=False, short_form=False, target=(4000, 5200),
                 floor=3000, hard_floor=2600, ceiling=15000,
                 min_chapters=4, target_chapters=5)

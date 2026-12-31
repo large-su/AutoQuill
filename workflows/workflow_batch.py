@@ -80,7 +80,16 @@ class BatchGenerationMixin:
         from core.story_text import validate_story_format
         use_studio = getattr(self, '_should_use_story_studio', None)
         if use_studio and use_studio():
-            story, ok = self.generate_story_studio(mat['title'], mat['answer'])
+            mat_meta = mat.get('topic_meta') or {}
+            mat_tags = tuple(mat_meta.get('q_topics') or mat.get('topics') or ())
+            state = getattr(self, '_generation_state', None)
+            if state is not None:
+                state.batch_topic_tags = mat_tags
+            try:
+                story, ok = self.generate_story_studio(mat['title'], mat['answer'])
+            finally:
+                if state is not None:
+                    state.batch_topic_tags = None
             mat['studio_meta'] = self.last_studio_meta
         else:
             self.last_studio_meta = None

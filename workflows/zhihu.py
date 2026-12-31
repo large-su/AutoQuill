@@ -24,10 +24,15 @@
 import os
 import time
 import logging
+from collections import Counter
 
 from workflows.base import WorkflowBase
 
 log = logging.getLogger(__name__)
+
+
+class _NoCandidatesRuntimeError(RuntimeError):
+    """所有召回来源均已耗尽，前几波的合格候选仍可参加终选。"""
 
 
 def _verification_input(result):
@@ -49,6 +54,7 @@ class ZhihuWorkflow(WorkflowBase):
     def __init__(self, *, auto_recommend=False):
         from config.story import AUTHOR_PROFILE
         self.auto_recommend = auto_recommend
+        self._reuse_recommend_page = False
         # 作者技能注入：生成时把该作者的蒸馏技能 profile 注入 prompt
         self.author = AUTHOR_PROFILE or None
 
@@ -129,7 +135,9 @@ class ZhihuWorkflow(WorkflowBase):
         候选页偶尔风控/加载抖动导致卡片为空，重试可自愈。
         """
         for attempt in range(retries + 1):
-            browser.open_recommend_page(url)
+            # 并行提取结束时已切回原推荐页，后续波保留滚动位置。空页重试仍重新导航。
+            if attempt or not self._reuse_recommend_page:
+                browser.open_recommend_page(url)
             all_qs = browser.get_recommend_questions(max_cards=40)
             if all_qs:
                 for q in all_qs:
@@ -389,7 +397,7 @@ class ZhihuWorkflow(WorkflowBase):
 
         - 推荐话题自动模式：热题雷达 + 创作中心推荐页 DOM + 故事作者反向召回 三源并行召回；
         - 邀请回答模式：仅扫描邀请页，不调用雷达或作者池；
-        - 仅排除已答/草稿/不可答与显式微题，彻底告别标题关键词黑白名单与赛道硬权重。
+        - 滚动补题同样遵守冷却，所有来源都耗尽后才放回软冷却题。
         """
         from config import story as story_config
         from config.story import MAX_SELECT_SCREENS
@@ -422,6 +430,10 @@ class ZhihuWorkflow(WorkflowBase):
         )
         self._last_recall_counts = dict(recalled.get("counts") or {})
         picked = topic_selector.allocate_verify_batch(recalled, count=count)
+        soft_cooled = recalled.get("soft_cooled_qids") or set()
+        fallback = {q["qid"]: q for q in picked if q["qid"] in soft_cooled}
+        if fallback:
+            picked = []
 
         # 首屏候选全被排除时滚动推荐页扩池（复用全局 excluded_qids 与同一准入排除函数）
         if len(picked) < count and browser is not None:
@@ -450,7 +462,7 @@ class ZhihuWorkflow(WorkflowBase):
                     break
                 fresh = []
                 for q in fresh_raw:
-                    if not isinstance(q, dict):
+                    if not isinstance(q, dict) or q.get("have_answer") is True:
                         continue
                     href = q.get("href") or ""
                     title = q.get("title") or ""
@@ -478,14 +490,19 @@ class ZhihuWorkflow(WorkflowBase):
                 for q in fresh:
                     if len(picked) >= count:
                         break
+                    if q["qid"] in soft_cooled:
+                        fallback.setdefault(q["qid"], q)
+                        continue
                     if q["qid"] not in excluded_qids:
                         excluded_qids.add(q["qid"])
                         excluded_hrefs.add(q["href"])
                         picked.append(q)
 
+        if not picked and fallback:
+            picked = list(fallback.values())[:count]
         if not picked:
             tried = f"（已排除 {len(avoid)} 题）" if avoid else ""
-            raise RuntimeError(
+            raise _NoCandidatesRuntimeError(
                 f"多源召回未发现可用新候选{tried}。可稍后重试，或切换为手动选题。"
             )
 
@@ -668,7 +685,7 @@ class ZhihuWorkflow(WorkflowBase):
                     except ImportError:
                         pass
                     log.warning(f"  ✗ {q['title'][:30]}...：{exc}")
-                    results.append({"q": q, "can_answer": False,
+                    results.append({"q": q, "can_answer": False, "extract_failed": True,
                                     "reason": f"提取异常：{exc}"})
                 finally:
                     try:
@@ -710,110 +727,143 @@ class ZhihuWorkflow(WorkflowBase):
 
         min_ref_chars = int(getattr(story_config, "TOPIC_RADAR_MIN_REF_CHARS", 1200) or 1200)
 
-        candidates = self._select_batch(
-            browser, avoid=attempted, count=PARALLEL_EXTRACT_LIMIT,
-        )
-        attempted.update(q["href"] for q in candidates)
-        results = self._extract_batch_parallel(browser, candidates)
+        min_verified_pool = max(1, int(getattr(story_config, "TOPIC_MIN_VERIFIED_POOL", 3) or 3))
+        max_waves = max(1, int(getattr(story_config, "TOPIC_VERIFY_MAX_WAVES", 3) or 3))
+        require_story_tag = bool(getattr(story_config, "TOPIC_REQUIRE_STORY_TAG", True))
+        allow_verified_broad = bool(getattr(story_config, "TOPIC_BROAD_STORY_EVIDENCE_ENABLE", True))
 
         gate_reject_count = 0
         verified = []
         candidate_logs = []
+        seen_qids = {topic_selector._canonical_qid(value) for value in attempted}
+        recall_counts = Counter()
+        waves_run = 0
+        for wave in range(max_waves):
+            try:
+                self._reuse_recommend_page = wave > 0
+                candidates = self._select_batch(
+                    browser, avoid=attempted, count=PARALLEL_EXTRACT_LIMIT,
+                )
+            except _NoCandidatesRuntimeError:
+                break
+            finally:
+                self._reuse_recommend_page = False
 
-        for r in results:
-            q, raw_answers = _verification_input(r)
-            q_title = q["title"]
-            q_qid = q.get("qid") or topic_selector._canonical_qid(q.get("href"))
-            base_log = {
-                "qid": q_qid,
-                "title": q_title[:80],
-                "source": q.get("source") or q.get("radar_source") or "",
-                "topics": q["topics"],
-                "topic_tier": None,
-                "expand_state": "unknown",
-                "is_paid_yanxuan": False,
-                "daily_pv": q.get("daily_pv"),
-                "daily_new_answers": topic_selector._extract_daily_new_answers(q),
-                "opportunity_s": q.get("opportunity_s"),
-                "verified": False,
-                "reject_reason": "",
-                "selected": False,
-            }
-            if not r.get("can_answer"):
-                base_log["reject_reason"] = f"unanswerable:{r.get('reason') or ''}"
+            wave_candidates = []
+            wave_hrefs = set()
+            for q in candidates:
+                href = q.get("href")
+                qid = topic_selector._canonical_qid(q.get("qid") or href)
+                if not href or href in attempted or href in wave_hrefs or (qid and qid in seen_qids):
+                    continue
+                seen_qids.add(qid)
+                wave_hrefs.add(href)
+                wave_candidates.append(q)
+            if not wave_candidates:
+                break
+            attempted.update(wave_hrefs)
+            waves_run = wave + 1
+            recall_counts.update(getattr(self, "_last_recall_counts", {}) or {})
+            results = self._extract_batch_parallel(browser, wave_candidates)
+            for r in results:
+                q, raw_answers = _verification_input(r)
+                q_title = q["title"]
+                q_qid = q.get("qid") or topic_selector._canonical_qid(q.get("href"))
+                base_log = {
+                    "qid": q_qid,
+                    "wave": waves_run,
+                    "title": q_title[:80],
+                    "source": q.get("source") or q.get("radar_source") or "",
+                    "topics": q["topics"],
+                    "topic_tier": None,
+                    "expand_state": "unknown",
+                    "is_paid_yanxuan": False,
+                    "daily_pv": q.get("daily_pv"),
+                    "daily_new_answers": topic_selector._extract_daily_new_answers(q),
+                    "opportunity_s": q.get("opportunity_s"),
+                    "verified": False,
+                    "reject_reason": "",
+                    "selected": False,
+                }
+                if not r.get("can_answer"):
+                    reason = "extract_failed" if r.get("extract_failed") else "unanswerable"
+                    base_log["reject_reason"] = f"{reason}:{r.get('reason') or ''}"
+                    candidate_logs.append(base_log)
+                    continue
+
+                ver = topic_selector.verify_question_answers(
+                    q,
+                    raw_answers,
+                    min_answer_length=MIN_ANSWER_LENGTH,
+                    min_ref_chars=min_ref_chars,
+                    min_likes=MATERIAL_MIN_LIKES,
+                    likes_gate_enabled=ENABLE_MATERIAL_LIKES_GATE,
+                    unknown_likes_policy=MATERIAL_UNKNOWN_LIKES_POLICY,
+                    story_filter_enabled=ENABLE_STORY_FILTER,
+                    require_story_tag=require_story_tag,
+                    allow_verified_broad=allow_verified_broad,
+                )
+                # 通过时记录实际入选回答；被拒时保留首条预览的诊断信息。
+                evidence = ver.get("verification") or next((a for a in raw_answers if isinstance(a, dict)), {})
+                base_log.update(
+                    topics=ver.get("topics", q["topics"]),
+                    topic_tier=ver.get("topic_tier", "broad"),
+                    topics_missing=ver.get("topics_missing", not q["topics"]),
+                    expand_state=evidence.get("expand_state") or "unknown",
+                    is_paid_yanxuan=evidence.get("is_paid_yanxuan") is True,
+                    has_fiction_disclaimer=evidence.get("has_fiction_disclaimer") is True,
+                )
+                if not ver["verified"]:
+                    if ver.get("likes_rejected") or ver.get("narrative_rejected"):
+                        gate_reject_count += 1
+                    base_log["reject_reason"] = ver.get("reject_reason") or "verify_failed"
+                    base_log["inspected_count"] = ver.get("inspected_count", 0)
+                    candidate_logs.append(base_log)
+                    log.warning("  ✗ 回答实证未通过：%s（%s）",
+                                q_title[:30], base_log["reject_reason"])
+                    continue
+
+                vmeta = ver["verification"]
+                # 仅当开启叙事体实证过滤时，才自动采集高赞故事作者进入反向召回种子池
+                if ENABLE_STORY_FILTER:
+                    for qa in ver.get("qualified_answers") or ():
+                        qfooter = qa.get("footer") or {}
+                        if qfooter.get("author_url"):
+                            topic_selector.record_verified_story_author(
+                                qfooter.get("author_url"),
+                                author_name=qfooter.get("author_name") or "",
+                                likes=qa.get("likes"),
+                            )
+
+                verified_item = {
+                    "q": q,
+                    "title": q_title,
+                    "answer": ver["answer"],
+                    "footer": ver["footer"],
+                    "verification": vmeta,
+                    "_log_ref": base_log,
+                }
+                base_log.update({
+                    "verified": True,
+                    "likes": vmeta.get("best_answer_likes"),
+                    "age_days": vmeta.get("best_answer_age_days"),
+                    "newest_answer_age_days": vmeta.get("newest_answer_age_days"),
+                    "recent_30d_story_count": vmeta.get("recent_30d_story_count"),
+                    "verified_story_count": vmeta.get("verified_story_count"),
+                    "inspected_count": vmeta.get("inspected_count"),
+                })
                 candidate_logs.append(base_log)
-                continue
+                verified.append(verified_item)
 
-            require_story_tag = bool(
-                getattr(story_config, "TOPIC_REQUIRE_STORY_TAG", True)
-            )
-            ver = topic_selector.verify_question_answers(
-                q,
-                raw_answers,
-                min_answer_length=MIN_ANSWER_LENGTH,
-                min_ref_chars=min_ref_chars,
-                min_likes=MATERIAL_MIN_LIKES,
-                likes_gate_enabled=ENABLE_MATERIAL_LIKES_GATE,
-                unknown_likes_policy=MATERIAL_UNKNOWN_LIKES_POLICY,
-                story_filter_enabled=ENABLE_STORY_FILTER,
-                require_story_tag=require_story_tag,
-            )
-            # 通过时记录实际入选回答；被拒时保留首条预览的诊断信息。
-            evidence = ver.get("verification") or next((a for a in raw_answers if isinstance(a, dict)), {})
-            base_log.update(
-                topics=ver.get("topics", q["topics"]),
-                topic_tier=ver.get("topic_tier", "broad"),
-                topics_missing=ver.get("topics_missing", not q["topics"]),
-                expand_state=evidence.get("expand_state") or "unknown",
-                is_paid_yanxuan=evidence.get("is_paid_yanxuan") is True,
-                has_fiction_disclaimer=evidence.get("has_fiction_disclaimer") is True,
-            )
-            if not ver["verified"]:
-                if ver.get("likes_rejected") or ver.get("narrative_rejected"):
-                    gate_reject_count += 1
-                base_log["reject_reason"] = ver.get("reject_reason") or "verify_failed"
-                base_log["inspected_count"] = ver.get("inspected_count", 0)
-                candidate_logs.append(base_log)
-                log.warning("  ✗ 回答实证未通过：%s（%s）",
-                            q_title[:30], base_log["reject_reason"])
-                continue
-
-            vmeta = ver["verification"]
-            # 仅当开启叙事体实证过滤时，才自动采集高赞故事作者进入反向召回种子池
-            if ENABLE_STORY_FILTER:
-                for qa in ver.get("qualified_answers") or ():
-                    qfooter = qa.get("footer") or {}
-                    if qfooter.get("author_url"):
-                        topic_selector.record_verified_story_author(
-                            qfooter.get("author_url"),
-                            author_name=qfooter.get("author_name") or "",
-                            likes=qa.get("likes"),
-                        )
-
-            verified_item = {
-                "q": q,
-                "title": q_title,
-                "answer": ver["answer"],
-                "footer": ver["footer"],
-                "verification": vmeta,
-                "_log_ref": base_log,
-            }
-            base_log.update({
-                "verified": True,
-                "likes": vmeta.get("best_answer_likes"),
-                "age_days": vmeta.get("best_answer_age_days"),
-                "verified_story_count": vmeta.get("verified_story_count"),
-                "inspected_count": vmeta.get("inspected_count"),
-            })
-            candidate_logs.append(base_log)
-            verified.append(verified_item)
+            if len(verified) >= min_verified_pool:
+                break
 
         if not verified:
             topic_selector.record_topic_decision(
-                recall_counts=getattr(self, "_last_recall_counts", None),
+                recall_counts=recall_counts,
                 candidate_logs=candidate_logs,
                 winner=None,
-                summary={"decision_mode": "all_rejected", "verified_count": 0},
+                summary={"decision_mode": "all_rejected", "verified_count": 0, "waves": waves_run},
             )
             log.warning("  本批候选均未通过回答实证（不可答/非故事/低赞/过短），整批重新召回")
             return None, gate_reject_count
@@ -826,23 +876,26 @@ class ZhihuWorkflow(WorkflowBase):
             batch_texts=list(batch_texts or ()),
             decision_history=recent_modes,
         )
+        summary.update(verified_count=len(verified), waves=waves_run)
         for item in verified:
             sel = item.get("_selection") or {}
             log_ref = item.get("_log_ref")
             if isinstance(log_ref, dict):
                 log_ref["opportunity_s"] = sel.get("opportunity_s")
+                log_ref["freshness_multiplier"] = sel.get("freshness_multiplier")
                 log_ref["explore_score"] = sel.get("explore_score")
                 log_ref["similarity"] = sel.get("similarity")
                 log_ref["selected"] = item is best
 
         topic_selector.record_topic_decision(
-            recall_counts=getattr(self, "_last_recall_counts", None),
+            recall_counts=recall_counts,
             candidate_logs=candidate_logs,
             winner=best,
             summary=summary,
         )
 
-        best["q"]["opportunity_s"] = (best.get("_selection") or {}).get("opportunity_s")
+        # 台账沿用原始流量机会分，决策日志另存新鲜度调整后的终选分。
+        best["q"]["opportunity_s"] = (best.get("_selection") or {}).get("base_opportunity_s")
         self._remember_topic(
             best["q"],
             verification=best.get("verification"),
@@ -854,7 +907,7 @@ class ZhihuWorkflow(WorkflowBase):
             "选题实证完成（mode=%s，%d/%d 通过实证）！标题：%s... | 参考=%d字 | 赞=%s | S=%s | sim=%.2f",
             summary.get("decision_mode"),
             len(verified),
-            len(results),
+            len(candidate_logs),
             best["title"][:45],
             len(best["answer"]),
             footer.get("likes"),
@@ -1537,6 +1590,7 @@ class ZhihuWorkflow(WorkflowBase):
                         unknown_likes_policy=MATERIAL_UNKNOWN_LIKES_POLICY,
                         story_filter_enabled=ENABLE_STORY_FILTER,
                         require_story_tag=require_story_tag,
+                        allow_verified_broad=bool(getattr(story_config, "TOPIC_BROAD_STORY_EVIDENCE_ENABLE", True)),
                     )
                     if not ver["verified"]:
                         log.info(f"    ✗ 回答实证未过：{ver.get('reject_reason')}，跳过素材")

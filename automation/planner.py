@@ -23,7 +23,8 @@ import random
 from datetime import datetime, timedelta
 
 from automation.model import (
-    DECOLLISION_MINUTES, TASK_PRIORITY, TASK_TYPES, job_key, parse_hhmm,
+    DECOLLISION_MINUTES, OFFPEAK_PEAK_SLOTS, TASK_PRIORITY, TASK_TYPES,
+    job_key, parse_hhmm,
 )
 
 STATUS_PLANNED = "planned"
@@ -74,6 +75,10 @@ def plan_fingerprint(plan) -> str:
                   for t, cfg in tasks.items()},
         "params": {t: (cfg or {}).get("params") for t, cfg in tasks.items()},
     }
+    # 默认模式沿用旧指纹，升级时保留当天已生成的随机时间轴。
+    mode = plan.get("schedule_mode", "random")
+    if mode != "random":
+        key["schedule_mode"] = mode
     return hashlib.sha1(
         json.dumps(key, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()[:12]
@@ -279,6 +284,22 @@ def _build_repeating_jobs(day, plan, task_type, schedule, counters,
     return out, ctx
 
 
+def _unconsumed_writes(schedule):
+    """已完成或执行中、还没有对应发布记录的撰写，按实际时间优先交接。"""
+    pubs = _done_jobs(schedule, "publish_drafts")
+    consumed = {j.get("paired_write_key") for j in pubs if j.get("paired_write_key")}
+    active = [j for j in _done_jobs(schedule, "full_chain") if j.get("key") not in consumed]
+    active.sort(key=lambda j: str(j.get("finished_at") or j.get("started_at")
+                                  or j.get("planned_at") or ""))
+    # 无配对键的旧发布已经用掉最早的成稿，不能抵扣仍在执行的撰写。
+    unlinked = sum(not j.get("paired_write_key") for j in pubs)
+    if unlinked:
+        done = [j for j in active if j.get("status") == STATUS_DONE]
+        running = [j for j in active if j.get("status") == STATUS_RUNNING]
+        return done[unlinked:] + running
+    return active
+
+
 def _build_paired_jobs(day, plan, schedule, counters, not_before):
     """先写后发：先排撰写，再把发布槽位与撰写作业配对排班。"""
     tasks = plan.get("tasks") or {}
@@ -342,22 +363,7 @@ def _build_paired_jobs(day, plan, schedule, counters, not_before):
         return pd_out, fc_jobs
     slot_limit = min(remaining, limit)
 
-    consumed_keys = {j.get("paired_write_key") for j in schedule
-                     if j.get("type") == "publish_drafts"
-                     and j.get("paired_write_key")
-                     and j.get("status") in _CONSUMED}
-    unlinked_done_pubs = len([j for j in done if not j.get("paired_write_key")])
-    active_fc = [j for j in schedule
-                 if j.get("type") == "full_chain"
-                 and j.get("status") in (STATUS_DONE, STATUS_RUNNING)
-                 and j.get("key") not in consumed_keys]
-    active_fc.sort(key=lambda j: str(j.get("finished_at") or j.get("started_at")
-                                     or j.get("planned_at") or ""))
-    if unlinked_done_pubs > 0:
-        # 已有未配对的旧发布消耗了早先的撰写产出，避免把已发过的早先撰写再次配对。
-        done_only = [j for j in active_fc if j.get("status") == STATUS_DONE]
-        running_only = [j for j in active_fc if j.get("status") == STATUS_RUNNING]
-        active_fc = done_only[unlinked_done_pubs:] + running_only
+    active_fc = _unconsumed_writes(schedule)
     planned_fc = [j for j in fc_jobs
                   if j.get("type") == "full_chain"
                   and j.get("status") == STATUS_PLANNED]
@@ -512,6 +518,232 @@ def _build_paired_jobs(day, plan, schedule, counters, not_before):
     return pd_out, fc_jobs
 
 
+def _minutes_between(start, end):
+    """闭区间内可用的整分钟，秒数向上取整，避免早于实际完成时间加间隔。"""
+    first = start.replace(second=0, microsecond=0)
+    minute = timedelta(minutes=1)
+    if first < start:
+        first += minute
+    return [first + minute * i for i in range((end - first) // minute + 1)]
+
+
+class _PeakLane:
+    """一类任务当日剩余的可选分钟。每次落位同时扣掉同类间隔和跨类避让时间。"""
+
+    def __init__(self, day, plan, task, schedule, counters, not_before):
+        self.day, self.task = day, task
+        cfg = plan["tasks"][task]
+        self.params = cfg.get("params") or {}
+        self.cap = int(cfg["daily_cap"]) if cfg["enabled"] else 0
+        done = _done_jobs(schedule, task)
+        self.seq = max(len(done), int(counters.get(task) or 0))
+        self.left = max(0, self.cap - self.seq)
+        self.jobs = []
+        start, end = _window_bounds(day, plan, cfg)
+        global_start, global_end = _window_bounds(day, plan, {})
+        self.start = max(start, global_start, not_before or start)
+        self.end = min(end, global_end)
+        if not self.left:
+            self.free = []
+            return
+        self.used = {j.get("key") for j in schedule}
+        self.rng = random.Random("%s|%s|%s" % (day, plan_fingerprint(plan), task))
+        gap = float(cfg.get("min_gap_minutes") or plan["min_gap_minutes"])
+        self.gap = timedelta(minutes=max(gap, DECOLLISION_MINUTES))
+        for job in done:
+            stamp = _parse_job_time(job)
+            if stamp:
+                self.start = max(self.start, stamp + timedelta(minutes=gap))
+        self.free = _minutes_between(self.start, self.end)
+
+    def choose(self, lo, hi):
+        options = [t for t in self.free if lo <= t <= hi]
+        return self.rng.choice(options) if options else None
+
+    def place(self, when, other, write=None):
+        while job_key(self.task, self.day, "slot", self.seq) in self.used:
+            self.seq += 1
+        job = {
+            "key": job_key(self.task, self.day, "slot", self.seq),
+            "type": self.task, "planned_at": when.isoformat(),
+            "status": STATUS_PLANNED, "units": 1, "params": dict(self.params), "note": "",
+        }
+        if write:
+            job.update(paired_write_key=write["key"], note=PAIR_WAIT_NOTE)
+            if write.get("status") == STATUS_DONE and write.get("produced_qid"):
+                job["params"]["qid"] = str(write["produced_qid"])
+        self.jobs.append(job)
+        self.seq += 1
+        self.left -= 1
+        self.free = [t for t in self.free if abs(t - when) >= self.gap]
+        other.avoid(when)
+        return job
+
+    def avoid(self, when, *, same_task=False):
+        if not self.free:
+            return
+        separation = self.gap if same_task else timedelta(minutes=DECOLLISION_MINUTES)
+        self.free = [t for t in self.free if abs(t - when) >= separation]
+
+    def result(self):
+        if self.left:
+            self.jobs.append({
+                "key": job_key(self.task, self.day, "overflow", 0),
+                "type": self.task, "planned_at": "", "status": STATUS_SKIPPED,
+                "units": 0, "params": self.params,
+                "note": "剩余 %d 篇排不下，已超出今日可用时段或无法满足间隔" % self.left,
+            })
+        return sorted(self.jobs, key=lambda j: j["planned_at"])
+
+
+def _peak_order(lane):
+    names = list(OFFPEAK_PEAK_SLOTS)
+    if lane.left == 1:
+        names[:2] = ["evening", "lunch"]
+    if lane.cap < 4:
+        names.remove("morning")
+    return names
+
+
+def _spread_extra_writes(writes, pubs, paired):
+    """四档之外按空闲时间铺开。每加一篇就为它选定发布分钟，避免抢占预设档。"""
+    delay = timedelta(minutes=PAIR_PUBLISH_DELAY_MINUTES)
+    count = min(writes.left, len(writes.free))
+    for target in spread_times(writes.start, writes.end, count, 0, writes.rng):
+        if not writes.free:
+            break
+        options = writes.free
+        if paired and pubs.left and pubs.free:
+            latest = pubs.free[-1] - delay
+            options = [t for t in options if t <= latest] or options
+        cheap = [t for t in options if t.hour < 9 or 12 <= t.hour < 14 or t.hour >= 18]
+        when = min(cheap or options, key=lambda t: abs(t - target))
+        write = writes.place(when, pubs)
+        if paired and pubs.left:
+            ready = when + delay
+            # 优先取近处的空隙，给后续稿件留下足够的发布间隔。
+            pub = pubs.choose(ready, ready + timedelta(minutes=30))
+            if pub is None:
+                pub = next((t for t in pubs.free if t >= ready), None)
+            if pub:
+                pubs.place(pub, writes, write)
+
+
+def _build_peak_jobs(day, plan, schedule, counters, not_before):
+    """先选可用档位，按配额安排撰写，再优先交接旧稿、配对新稿，最后补存稿。"""
+    writes = _PeakLane(day, plan, "full_chain", schedule, counters, not_before)
+    pubs = _PeakLane(day, plan, "publish_drafts", schedule, counters, not_before)
+    # 补排避开保留的单次任务和重试，不能靠事后去碰撞推迟原任务。
+    for job in schedule:
+        task = job.get("type")
+        if job.get("status") != STATUS_PLANNED:
+            continue
+        if task not in (writes.task, pubs.task) and TASK_TYPES.get(task, {}).get("job_mode") != "single":
+            continue
+        when = _parse_job_time(job)
+        if when:
+            writes.avoid(when, same_task=task == writes.task)
+            pubs.avoid(when, same_task=task == pubs.task)
+    paired = _pair_write_enabled(plan)
+    delay = timedelta(minutes=PAIR_PUBLISH_DELAY_MINUTES)
+
+    def bounds(window):
+        return tuple(datetime.fromisoformat(day + "T" + t) for t in window)
+
+    slots = {name: (bounds(write), bounds(pub))
+             for name, (write, pub) in OFFPEAK_PEAK_SLOTS.items()}
+    active = _unconsumed_writes(schedule) if paired else []
+    # 已有发布记录（包括真实跳过和保留的重试）不能再为同一稿件补发。
+    reserved = {j.get("paired_write_key") for j in schedule if j.get("type") == pubs.task}
+    active = [j for j in active if j.get("key") not in reserved]
+    # 只有超出撰写配额的发布才可用存稿，配对窗口不足时不能改发旧稿。
+    stock = max(0, pubs.left - len(active) - writes.left) if paired else pubs.left
+
+    def can_pair(name):
+        (lo, hi), (pub_lo, pub_hi) = slots[name]
+        start = max(writes.start, lo)
+        return (start <= min(writes.end, hi)
+                and max(pub_lo, pubs.start, start + delay) <= min(pub_hi, pubs.end))
+
+    write_order = _peak_order(writes)
+    if paired and pubs.left > len(active):
+        # 例如每天一篇但发布只开午间时，优先选择能完整写发的午间档。
+        write_order.sort(key=lambda name: not can_pair(name))
+    pending = []
+    for name in write_order:
+        if not writes.left:
+            break
+        (lo, hi), (pub_lo, pub_hi) = slots[name]
+        if paired and pubs.left > len(active) and max(pub_lo, pubs.start) <= min(pub_hi, pubs.end):
+            hi = min(hi, pubs.end - delay)
+        when = writes.choose(lo, hi)
+        if when:
+            pending.append((writes.place(when, pubs), name))
+
+    used = set()
+    pub_order = _peak_order(pubs)
+    if paired:
+        # 已完成的稿件按实际交接时间找最近可用高峰。新稿优先对应本档。
+        chronological = sorted(slots, key=lambda name: slots[name][1])
+        if pubs.left == 1 and can_pair("evening") and not active:
+            pending.sort(key=lambda item: item[1] != "evening")
+        selected = pending[:max(0, pubs.left - len(active))]
+        selected.sort(key=lambda item: item[0]["planned_at"])
+        candidates = [(j, None) for j in active[:pubs.left]] + selected
+        floor = pubs.start
+        for write, name in candidates:
+            ready = (_parse_job_time(write) or pubs.start) + delay
+            order = [name] if name else []
+            order += [s for s in chronological if s != name and s in pub_order]
+            for slot in order:
+                lo, hi = slots[slot][1]
+                # 实际成稿略晚时，允许仅由写后等待造成的短暂越界。
+                if floor <= hi < ready <= hi + timedelta(minutes=15):
+                    hi = ready + timedelta(minutes=15)
+                when = pubs.choose(max(floor, lo, ready), hi)
+                if when:
+                    pubs.place(when, writes, write)
+                    floor = when + pubs.gap
+                    used.add(slot)
+                    break
+
+    if writes.left and writes.cap > len(slots):
+        _spread_extra_writes(writes, pubs, paired)
+
+    # 存稿先补空缺的午晚高峰，仍有间隔足够的高峰分钟时优先于深夜。
+    if paired:
+        pub_order.sort(key=lambda s: (s not in ("lunch", "evening"), s in used))
+    for name in pub_order:
+        if not stock:
+            break
+        when = pubs.choose(*slots[name][1])
+        if when:
+            pubs.place(when, writes)
+            stock -= 1
+    if stock and pubs.cap > len(slots):
+        for target in spread_times(pubs.start, pubs.end, min(stock, len(pubs.free)), 0, pubs.rng):
+            if not pubs.free:
+                break
+            pubs.place(min(pubs.free, key=lambda t: abs(t - target)), writes)
+    return {"full_chain": writes.result(), "publish_drafts": pubs.result()}
+
+
+def _avoid_peak_jobs(when, start, end, jobs):
+    """单次任务就近避开已选档位，避免统一后推把写作或发布挤出窗口。"""
+    occupied = [datetime.fromisoformat(j["planned_at"]) for j in jobs
+                if j["status"] == STATUS_PLANNED and j["planned_at"]
+                and TASK_TYPES[j["type"]].get("job_mode") != "fixed_daily"]
+    gap = timedelta(minutes=DECOLLISION_MINUTES)
+
+    def available(t):
+        return all(abs(t - other) >= gap for other in occupied)
+
+    if available(when.replace(microsecond=0)):
+        return when
+    return min(filter(available, _minutes_between(start, end)),
+               key=lambda t: abs(t - when), default=None)
+
+
 def _build_schedule(day, plan, schedule=None, counters=None, not_before=None):
     """生成当天作业列表（含去碰撞）。
 
@@ -528,7 +760,9 @@ def _build_schedule(day, plan, schedule=None, counters=None, not_before=None):
     counters = counters or {}
     jobs = []
     pair_jobs = {}
-    if _pair_write_enabled(plan):
+    if plan.get("schedule_mode") == "offpeak_peak":
+        pair_jobs = _build_peak_jobs(day, plan, schedule, counters, not_before)
+    elif _pair_write_enabled(plan):
         pd_jobs, fc_jobs = _build_paired_jobs(
             day, plan, schedule, counters, not_before)
         pair_jobs["publish_drafts"] = pd_jobs
@@ -610,14 +844,17 @@ def _build_schedule(day, plan, schedule=None, counters=None, not_before=None):
             times = spread_times(eff_start, win_end, 1, min_gap, rng,
                                  jitter_minutes=jitter, spread=spread)
             when = times[0] if times else eff_start
+            if plan.get("schedule_mode") == "offpeak_peak":
+                when = _avoid_peak_jobs(when, eff_start, win_end, jobs)
             jobs.append({
                 "key": job_key(task_type, day, "single", 0),
                 "type": task_type,
-                "planned_at": when.replace(microsecond=0).isoformat(),
-                "status": STATUS_PLANNED,
-                "units": remaining,
+                "planned_at": when.replace(microsecond=0).isoformat() if when else "",
+                "status": STATUS_PLANNED if when else STATUS_SKIPPED,
+                "units": remaining if when else 0,
                 "params": dict(cfg.get("params") or {}, count=remaining),
-                "note": "一次跑完（最多 %d %s）" % (remaining, meta["unit"]),
+                "note": ("一次跑完（最多 %d %s）" % (remaining, meta["unit"])
+                         if when else "避让写作与发布后，单次任务时段内无可用时间"),
             })
             continue
         # ★ 数量上限是算出来的：(N-1) * G ≤ W → N ≤ floor(W/G) + 1
@@ -782,6 +1019,51 @@ def _trim_over_quota(now, plan, day_data, done_counts):
                 "%s %s：%s" % (now.strftime("%H:%M"), task_type, job["note"]))
     return schedule
 
+
+def _catch_up_peak_slots(now, plan, day_data, cutoff):
+    """休眠错过常规档位时，整组重选写发窗口，避免分别顺延到同一分钟。"""
+    schedule = day_data.get("schedule", [])
+    keep = []
+    pending = {"full_chain": 0, "publish_drafts": 0}
+    # 重试保留原时间。绑定失败、待人工或重试撰写的发布不能拆成无依赖的存稿发布。
+    protected = {j["key"] for j in schedule if j.get("type") in pending and j.get("key")
+                 and (":retry:" in j["key"] or j.get("status") in
+                      (STATUS_FAILED, STATUS_NEEDS_HUMAN, STATUS_SKIPPED))}
+    protected |= {j["key"] for j in schedule if j.get("key") and j.get("paired_write_key") in protected}
+    missed = 0
+    mixed = False
+    for job in schedule:
+        if job.get("type") not in pending or job.get("status") in _CONSUMED:
+            keep.append(job)
+            continue
+        # 排不下的配额说明随新排班重新生成，既不阻止补排，也不沿用旧占位。
+        if (job.get("status") == STATUS_SKIPPED and ":overflow:" in (job.get("key") or "")
+                and not job.get("planned_at") and job.get("units") == 0):
+            continue
+        # 保留真实历史和特殊作业，只把普通待执行槽位交给排班器。
+        if (job.get("status") != STATUS_PLANNED or job.get("manual") or job.get("dry_run")
+                or job.get("key") in protected or not job.get("planned_at")
+                or ":slot:" not in (job.get("key") or "")):
+            keep.append(job)
+            mixed = True
+            continue
+        pending[job["type"]] += 1
+        if datetime.fromisoformat(job["planned_at"]) <= cutoff:
+            missed += 1
+    if not missed:
+        return protected
+    counters = dict(day_data.get("counters") or {})
+    if mixed:
+        # 仅限制这次重建的数量，不把失败或跳过写进实际完成计数。
+        for task, count in pending.items():
+            reserved = plan["tasks"][task]["daily_cap"] - count
+            counters[task] = max(int(counters.get(task) or 0), reserved)
+    rebuilt = _build_schedule(day_data["date"], plan, keep, counters, now)
+    day_data["schedule"] = keep + rebuilt
+    day_data["rescheduled"] = int(day_data.get("rescheduled") or 0) + missed
+    return protected
+
+
 def apply_catch_up(now, plan, day_data):
     """处理错过的作业（电脑关机 / 程序没开 / 暂停导致）。
 
@@ -795,9 +1077,13 @@ def apply_catch_up(now, plan, day_data):
     """
     policy = plan.get("catch_up", "same_day")
     grace = timedelta(minutes=CATCH_UP_GRACE_MINUTES)
+    protected = set()
+    if policy == "same_day" and plan.get("schedule_mode") == "offpeak_peak":
+        protected = _catch_up_peak_slots(now, plan, day_data, now - grace)
     missed, future, changed = [], [], False
     for job in day_data.get("schedule", []):
-        if job.get("status") != STATUS_PLANNED or not job.get("planned_at"):
+        if (job.get("status") != STATUS_PLANNED or not job.get("planned_at")
+                or job.get("key") in protected):
             continue
         t = datetime.fromisoformat(job["planned_at"])
         if t <= now - grace:

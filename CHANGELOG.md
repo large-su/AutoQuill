@@ -5,6 +5,32 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v7.2.0 — 2027-01-01
+
+### Added
+
+- **API 端 M3 多轮同作者流形条件化（Multi-Turn Assistant-Voice Conditioning）与本地盐选三层范文引擎（`core/reference_corpus.py`、`core/story_studio.py`、`llm_client.py`、`config/story.py`）**：
+  - 彻底突破传统大段抽象规则的「输入熵坍塌」与模型默认先验漂移问题：将真实同圈高赞盐选真迹（约 8,200 字头/中转折/尾干净正文，单行超长稿硬截断保底）放进 Turn 1 `assistant` 角色，在 Turn 2 以全新知乎问题要求同一作者笔力创作全新故事，实测稳定落入高分真迹的 `[r_min, r_max]` 黄金环带——零换皮洗稿、彻底跳出「竹马恋爱军师 / 出轨做年审 / 姑母旧账册 / 双系统宫女 / 老铺子手艺人」固有先验，单篇错峰成本约 ¥0.03–¥0.07；
+  - 新增纯本地零 LLM 三层平滑降级范文检索 `select_exemplar_for_manifold()`（`STORY_API_EXEMPLAR_MODE = "corpus_first"`）：① 优先从本机 `%APPDATA%/AutoQuill/data/reference_corpus/reference_corpus.sqlite3` 按题材标签 + 前 1,500 字严格年代对齐 + 2026 高赞加权 + 忌讳题材全文组装复检 + 脱敏哈希冷却（`data/state/exemplar_recent.json` 仅存 `ex:<16位哈希>`，已加入 `.gitignore`）挑选真迹；② 本机无库或无匹配时自动降级为本题知乎高赞参考回答切片；③ 两者皆无或设为 `"off"` 时平滑回退既有「策划 → 起草」路径；
+  - 新增 API M3 盐选投稿篇幅策略（`STORY_API_MANIFOLD_MIN_CHARS = 6000`、`STORY_API_MANIFOLD_MAX_CHARS = 11500`，自然分 7–9 节，同时 100% 优先服从题目明示字数/视角/指定首句契约）、格式化后双源查重硬门禁（同时对原稿与终稿比对参考回答与流形范文）、第一人称「我」守护、`TropeLedger` 跨篇「查账算账审计」冷却，以及底子受损/硬门禁命中时「换全新范文重摇（无替换范文则回退无条件重摇）」与保长外科手术修订；
+  - `llm_client.call_llm_non_streaming()` 新增完整校验的 `messages=` 多轮入参支持、保留字段防覆盖保护与 `reject_truncated=True` 截断正文拒收机制，并同步透传单篇与批量线程隔离 `topic_tags`（`workflows/workflow_generation.py`、`workflows/workflow_batch.py`）。
+- **DeepSeek-V4 Flash 思考模式、五票铁面独立主编门禁与原子跨进程 API 日预算硬熔断（`llm_client.py`、`llm_token_tracker.py`、`core/route_metrics.py`、`config/model_pricing.json`、`core/story_studio.py`）**：
+  - 适配 `deepseek-v4-flash` 思考模式（`reasoning_effort="low"`，`max_tokens=32768/24576`，思考耗尽触发 `finish_reason="length"` 时在剩余时限与日预算内自动降级关闭思考重试并校验二轮截断态）；
+  - 上线五票独立主编盲审（`feed_card_ctr`、`title_promise`、`logic_realism`、`soul_collect`、`freshness_voice` 满分 50，附模拟知乎 110 字无换行折叠卡预览，强制校验顶层 `hard_defects` 数组并严禁 scores 夹带错位字段；API V8 启用时独立严格拦截无有效复核稿件，同时保持全局 `STORY_QUALITY_GATE_MODE = "polish_and_shadow"` 不影响既有网页端用户）；
+  - 新增 `API_DAILY_BUDGET_GUARD_ENABLE = True`（默认 24 次 / ¥3.00）、北京时间（UTC+8）官方错峰 5 折定价与 `msvcrt`/`fcntl` 跨进程文件锁 fail-closed 原子预算预占：按有效载荷与 `max_tokens` 保守估算预占额，连接建立后不明超时（`ReadTimeout` / `ConnectionError` / HTTP 200 畸形响应）及缺失输入或输出 token 的不完整 usage 均保守保留残余预占，非预算遥测绝不覆盖损坏账本；
+  - 扩展 `core/evolution.py::_compact_studio_meta()` 支持 50 分制总分、五票维度分、`exemplar_source` 与 `api_action` 归档（严禁写入范文标题或正文），并扩展高频 AI 套路人名检测覆盖「`*小满`」等字根（豁免「小满节气」）。
+- **多波次实证选题池、活跃机会乘数与跨轮失败 QID 冷却（`core/topic_selector.py`、`core/topic_radar.py`、`workflows/zhihu.py`）**：
+  - 新增 `TOPIC_MIN_VERIFIED_POOL = 3` 与 `TOPIC_VERIFY_MAX_WAVES = 3` 多波次实证扩池，避免首轮仅剩 1 个幸存题被迫将就；
+  - 新增 `TOPIC_BROAD_STORY_EVIDENCE_ENABLE = True`（泛标签在可见回答实证为故事场时放行）、近期活跃高热问题机会乘数与 `TOPIC_REJECT_COOLDOWN_ENABLE = True` 跨轮失败 QID 冷却。
+- **自动化「错峰写 + 高峰发（`offpeak_peak`）」可切换排班与控制台界面（`automation/model.py`、`automation/planner.py`、`webui/static/index.html`、`webui/static/automation.js`）**：
+  - 新增可切换 `schedule_mode`（`random` 全天随机 vs `offpeak_peak` 精准贴合 DeepSeek 错峰 5 折撰写 + 知乎午/晚阅读高峰发布），Web 控制台排班抽屉新增直观模式切换并保持历史配置向后兼容。
+
+### Fixed
+
+- `core/zhihu_format.py` 新增幂等剥离文末残留独立收尾标记（`end.`、`the end.`、`收尾。`、`（全文完）`、`【完】` 及 8 位以上字母数字 `备案号:...`），不误伤正常叙述句。
+- `core/detectors.py` 强化丧葬白事、骨灰段子与鬼怪灵异全篇扫描拦截（含中后段跨换行写法），同时严格豁免「追妻火葬场」常见言情标签。
+- 新增 `tests/test_v720_manifold_m3.py`、`tests/test_v800_api_studio_v8.py`、`tests/test_v800_topic_selector_pool.py`、`tests/test_v800_offpeak_scheduler.py` 回归套件并经四轮独立只读代码审计清零全部 P0/P1，全量 `tests/run_all.py` **2,183/2,183 全部通过**。
+
 ## v7.1.0 — 2026-12-30
 
 ### Added

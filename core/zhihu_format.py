@@ -48,6 +48,11 @@ _CHAPTER_PURE_OR_MD_RE = re.compile(r"^(?:##\s*\*\*([1-9]\d?)\*\*|([1-9]\d?))$")
 
 # 独立装饰分隔线（非正文内容）
 _DECORATIVE_DIVIDER_RE = re.compile(r"^[\-\*=_~—·•]{3,}\s*$")
+# 末行常见独立收尾标记（仅剥离位于文末的独立标记行，绝不误伤正文句子）
+_TRAILING_END_MARKER_RE = re.compile(
+    r"^(?:end\.?|the\s+end\.?|收尾[。.]?|[（(\[【\-\s—]*(?:全文完|完结|完|正文完)[）)\]】\-\s—。.]*|备案号[:：][A-Za-z0-9_-]{8,})$",
+    re.I,
+)
 
 # 配对 ASCII 双引号（仅限同行且包含中文，避免误伤英文/HTML/JSON）
 _CJK_ASCII_QUOTE_RE = re.compile(r'"([^"\n]*[\u4e00-\u9fff][^"\n]*)"')
@@ -472,6 +477,20 @@ def auto_insert_section_numbers(text, *, min_chars=3000, min_sections=5, max_sec
     return "\n\n".join(out)
 
 
+def _strip_trailing_end_markers(text):
+    """剥离文末残留的独立收尾标记行（end. / 收尾。 / （全文完） / 备案号 等），幂等且不碰正文。"""
+    if not text:
+        return text
+    lines = str(text).split("\n")
+    while lines:
+        last = lines[-1].strip()
+        if not last or _TRAILING_END_MARKER_RE.fullmatch(last):
+            lines.pop()
+        else:
+            break
+    return "\n".join(lines)
+
+
 def format_zhihu_story(text, *, max_para_len=60, trigger_para_len=72):
     """知乎体终稿标准化主入口（确定性、严格幂等、不掩盖元内容故障）。"""
     if not text or not str(text).strip():
@@ -481,6 +500,7 @@ def format_zhihu_story(text, *, max_para_len=60, trigger_para_len=72):
     if story_content_issues(raw):
         return raw
     formatted = strip_structural_labels(raw)
+    formatted = _strip_trailing_end_markers(formatted)
     formatted = normalize_chapter_headings(formatted)
     formatted = _merge_broken_single_newlines(formatted)
     formatted = convert_to_corner_quotes(formatted)
@@ -488,6 +508,7 @@ def format_zhihu_story(text, *, max_para_len=60, trigger_para_len=72):
     formatted = split_zhihu_paragraphs(
         formatted, max_len=max_para_len, trigger_len=trigger_para_len,
     )
+    formatted = _strip_trailing_end_markers(formatted)
     return formatted
 
 

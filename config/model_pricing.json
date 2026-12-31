@@ -1,15 +1,25 @@
 {
-  "_comment": "模型定价（单位：元/百万tokens）。新增模型在此追加条目。",
+  "_comment": "模型定价（单位：元/百万tokens，按官方正价口径；offpeak_discount 为闲时折扣系数）。新增模型在此追加条目。",
   "deepseek-v4-flash": {
-    "input_cache_hit": 0.02,
-    "input_cache_miss": 1.0,
-    "output": 2.0
+    "input_cache_hit": 0.04,
+    "input_cache_miss": 2.0,
+    "output": 8.0,
+    "offpeak_discount": 0.5,
+    "note": "DeepSeek-V4.1-Flash 官方价（高峰输入2/输出8，北京时间闲时5折：12:00-14:00、18:00-09:00及周末）"
+  },
+  "deepseek-flash": {
+    "input_cache_hit": 0.04,
+    "input_cache_miss": 2.0,
+    "output": 8.0,
+    "offpeak_discount": 0.5,
+    "note": "deepseek-v4-flash 响应模型名别名"
   },
   "deepseek-v4-pro": {
-    "input_cache_hit": 0.025,
-    "input_cache_miss": 3.0,
-    "output": 6.0,
-    "note": "2.5折活动价，原价输入12/输出24"
+    "input_cache_hit": 0.30,
+    "input_cache_miss": 9.0,
+    "output": 27.0,
+    "offpeak_discount": 0.5,
+    "note": "DeepSeek-V4 Pro 官方价（高峰缓存命中0.30/未命中9.0/输出27.0，北京时间闲时5折）"
   },
   "mimo-v2.5-pro": {
     "input_cache_hit": 1.40,

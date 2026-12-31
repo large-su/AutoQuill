@@ -734,7 +734,7 @@ def topic_type_multiplier(title, penalty=None):
 
 _FUNERAL_CAREER_RE = re.compile(
     r"入殓师?|遗体化妆|殡仪馆|火葬场|火化间|火化工|哭丧|哭灵|职业哭|"
-    r"白事一条龙|干白事|做白事|给人送终|替人送终|送终专业|抬棺|"
+    r"丧葬|白事一条龙|干白事|做白事|主持.{0,4}(?:葬礼|白事)|骨灰寄存|给人送终|替人送终|送终专业|抬棺|"
     r"扎纸人|扎纸匠|纸扎铺|捞尸人?|缝尸|背尸|赶尸|"
     r"停尸间|太平间|公墓值夜|守墓人?|冥婚|配阴婚|阴亲|冲喜"
 )
@@ -743,20 +743,20 @@ _FUNERAL_PROP_RE = re.compile(
     r"守灵|坟地|坟头|墓碑|火化证明|遗体"
 )
 _BONE_ASH_JOKE_RE = re.compile(
-    r"骨灰盒?.{0,14}(?:做成|撒进|倒进|拌进|拿去|扬了|冲进|当成|"
+    r"骨灰盒?[\s\S]{0,18}(?:做成|撒进|倒进|拌进|拿去|扬了|冲进|当成|"
     r"寄给|快递|到付|塞进|放进|装进|外卖|拍卖|烟花|单车|车筐|面粉)"
 )
 _PORTRAIT_GAG_RE = re.compile(
-    r"(?:抱着|举着|拎着|扛着|拿着).{0,10}遗像.{0,22}(?:闯|冲进|拍卖|竞拍|押|保证金|抵押|相亲|婚礼|公司|谈判)|"
-    r"遗像.{0,14}(?:押在这儿|当保证金|抵押|拍卖|抵债|凑数)"
+    r"(?:抱着|举着|拎着|扛着|拿着)[\s\S]{0,12}遗像[\s\S]{0,24}(?:闯|冲进|拍卖|竞拍|押|保证金|抵押|相亲|婚礼|公司|谈判)|"
+    r"遗像[\s\S]{0,16}(?:押在这儿|当保证金|抵押|拍卖|抵债|凑数)"
 )
 _SUPERNATURAL_HORROR_RE = re.compile(
-    r"鬼魂|女鬼|男鬼|厉鬼|冤魂|孤魂野鬼|恶鬼|撞鬼|闹鬼|鬼屋|凶宅|招魂|驱魔|"
+    r"鬼魂|女鬼|男鬼|厉鬼|冤魂|孤魂野鬼|恶鬼|撞鬼|闹鬼|鬼屋|凶宅|招魂|驱魔|鬼故事|恐怖故事|"
     r"阴间|地府|黑白无常|阴差|鬼市|冥币|阴气森森|厉鬼索命|诈尸|僵尸|降头|邪祟|"
     r"人皮|鬼嘴|恶煞|鬼打墙|借尸还魂|还魂妆|托梦"
 )
 _UNMISTAKABLE_HORROR_HEAD_RE = re.compile(
-    r"人皮|鬼嘴|恶煞|厉鬼|还魂妆|诈尸|女鬼|鬼魂|闹鬼|凶宅|阴间|地府"
+    r"人皮|鬼嘴|恶煞|厉鬼|还魂妆|诈尸|女鬼|鬼魂|闹鬼|凶宅|阴间|地府|鬼故事|恐怖故事"
 )
 
 
@@ -765,8 +765,8 @@ def check_avoided_theme(text, title=""):
     raw = str(text or "").strip()
     if not raw:
         return {"flagged": False, "reason": "", "categories": [], "examples": []}
-    # 豁免常见言情人设词「阴湿男鬼」，避免误伤正常甜虐言情
-    cleaned = raw.replace("阴湿男鬼", "")
+    # 豁免常见言情人设/题材词「阴湿男鬼」「追妻火葬场」，避免误伤正常甜虐言情
+    cleaned = raw.replace("阴湿男鬼", "").replace("追妻火葬场", "")
     head = cleaned[:380]
 
     head_careers = sorted(set(_FUNERAL_CAREER_RE.findall(head)))
@@ -777,20 +777,20 @@ def check_avoided_theme(text, title=""):
     all_props = sorted(set(_FUNERAL_PROP_RE.findall(cleaned)))
     prop_hits = _FUNERAL_PROP_RE.findall(cleaned)
 
-    bone_ash_joke = _BONE_ASH_JOKE_RE.findall(cleaned[:600])
-    portrait_gag = _PORTRAIT_GAG_RE.findall(cleaned[:600])
+    bone_ash_joke = _BONE_ASH_JOKE_RE.findall(cleaned)
+    portrait_gag = _PORTRAIT_GAG_RE.findall(cleaned)
     head_bone_ash_n = head.count("骨灰")
 
     head_ghosts = sorted(set(_SUPERNATURAL_HORROR_RE.findall(head)))
     all_ghosts = sorted(set(_SUPERNATURAL_HORROR_RE.findall(cleaned)))
     ghost_hits = _SUPERNATURAL_HORROR_RE.findall(cleaned)
-    head_unmistakable_horror = sorted(set(_UNMISTAKABLE_HORROR_HEAD_RE.findall(head)))
+    all_unmistakable_horror = sorted(set(_UNMISTAKABLE_HORROR_HEAD_RE.findall(cleaned)))
 
     categories = []
     reasons = []
     examples = []
 
-    if head_careers or len(all_careers) >= 2 or len(career_hits) >= 2:
+    if all_careers:
         ex = (head_careers or all_careers)[:4]
         categories.append("funeral_career")
         reasons.append(f"丧葬白事职业/设定（{'、'.join(ex)}）")
@@ -810,13 +810,13 @@ def check_avoided_theme(text, title=""):
         examples.extend(ex)
 
     if (
-        head_unmistakable_horror
+        all_unmistakable_horror
         or len(head_ghosts) >= 2
         or (head_ghosts and len(ghost_hits) >= 3)
         or len(all_ghosts) >= 3
         or len(ghost_hits) >= 5
     ):
-        ex = (head_unmistakable_horror or head_ghosts or all_ghosts)[:4]
+        ex = (all_unmistakable_horror or head_ghosts or all_ghosts)[:4]
         categories.append("supernatural_horror")
         reasons.append(f"灵异鬼怪/阴间设定（{'、'.join(ex)}）")
         examples.extend(ex)

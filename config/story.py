@@ -20,12 +20,23 @@ __all__ = [
     "TOPIC_AUTHOR_CACHE_TTL_SECONDS", "TOPIC_AUTHOR_SCAN_PER_REFRESH",
     "TOPIC_SIMILARITY_NEAR_DUP", "TOPIC_SIMILARITY_TIE_BAND",
     "TOPIC_STORY_TAGS", "TOPIC_EXCLUDED_TAGS", "TOPIC_REQUIRE_STORY_TAG",
+    "TOPIC_BROAD_STORY_EVIDENCE_ENABLE", "TOPIC_REJECT_COOLDOWN_ENABLE",
+    "TOPIC_MIN_VERIFIED_POOL", "TOPIC_VERIFY_MAX_WAVES",
     "STORY_STUDIO_ENABLE", "STORY_STUDIO_HYBRID_API_AUX",
     "STORY_STUDIO_MAX_POLISH_ROUNDS", "STORY_STUDIO_DEADLINE_SECONDS",
     "STORY_STUDIO_MAX_WEB_SENDS", "STORY_QUALITY_GATE_ENABLE",
     "STORY_QUALITY_GATE_MODE", "STORY_QUALITY_MIN_TOTAL", "STORY_QUALITY_MIN_CTR",
     "STORY_QUALITY_HARD_FLOOR_TOTAL", "STORY_QUALITY_HARD_FLOOR_CTR",
     "STORY_DIVERSITY_LEDGER_ENABLE",
+    # v8.0 API 质量引擎、五票铁面审稿门与每日 API 费用安全熔断
+    "API_DAILY_BUDGET_GUARD_ENABLE", "API_DAILY_MAX_CALLS", "API_DAILY_MAX_RMB",
+    "STORY_API_ALLOW_REROLL", "STORY_QUALITY_V8_ENABLE",
+    "STORY_QUALITY_V8_MIN_TOTAL", "STORY_QUALITY_V8_MIN_CTR",
+    "STORY_QUALITY_V8_MIN_TITLE_PROMISE", "STORY_QUALITY_V8_MIN_LOGIC",
+    "STORY_QUALITY_V8_MIN_SOUL", "STORY_QUALITY_V8_MIN_FRESHNESS",
+    # v7.2.0 多轮同作者流形条件化（M3）与本地盐选语料库三层范文引擎
+    "STORY_API_EXEMPLAR_MODE", "STORY_API_EXEMPLAR_COOLDOWN",
+    "STORY_API_MANIFOLD_MIN_CHARS", "STORY_API_MANIFOLD_MAX_CHARS",
     # v6.6 轻量化网页原语、去风控约束与双路由严格隔离；v6.10.0 网页两步法（先逼神、再保形）
     "ROUTE_ISOLATION_STRICT",
     "WEB_STORY_SOUL_TWO_STEP_ENABLE",
@@ -117,8 +128,9 @@ TOPIC_STORY_TAGS = (
     "情感故事", "职场故事", "悬疑故事",
     "脑洞故事", "治愈故事", "科幻故事", "小说", "短篇小说", "网络小说", "小说创作", "言情",
     "言情小说", "古言", "现言", "幻言", "古代言情", "现代言情", "奇幻小说", "推理小说", "悬疑小说", "同人",
-    "爽文", "甜文", "甜宠文", "虐文", "沙雕文", "沙雕小说", "脑洞文", "现言脑洞", "古言脑洞",
-    "大女主", "大女主文", "追妻火葬场", "先婚后爱", "破镜重圆", "双男主", "双男主文",
+    "爽文", "甜文", "甜宠", "甜宠文", "虐文", "沙雕文", "沙雕小说", "脑洞文", "现言脑洞", "古言脑洞",
+    "大女主", "大女主文", "大女主爽文", "爽文小说", "女配文", "言情文", "古言文", "现言文",
+    "病娇", "追妻火葬场", "先婚后爱", "破镜重圆", "双男主", "双男主文",
     "替身", "白月光", "宫斗", "宫斗文", "宅斗", "宅斗文", "重生", "重生文", "穿越", "系统文", "修仙",
     "脑洞", "逆袭", "打脸", "复仇", "大快人心", "逆风翻盘", "权谋", "古风",
 )
@@ -127,8 +139,14 @@ TOPIC_HARD_EXCLUDED_TAGS = (
     "恐怖故事", "鬼故事", "灵异故事", "民俗故事", "规则怪谈", "都市传说", "志怪",
     "恐怖", "灵异", "鬼怪", "惊悚", "丧葬", "殡仪", "冥婚",
 )
-# v6.8.2：人工接力与自动全链路统一严格限定 A 档明确故事标签（拒绝 B 档泛标签与无官方标签题）。
+# v6.8.2：人工接力与自动全链路默认要求故事标签；
+# v8.0：新增 TOPIC_BROAD_STORY_EVIDENCE_ENABLE，对 B 档泛标签在可见回答实证为故事场（盐选/虚构声明/≥2条长叙事故事）时放行，
+# 同时启用失败 QID 跨轮冷却与多波次验证池（攒够 ≥3 个合格候选再终选）。
 TOPIC_REQUIRE_STORY_TAG = True
+TOPIC_BROAD_STORY_EVIDENCE_ENABLE = True
+TOPIC_REJECT_COOLDOWN_ENABLE = True
+TOPIC_MIN_VERIFIED_POOL = 3
+TOPIC_VERIFY_MAX_WAVES = 3
 TOPIC_EXCLUDED_TAGS = (
     "娱乐圈", "明星", "演员", "歌手", "网红", "综艺", "电影", "电视剧", "动漫", "八卦",
     "绯闻", "娱乐", "影视", "影视演员", "社会新闻", "时政", "国际政治", "财经", "股票", "基金",
@@ -159,12 +177,37 @@ WEB_TOPIC_SCREEN_MODE = "local"
 WEB_BATCH_SCORE_MODE = "local"
 WEB_ORIGINALITY_MODE = "local"
 STORY_QUALITY_GATE_ENABLE = True
-STORY_QUALITY_GATE_MODE = "polish_and_shadow"  # 或 strict_enforce
+STORY_QUALITY_GATE_MODE = "polish_and_shadow"  # 保持网页端兼容；API 五票门禁由 STORY_QUALITY_V8_ENABLE 独立严格执行
 STORY_QUALITY_MIN_TOTAL = 32  # 四项，各 10 分
 STORY_QUALITY_MIN_CTR = 8
 STORY_QUALITY_HARD_FLOOR_TOTAL = 26
 STORY_QUALITY_HARD_FLOOR_CTR = 6
 STORY_DIVERSITY_LEDGER_ENABLE = True
+
+# v8.0 API 每日调用与花费硬熔断（防止 API 账单失控；仅约束业务调用，不影响手动连通测试）
+API_DAILY_BUDGET_GUARD_ENABLE = True
+API_DAILY_MAX_CALLS = 24
+API_DAILY_MAX_RMB = 3.0
+
+# v8.0 API 五票铁面主编门禁与智能重摇/外科手术修订（5 项各 10 分，满分 50）
+STORY_API_ALLOW_REROLL = True
+STORY_QUALITY_V8_ENABLE = True
+STORY_QUALITY_V8_MIN_TOTAL = 38
+STORY_QUALITY_V8_MIN_CTR = 8
+STORY_QUALITY_V8_MIN_TITLE_PROMISE = 8
+STORY_QUALITY_V8_MIN_LOGIC = 7
+STORY_QUALITY_V8_MIN_SOUL = 7
+STORY_QUALITY_V8_MIN_FRESHNESS = 7
+
+# v7.2.0 API 多轮同作者流形条件化（M3）与本地盐选语料库范文引擎
+#   "corpus_first"（默认）：优先从本机 SQLite 盐选库按题材/年代动态匹配未近期使用的高赞真迹；
+#                           无本地库/无匹配时自动降级到本题知乎参考回答；两者皆无则回退策划→起草。
+#   "ref_only"            ：仅使用本题知乎参考回答；
+#   "off"                 ：关闭 M3 范文流形引擎，直接走策划→起草路径。
+STORY_API_EXEMPLAR_MODE = "corpus_first"
+STORY_API_EXEMPLAR_COOLDOWN = 15
+STORY_API_MANIFOLD_MIN_CHARS = 6000
+STORY_API_MANIFOLD_MAX_CHARS = 11500
 
 # 选题模式："manual" = 手动选题 / "auto" = 全自动评分选题
 QUESTION_SELECT_MODE = "auto"

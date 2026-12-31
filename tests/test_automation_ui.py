@@ -107,6 +107,55 @@ process.stdout.write(elements.autoHint.textContent);
         self.assertIn("全链路撰写 冷却至 12:36", proc.stdout)
         self.assertIn("到期自动重试", proc.stdout)
 
+    def test_schedule_mode_round_trips_and_updates_hint(self):
+        runner = r"""
+const fs = require('fs'), vm = require('vm');
+const listeners = {};
+const elements = {
+  autoTaskConfig: {childElementCount: 0, querySelectorAll: () => [], addEventListener: () => {}},
+  autoScheduleMode: {value: '', addEventListener: (type, fn) => (listeners[type] ??= []).push(fn)},
+  autoScheduleHint: {textContent: ''},
+};
+for (const id of ['Start', 'Stop', 'Pause', 'RunNow', 'DryRun', 'Refresh']) {
+  elements['auto' + id + 'Btn'] = {addEventListener: () => {}};
+}
+const context = {
+  console, listeners,
+  $: id => elements[id] || null,
+  esc: value => String(value), applyLeftMode: () => {},
+  document: {activeElement: null, querySelectorAll: () => [], body: {classList: {toggle: () => {}}}},
+  setTimeout: () => 0, clearTimeout: () => {},
+};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8') + `
+initAutomationPanel();
+autoData = {plan: {tasks: {}}, summary: {per_type: {}}};
+renderAutoTaskConfig();
+if ($('autoScheduleMode').value !== 'random') throw new Error('legacy default missing');
+$('autoScheduleMode').value = 'offpeak_peak';
+listeners.input.forEach(fn => fn());
+if (!autoDirty) throw new Error('input did not queue save');
+autoDirty = false;
+listeners.change.forEach(fn => fn());
+if (!autoDirty) throw new Error('change did not queue save');
+if (!$('autoScheduleHint').textContent.includes('DeepSeek')) throw new Error('stale hint');
+autoData.plan = collectAutoPlan();
+autoDirty = false;  // Simulate acknowledgement of the saved plan.
+$('autoScheduleMode').value = 'random';
+renderAutoTaskConfig();
+if ($('autoScheduleMode').value !== 'offpeak_peak') throw new Error('mode not rendered');
+$('autoScheduleMode').value = 'random';
+listeners.change.forEach(fn => fn());
+if (!$('autoScheduleHint').textContent.includes('随机')) throw new Error('random hint missing');
+const out = collectAutoPlan();
+roundTrip = JSON.stringify({mode: out.schedule_mode});`, context, {timeout: 1000});
+process.stdout.write(context.roundTrip);
+"""
+        proc = subprocess.run([self.node, "-e", runner, self.script],
+                              capture_output=True, text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["mode"], "random")
+
 
 if __name__ == "__main__":
     unittest.main()

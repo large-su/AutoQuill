@@ -230,7 +230,7 @@ def _normalize_observation(entry, pool, period):
             entry, "new_answer_num", "new_answers", "daily_new_answers",
             "new_answer_count")),
         "answer_num": _to_int_or_none(_field(
-            entry, "answer_num", "answers", "answer_count")),
+            entry, "answer_num", "answers", "answer_count", "total_answers", "total_answer_num")),
         "followers": _to_int_or_none(_field(
             entry, "followers", "follower_count", "follower_num", "follow_num", "concern_num")),
         "hot_label_type": _to_int_or_none(_field(

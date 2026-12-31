@@ -5,10 +5,10 @@
 # 三个正交原语（纯本地计算，0 额外 Web LLM 发送，0 模型 API 调用）：
 #
 #   1. recall()  多源召回（热题雷达 + 创作中心推荐页 + 故事作者反向召回）
-#                仅排除：已答/草稿/不可答、have_answer、显式短篇幅微题
+#                排除已答/草稿/不可答、显式微题与冷却中的问题
 #   2. verify()  回答实证（检查同一问题页前几条可见回答是否为真实高互动故事，
-#                官方标签优先，缺失时仅拦截明确的八卦和摘抄题）
-#   3. select()  全局近重复过滤 → 故事标签优先 → 同层机会排序与探索配额
+#                泛标签可由盐选、虚构声明或多条合格叙事回答佐证）
+#   3. select()  全局近重复过滤 → 实时流量与合格回答新鲜度排序 → 探索配额
 #                + 决策遥测（topic_decisions.jsonl）
 # ============================================================
 
@@ -21,6 +21,7 @@ import math
 import pathlib
 import re
 import statistics
+import threading
 import time
 
 from core import paths
@@ -32,6 +33,11 @@ _MIN_FALLBACK_NEW_ANSWERS = 2.0
 _MAX_STORY_AUTHORS = 25
 _AUTHOR_MIN_DISCOVER_LIKES = 500
 _MAX_DECISION_LOG_LINES = 500
+_REJECT_LOCK = threading.Lock()
+_REJECT_RETENTION = 7 * 86400
+_HARD_REASONS = ("excluded_tag", "excluded_title", "avoided_theme", "unanswerable")
+_SOFT_REASONS = ("too_short", "not_story", "broad_tag", "broad_no_story_arena",
+                 "missing_story_tag", "low_likes", "no_visible_answers")
 
 _PEOPLE_URL_RE = re.compile(
     r"^(https?://(?:www\.)?zhihu\.com/people/[^/?#]+)",
@@ -101,7 +107,9 @@ def _normalized_topic_list(topics) -> list[str]:
 
 def classify_question_topics(topics, title="") -> dict:
     """官方标签按整词判定。硬排除用户忌讳题材（鬼怪/灵异/丧葬）优先于故事标签。"""
-    normalized = _normalized_topic_list(topics)[:12]
+    from core.detectors import check_avoided_theme
+
+    normalized = _normalized_topic_list(topics)
     story_tags = set(_normalized_topic_list(_story_cfg("TOPIC_STORY_TAGS", _DEFAULT_TOPIC_STORY_TAGS)))
     excluded_tags = set(_normalized_topic_list(_story_cfg("TOPIC_EXCLUDED_TAGS", _DEFAULT_TOPIC_EXCLUDED_TAGS)))
     hard_excluded_tags = set(_normalized_topic_list(
@@ -111,11 +119,12 @@ def classify_question_topics(topics, title="") -> dict:
     matched_excluded = [tag for tag in normalized if tag in excluded_tags]
     matched_hard_excluded = [tag for tag in normalized if tag in hard_excluded_tags]
     clean_title = re.sub(r"[\s\u200b-\u200d\ufeff]+", "", str(title or ""))
-    title_for_avoided = clean_title.replace("阴湿男鬼", "")
+    title_for_avoided = clean_title.replace("阴湿男鬼", "").replace("追妻火葬场", "")
     tier, reason = "broad", ""
     if matched_hard_excluded:
         tier, reason = "excluded", "avoided_theme_tag:" + matched_hard_excluded[0]
-    elif clean_title and _TITLE_AVOIDED_THEME_RE.search(title_for_avoided):
+    elif clean_title and (_TITLE_AVOIDED_THEME_RE.search(title_for_avoided)
+                          or check_avoided_theme(clean_title)["flagged"]):
         tier, reason = "excluded", "avoided_theme_title"
     elif matched_story:
         tier = "story"
@@ -141,6 +150,11 @@ def _state_file(filename: str) -> pathlib.Path:
 
 def _decisions_path() -> pathlib.Path:
     return _state_file("topic_decisions.jsonl")
+
+
+def _reject_cooldown_path() -> pathlib.Path:
+    # 与决策日志共享同一个可重定向的状态目录。
+    return _decisions_path().with_name("topic_reject_cooldown.json")
 
 
 def _authors_path() -> pathlib.Path:
@@ -339,6 +353,28 @@ def compute_explore_score(likes, age_days: float | None,
     return round(score, 2)
 
 
+def freshness_opportunity_multiplier(q: dict, verification: dict) -> float:
+    """按最新合格回答衡量近期机会，未知发布时间保持中性。"""
+    newest_age = _valid_nonneg_float(verification.get("newest_answer_age_days"))
+    if newest_age is None:
+        return 1.0
+    total_answers = _valid_nonneg_float(q.get("answers"))
+    daily_pv = _valid_pos_float(q.get("daily_pv"))
+    mult = 1.0
+    if newest_age <= 30:
+        mult *= 1.25
+    elif newest_age <= 90:
+        mult *= 1.08
+    elif newest_age > 365 and total_answers is not None and total_answers >= 2000:
+        mult *= 0.40
+    elif (newest_age > 180 and total_answers is not None
+          and (total_answers >= 1000 or (daily_pv is None and total_answers >= 500))):
+        mult *= 0.55
+    elif newest_age > 365 and daily_pv is None:
+        mult *= 0.70
+    return round(max(0.35, min(1.35, mult)), 3)
+
+
 def _norm_for_ngram(text: str) -> str:
     return re.sub(r"[^\w\u4e00-\u9fff]+", "", str(text or "").lower())
 
@@ -400,6 +436,71 @@ def _save_json_dict(path: pathlib.Path, data: dict) -> None:
         tmp.replace(path)
     except Exception:
         log.debug("写入状态文件失败 %s（忽略）", path, exc_info=True)
+
+
+def _cooldown_time(now) -> float:
+    if isinstance(now, datetime.datetime):
+        return now.timestamp()
+    return time.time() if now is None else float(now)
+
+
+def _recent_rejections(path, now):
+    # 软冷却到期后仍保留计数，直至验证成功或连续七天没有被拒。
+    recent = {}
+    for qid, entry in _load_json_dict(path).items():
+        if not isinstance(entry, dict):
+            continue
+        ts = _valid_nonneg_float(entry.get("ts"))
+        if ts is None or not 0 <= now - ts < _REJECT_RETENTION:
+            continue
+        recent[qid] = {
+            "qid": qid, "ts": ts, "reason": str(entry.get("reason") or ""),
+            "count": int(_valid_pos_float(entry.get("count")) or 1),
+        }
+    return recent
+
+
+def record_rejected_candidates(candidate_logs, now=None) -> None:
+    """按 QID 原子更新连续拒绝次数，验证成功即解除冷却。"""
+    if not _story_cfg("TOPIC_REJECT_COOLDOWN_ENABLE", True):
+        return
+    with _REJECT_LOCK:
+        ts = _cooldown_time(now)
+        path = _reject_cooldown_path()
+        recent = _recent_rejections(path, ts)
+        for candidate in candidate_logs or ():
+            qid = _canonical_qid(candidate.get("qid") or candidate.get("href"))
+            if not qid:
+                continue
+            if candidate.get("verified"):
+                recent.pop(qid, None)
+                continue
+            reason = str(candidate.get("reject_reason") or candidate.get("reason") or "")
+            if not reason.startswith(_HARD_REASONS + _SOFT_REASONS):
+                continue
+            count = recent.get(qid, {}).get("count", 0) + 1
+            recent[qid] = {"qid": qid, "ts": ts, "reason": reason, "count": count}
+        if recent or path.exists():
+            newest = sorted(recent, key=lambda key: recent[key]["ts"])[-500:]
+            _save_json_dict(path, {key: recent[key] for key in newest})
+
+
+def load_rejected_cooldown_qids(now=None) -> tuple[set[str], set[str]]:
+    """硬拒绝冷却七天，软拒绝首次冷却十二小时，连续拒绝冷却三十六小时。"""
+    hard, soft = set(), set()
+    if not _story_cfg("TOPIC_REJECT_COOLDOWN_ENABLE", True):
+        return hard, soft
+    with _REJECT_LOCK:
+        ts = _cooldown_time(now)
+        recent = _recent_rejections(_reject_cooldown_path(), ts)
+    for qid, entry in recent.items():
+        if entry["reason"].startswith(_HARD_REASONS):
+            hard.add(qid)
+        elif entry["reason"].startswith(_SOFT_REASONS):
+            ttl = (36 if entry["count"] >= 2 else 12) * 3600
+            if ts - entry["ts"] < ttl:
+                soft.add(qid)
+    return hard, soft
 
 
 def record_verified_story_author(author_url: str, author_name: str = "", likes: int | None = None) -> bool:
@@ -707,10 +808,10 @@ def recall_candidates(browser, *, avoid=None, radar_enabled: bool = True,
                       include_author_pool: bool = True,
                       source_url=None, scan_recommend_fn=None,
                       micro_skip: bool = True) -> dict:
-    """多源召回并按 qid 去重合并，只应用 3 条硬排除（无标题关键词黑白名单）。
+    """多源召回并按 qid 去重合并。仅当没有其他候选时放回软冷却题。
 
     硬排除：
-      1. avoid + 全局已答 QID（含雷达 have_answer=True 与台账历史发布/草稿/不可答/撤销删除）
+      1. avoid + 硬冷却 + 台账历史发布/草稿/不可答/撤销删除
       2. have_answer is True
       3. micro_skip=True 且命中显式短篇幅微题（如「用一句话写故事」「微小说」）
     """
@@ -719,6 +820,8 @@ def recall_candidates(browser, *, avoid=None, radar_enabled: bool = True,
     avoid_set = set(avoid or ())
     avoid_qids = {_canonical_qid(x) for x in avoid_set}
     avoid_qids.discard("")
+    hard_cooled, soft_cooled = load_rejected_cooldown_qids()
+    avoid_qids.update(hard_cooled)
     radar_answered_qids: set[str] = set()
 
     radar_raw = []
@@ -835,7 +938,8 @@ def recall_candidates(browser, *, avoid=None, radar_enabled: bool = True,
     for q in author_raw:
         _accept(q, "author_pool")
 
-    all_items = list(merged.values())
+    eligible = [q for qid, q in merged.items() if qid not in avoid_qids]
+    all_items = [q for q in eligible if q["qid"] not in soft_cooled] or eligible
     med_new_answers = pool_median_new_answers(all_items)
 
     live = []
@@ -881,6 +985,7 @@ def recall_candidates(browser, *, avoid=None, radar_enabled: bool = True,
         "explore": explore,
         "counts": source_counts,
         "excluded_qids": set(avoid_qids),
+        "soft_cooled_qids": soft_cooled,
         "pool_median_new_answers": med_new_answers,
     }
 
@@ -954,15 +1059,16 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
                             unknown_likes_policy: str = "drop",
                             story_filter_enabled: bool = True,
                             require_story_tag: bool = False,
+                            allow_verified_broad: bool | None = None,
                             topics=None,
                             now: datetime.datetime | None = None) -> dict:
     """用问题页前几条可见回答实证「来这里的人是不是真看故事」。
 
-    - 只要前几条可见回答里至少有 1 条通过「长度 + 年龄感知赞门槛 + 叙事故事判定」，
-      该题即通过实证，并取其中最佳故事回答作为参考素材；
-    - 先检查官方标签，再独立验证每一条回答；当 `require_story_tag=True` 时，
-      仅放行 A 档明确故事标签（直接拒绝 B 档泛标签与无标签题）。
+    - 从通过长度、年龄感知赞门槛和叙事判定的回答里选取最佳参考素材。
+    - 严格标签模式默认只放行故事题。显式开启泛标签实证时，要求合格回答中
+      存在盐选、虚构声明或至少两条独立的叙事回答。
     """
+    from core.detectors import check_avoided_theme
     from core.topic_radar import is_narrative_story_reference
 
     question = question if isinstance(question, dict) else {}
@@ -974,10 +1080,11 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
         "topic_tier": tag_info["tier"], "tier": tag_info["tier"],
         "topics": tag_info["topics"], "topics_missing": tag_info["topics_missing"],
     }
+    needs_arena = tag_info["tier"] == "broad" and (require_story_tag or not story_filter_enabled)
     tag_reject_reason = ""
     if tag_info["tier"] == "excluded":
         tag_reject_reason = tag_info["reason"] or "excluded_tag"
-    elif require_story_tag and tag_info["tier"] != "story":
+    elif needs_arena and require_story_tag and allow_verified_broad is not True:
         if tag_info["topics_missing"]:
             tag_reject_reason = "missing_story_tag"
         else:
@@ -997,6 +1104,7 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
     min_length = max(1, int(min_answer_length))
     min_ref = max(1, int(min_ref_chars))
     qualified = []
+    avoided_reason = ""
     short_rejected = 0
     likes_rejected = 0
     narrative_rejected = 0
@@ -1007,10 +1115,17 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
     for ans_item in answers_list:
         text = str(ans_item.get("answer") or "").strip()
         footer = ans_item.get("footer") if isinstance(ans_item.get("footer"), dict) else {}
-        paid_preview = (ans_item.get("is_paid_yanxuan") is True
-                        and ans_item.get("expand_state") == "paid_preview")
+        paid = ans_item.get("is_paid_yanxuan") is True
+        paid_preview = paid and ans_item.get("expand_state") == "paid_preview"
         effective_min_length = min(min_length, 300) if paid_preview else min_length
         effective_min_ref = min(min_ref, 300) if paid_preview else min_ref
+        if not paid and (tag_info["tier"] == "story" or ans_item.get("has_fiction_disclaimer") is True):
+            effective_min_ref = min(min_ref, 800)
+        avoided = check_avoided_theme(text)
+        if avoided["flagged"]:
+            avoided_reason = "avoided_theme_answer:" + ",".join(avoided["categories"])
+            narrative_rejected += 1
+            continue
         if len(text) < effective_min_length:
             short_rejected += 1
             last_short_limit = effective_min_length
@@ -1040,6 +1155,9 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
                 last_narrative_reason = reason
                 continue
 
+        answer_id = re.search(r"/answer/(\d+)", str(footer.get("answer_url") or ""))
+        ans_id = answer_id.group(1) if answer_id else ""
+        text_fp = re.sub(r"\s+", "", text)
         ans_rank = compute_explore_score(likes, age_days, verified_story_count=1)
         qualified.append({
             **topic_meta,
@@ -1049,13 +1167,76 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
             "age_days": age_days,
             "required_likes": req_likes,
             "answer_rank": ans_rank,
-            "is_paid_yanxuan": ans_item.get("is_paid_yanxuan") is True,
+            "is_paid_yanxuan": paid,
             "has_fiction_disclaimer": ans_item.get("has_fiction_disclaimer") is True,
             "expand_state": str(ans_item.get("expand_state") or "unknown"),
+            "_ans_id": ans_id,
+            "_text_fp": text_fp,
         })
 
-    if not qualified:
-        if narrative_rejected > 0:
+    # 与输入顺序无关的并查集去重：任意两条共享 answer_id 或正文指纹的合格回答归入同一独立回答组
+    if len(qualified) > 1:
+        parent = list(range(len(qualified)))
+
+        def _find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _union(a, b):
+            ra, rb = _find(a), _find(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        by_id = {}
+        by_fp = {}
+        for idx, item in enumerate(qualified):
+            aid = item.get("_ans_id") or ""
+            tfp = item.get("_text_fp") or ""
+            if aid:
+                if aid in by_id:
+                    _union(by_id[aid], idx)
+                else:
+                    by_id[aid] = idx
+            if tfp:
+                if tfp in by_fp:
+                    _union(by_fp[tfp], idx)
+                else:
+                    by_fp[tfp] = idx
+
+        groups = {}
+        for idx, item in enumerate(qualified):
+            root = _find(idx)
+            prev = groups.get(root)
+            if prev is None or (
+                float(item["answer_rank"]),
+                float(_valid_nonneg_float(item.get("likes")) or 0.0),
+                len(item["answer"]),
+            ) > (
+                float(prev["answer_rank"]),
+                float(_valid_nonneg_float(prev.get("likes")) or 0.0),
+                len(prev["answer"]),
+            ):
+                groups[root] = item
+        qualified = list(groups.values())
+    for item in qualified:
+        item.pop("_ans_id", None)
+        item.pop("_text_fp", None)
+
+    arena_missing = needs_arena and (
+        not story_filter_enabled or (
+            len(qualified) < 2 and not any(
+                a["is_paid_yanxuan"] or a["has_fiction_disclaimer"] for a in qualified
+            )
+        )
+    )
+    if not qualified or arena_missing:
+        if avoided_reason:
+            reason = avoided_reason
+        elif arena_missing:
+            reason = "broad_no_story_arena:" + (tag_info["topics"] or ["missing"])[0]
+        elif narrative_rejected > 0:
             reason = f"not_story:{last_narrative_reason or 'rejected'}"
         elif likes_rejected > 0:
             reason = f"low_likes:{last_like_reason or 'below_gate'}"
@@ -1081,10 +1262,9 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
         reverse=True,
     )
     best_ans = qualified[0]
-    has_recent = any(
-        a["age_days"] is not None and a["age_days"] <= 60.0
-        for a in qualified
-    )
+    ages = [a["age_days"] for a in qualified if a["age_days"] is not None]
+    newest_age = min(ages, default=None)
+    recent_30d = sum(age <= 30 for age in ages)
     return {
         "verified": True,
         "reject_reason": "",
@@ -1098,7 +1278,10 @@ def verify_question_answers(question: dict, raw_answers: list[dict], *,
         "verification": {
             "verified_story_count": len(qualified),
             "inspected_count": len(answers_list),
-            "has_recent_story": has_recent,
+            "has_recent_story": newest_age is not None and newest_age <= 60,
+            "newest_answer_age_days": newest_age,
+            "recent_30d_story_count": recent_30d,
+            "has_recent_30d_story": recent_30d > 0,
             "best_answer_likes": best_ans.get("likes"),
             "best_answer_age_days": best_ans.get("age_days"),
             "required_likes": best_ans.get("required_likes"),
@@ -1166,10 +1349,13 @@ def select_best_verified(verified_items: list[dict], *,
             verified_story_count=int(ver.get("verified_story_count") or 1),
         )
 
+        fresh_mult = freshness_opportunity_multiplier(q, ver)
         item["_selection"] = {
             "index": idx,
-            "opportunity_s": opp_s,
-            "explore_score": exp_s,
+            "base_opportunity_s": opp_s,
+            "freshness_multiplier": fresh_mult,
+            "opportunity_s": round(opp_s * fresh_mult, 2) if opp_s is not None else None,
+            "explore_score": round(exp_s * fresh_mult, 2),
             "similarity": sim,
             "near_duplicate": near_dup,
             "fingerprint": fp,
@@ -1179,13 +1365,21 @@ def select_best_verified(verified_items: list[dict], *,
         if opp_s is not None:
             radar_count += 1
 
-    # 两池统一去重，全部近重复时才放回。故事优先级先于探索配额。
+    # 两池统一去重。无实时流量的故事题不能挤掉唯一的实时需求来源。
     fresh_items = [it for it in verified_items if not it["_selection"]["near_duplicate"]]
     active_items = fresh_items or verified_items
     story_items = [it for it in active_items
                    if it["_selection"]["topic_tier"] == "story"]
-    if story_items:
+    if story_items and (
+        any(it["_selection"]["opportunity_s"] is not None for it in story_items)
+        or not any(it["_selection"]["opportunity_s"] is not None for it in active_items)
+    ):
         active_items = story_items
+    elif story_items:
+        # 两档共存时，故事题都在探索池，保留小幅同池优先。
+        for item in story_items:
+            sel = item["_selection"]
+            sel["explore_score"] = round(sel["explore_score"] * 1.12, 2)
     radar_pool = [it for it in active_items
                   if it["_selection"]["opportunity_s"] is not None]
     explore_pool = [it for it in active_items
@@ -1439,6 +1633,7 @@ def record_topic_decision(*, recall_counts: dict | None,
                           winner: dict | None,
                           summary: dict) -> None:
     """持久化每轮选题完整决策轨迹（含被淘汰候选与原因），支撑 7 日对照复盘。"""
+    record_rejected_candidates(candidate_logs)
     try:
         from core.version import VERSION
     except Exception:
@@ -1459,6 +1654,8 @@ def record_topic_decision(*, recall_counts: dict | None,
         "ts": datetime.datetime.now().isoformat(timespec="seconds"),
         "version": VERSION,
         "decision_mode": summary.get("decision_mode") or "",
+        "verified_count": summary.get("verified_count", 0),
+        "waves": summary.get("waves", 0),
         "recall_counts": dict(recall_counts or {}),
         "selected_qid": winner_qid,
         "selected_title": winner_title[:120],

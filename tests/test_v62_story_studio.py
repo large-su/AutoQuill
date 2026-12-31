@@ -232,6 +232,8 @@ class StudioExecution(unittest.TestCase):
         enter(patch.multiple(settings, STORY_DIVERSITY_LEDGER_ENABLE=False,
                              RECENT_NAMES_AVOID_ENABLE=False, STORY_QUALITY_GATE_ENABLE=True,
                              STORY_QUALITY_GATE_MODE="polish_and_shadow",
+                             STORY_QUALITY_V8_ENABLE=False,
+                             STORY_API_EXEMPLAR_MODE="off",
                              STORY_STUDIO_MAX_POLISH_ROUNDS=1, STORY_STUDIO_MAX_WEB_SENDS=4,
                              STORY_STUDIO_HYBRID_API_AUX=True))
         self.aux = enter(patch("llm_client.resolve_kb_llm_config", return_value=AUX))
@@ -255,9 +257,10 @@ class StudioExecution(unittest.TestCase):
         self.assertEqual(result["studio_meta"]["total"], 32)
         self.assertEqual(result["studio_meta"]["web_sends"], 0)
         a, b, c, retry = self.api.call_args_list
-        self.assertEqual([x.kwargs["max_tokens"] for x in (a, b, c, retry)], [3200, 16000, 8000, 8000])
+        self.assertEqual([x.kwargs["max_tokens"] for x in (a, b, c, retry)], [16384, 24576, 12288, 12288])
         self.assertEqual(c.kwargs["extra_body"]["reasoning_effort"], "low")
-        self.assertEqual(a.kwargs["extra_body"]["thinking"], {"type": "disabled"})
+        self.assertEqual(a.kwargs["extra_body"]["reasoning_effort"], "low")
+        self.assertNotIn("thinking", a.kwargs["extra_body"])
         self.assertIn("心软", b.args[0])
         for request in (a, b):
             self.assertEqual(request.kwargs["api_key"], "main")
@@ -326,7 +329,7 @@ class StudioExecution(unittest.TestCase):
         self.assertEqual(result["story"], REVISION)
         self.assertTrue(result["studio_meta"]["polished"])
         self.assertIn(STORY, self.api.call_args_list[3].args[0])
-        self.assertEqual(self.api.call_args_list[3].kwargs["max_tokens"], 16000)
+        self.assertEqual(self.api.call_args_list[3].kwargs["max_tokens"], 24576)
         for worse, score in ((REVISION, review(10, 7, 10, 10)),
                              (REVISION, review(7, 10, 10, 10)),
                              ("坏稿", review(10, 10, 10, 10))):

@@ -270,7 +270,7 @@ def _compact_studio_meta(meta):
     if not isinstance(meta, dict):
         return None
     out = {}
-    for key in ("rubric_version", "gate_mode"):
+    for key in ("rubric_version", "gate_mode", "exemplar_source", "api_action"):
         value = meta.get(key)
         if isinstance(value, str) and value:
             out[key] = value[:80]
@@ -285,7 +285,7 @@ def _compact_studio_meta(meta):
     if isinstance(bugs, list):
         out["verified_bug_count"] = sum(isinstance(bug, dict) for bug in bugs)
     total = meta.get("total")
-    if isinstance(total, int) and not isinstance(total, bool) and 0 <= total <= 40:
+    if isinstance(total, int) and not isinstance(total, bool) and 0 <= total <= 50:
         out["total"] = total
     elapsed = meta.get("elapsed")
     if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
@@ -294,7 +294,10 @@ def _compact_studio_meta(meta):
     scores = meta.get("scores") if isinstance(meta.get("scores"), dict) else None
     if scores:
         clean_scores = {}
-        for key in ("feed_ctr", "emotional_craft", "continuity_logic", "ending_interact"):
+        for key in (
+            "feed_ctr", "emotional_craft", "continuity_logic", "ending_interact",
+            "feed_card_ctr", "title_promise", "logic_realism", "soul_collect", "freshness_voice",
+        ):
             value = scores.get(key)
             if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 10:
                 clean_scores[key] = value

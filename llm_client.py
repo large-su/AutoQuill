@@ -20,6 +20,87 @@ import requests
 log = logging.getLogger(__name__)
 
 
+class ApiBudgetExceededError(RuntimeError):
+    """今日 API 调用次数或估算费用触及日预算硬熔断线。"""
+
+
+def _reserve_api_call_or_raise(provider="", label="", *, max_tokens=None, prompt_chars=0):
+    """在发起真实业务 HTTP API 请求前原子校验并预占日预算额度。
+
+    显式连通性探测（_EXPLICIT_API_PROBE）豁免且不消耗业务调用配额。
+    返回 reservation (dict | None)。
+    """
+    try:
+        from core.llm_route import _EXPLICIT_API_PROBE
+        if _EXPLICIT_API_PROBE.get():
+            return None
+    except Exception:  # noqa: BLE001
+        pass
+    from core import route_metrics
+    allowed, info = route_metrics.reserve_api_call(
+        provider=provider, label=label,
+        max_tokens=max_tokens, prompt_chars=prompt_chars,
+    )
+    if not allowed:
+        log.warning("API 日预算熔断拦截：%s", info)
+        raise ApiBudgetExceededError(info)
+    return info
+
+
+def _book_api_usage(model, usage, *, reservation=None, report_usage=True):
+    """在校验正文前独立登记有效 usage 与人民币估算费用，并结算对应预占额度。
+
+    若服务端已返回 HTTP 200 但未附带 usage，保留原保守预占不释放，防止缺失 usage 绕过 RMB 熔断。
+    """
+    res_at = reservation.get("reserved_at") if isinstance(reservation, dict) else None
+    if report_usage and isinstance(usage, dict):
+        try:
+            from llm_token_tracker import tracker
+            tracker.report(model, usage, now=res_at)
+        except Exception:
+            pass
+    if report_usage and isinstance(usage, dict):
+        try:
+            from core import route_metrics
+            route_metrics.record_api_usage(
+                provider=model, model=model, usage=usage, reservation=reservation,
+            )
+        except Exception:
+            pass
+
+
+def _parse_non_streaming_response(resp, model, *, reservation=None, report_usage=True):
+    """安全解析非流式响应：先记账有效 usage，再严格校验 choices/message/content。
+
+    对于已收到 HTTP 200 的畸形响应（非 JSON / 非对象），保守保留在途预占不释放，
+    防止服务端已实际计费却反复释放额度绕过日预算上限。
+    返回 (content: str | None, finish_reason: str | None, error: str | None)。
+    """
+    try:
+        data = resp.json()
+    except Exception as exc:
+        return None, None, f"响应 JSON 解析失败：{exc}"
+    if not isinstance(data, dict):
+        return None, None, "响应格式异常：顶层非 JSON 对象"
+    _book_api_usage(model, data.get("usage"), reservation=reservation, report_usage=report_usage)
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None, None, "响应格式异常：缺少有效 choices"
+    choice = choices[0]
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        return None, None, "响应格式异常：缺少有效 message"
+    finish_reason = choice.get("finish_reason")
+    raw_content = message.get("content")
+    if raw_content is None:
+        content = ""
+    elif isinstance(raw_content, str):
+        content = raw_content.strip()
+    else:
+        return None, finish_reason, "响应格式异常：content 非字符串"
+    return content, finish_reason, None
+
+
 def _call_llm_streaming(user_message, max_tokens, temperature=None,
                          on_chunk=None, label="LLM",
                          api_key=None, base_url=None, model=None,
@@ -81,7 +162,12 @@ def _call_llm_streaming(user_message, max_tokens, temperature=None,
         "stream_options": {"include_usage": True},
     }
     if isinstance(extra_body, dict):
-        payload.update(extra_body)
+        for k, v in extra_body.items():
+            if k not in ("model", "messages", "stream"):
+                payload[k] = v
+
+    eff_max_tokens = payload.get("max_tokens", max_tokens)
+    eff_prompt_chars = sum(len(str(m.get("content") or "")) for m in payload["messages"])
 
     start = time.time()
     full_content = ""
@@ -99,20 +185,25 @@ def _call_llm_streaming(user_message, max_tokens, temperature=None,
     # 都依赖此心跳（否则长思维链被误判卡死）
     _reasoning = {"n": 0, "total": 0}
 
+    reservation = None
+    safe_to_release = False
     try:
-        try:
-            from core import route_metrics
-            route_metrics.record_api_call(provider=LLM_API_MODEL, label=label)
-        except Exception:  # noqa: BLE001
-            pass
-        response = requests.post(
-            url, headers=headers, json=payload,
-            timeout=(LLM_API_CONNECT_TIMEOUT, LLM_API_STREAM_READ_TIMEOUT),
-            stream=True,
+        reservation = _reserve_api_call_or_raise(
+            LLM_API_MODEL, label, max_tokens=eff_max_tokens, prompt_chars=eff_prompt_chars,
         )
+        try:
+            response = requests.post(
+                url, headers=headers, json=payload,
+                timeout=(LLM_API_CONNECT_TIMEOUT, LLM_API_STREAM_READ_TIMEOUT),
+                stream=True,
+            )
+        except (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError):
+            safe_to_release = True
+            raise
         response.encoding = "utf-8"
 
         if response.status_code != 200:
+            safe_to_release = True
             return full_content, time.time() - start, \
                 f"HTTP {response.status_code}: {response.text[:300]}"
 
@@ -207,14 +298,16 @@ def _call_llm_streaming(user_message, max_tokens, temperature=None,
             )
 
         if last_usage:
-            try:
-                from llm_token_tracker import tracker
-                tracker.report(LLM_API_MODEL, last_usage)
-            except Exception:
-                pass
+            _book_api_usage(LLM_API_MODEL, last_usage, reservation=reservation, report_usage=True)
+            reservation = None
+        else:
+            # HTTP 200 已发出流式请求但未收到 usage：保留保守预占不释放，防止漏计费
+            reservation = None
 
         return full_content, time.time() - start, None
 
+    except ApiBudgetExceededError:
+        raise
     except requests.exceptions.Timeout:
         if stream_state['timeout_reason']:
             return full_content, time.time() - start, stream_state['timeout_reason']
@@ -232,6 +325,12 @@ def _call_llm_streaming(user_message, max_tokens, temperature=None,
             return full_content, time.time() - start, stream_state['timeout_reason']
         return full_content, time.time() - start, f"Exception: {e}"
     finally:
+        if reservation and safe_to_release:
+            try:
+                from core import route_metrics
+                route_metrics.release_api_reservation(reservation)
+            except Exception:
+                pass
         if stream_stop is not None:
             stream_stop.set()
         if stream_watchdog is not None:
@@ -297,19 +396,23 @@ def resolve_kb_llm_config():
 def call_llm_non_streaming(user_message, max_tokens, temperature=None,
                            timeout=120,
                            api_key=None, base_url=None, model=None,
-                           extra_body=None, report_usage=True):
+                           extra_body=None, report_usage=True,
+                           messages=None, reject_truncated=False):
     """
     通用非流式 chat.completions 调用（与 _call_llm_streaming 签名对称）。
 
     参数：
-        user_message: 完整的用户消息文本
-        max_tokens:   max_tokens 参数
-        temperature:  温度（None 则用 config.LLM_API_TEMPERATURE）
-        timeout:      HTTP 超时秒数
+        user_message:     完整的用户消息文本（当 messages 未提供时使用）
+        max_tokens:       max_tokens 参数
+        temperature:      温度（None 则用 config.LLM_API_TEMPERATURE）
+        timeout:          HTTP 超时秒数
         api_key/base_url/model/extra_body: 显式覆盖（None → 根配置；
-                      extra_body None → 根配置 EXTRA_BODY）。知识库任务
-                      传入 resolve_kb_llm_config() 的产物。
-        report_usage: 成功后是否上报 Token 用量（连通性测试等场景关掉）
+                          extra_body None → 根配置 EXTRA_BODY）。知识库任务
+                          传入 resolve_kb_llm_config() 的产物。
+        report_usage:     成功后是否上报 Token 用量（连通性测试等场景关掉）
+        messages:         可选完整多轮消息列表 [{"role": ..., "content": ...}, ...]；
+                          提供且非空时做全量校验并作为 payload["messages"] 发送。
+        reject_truncated: 若为 True，finish_reason == "length" 的截断正文也视为不完整失败。
 
     返回：(content: str or None, elapsed: float, error: str or None)
     content 为 None 时 error 为失败描述。
@@ -337,9 +440,26 @@ def call_llm_non_streaming(user_message, max_tokens, temperature=None,
         "Content-Type": "application/json",
         "Authorization": f"Bearer {LLM_API_KEY}"
     }
+    if messages is not None:
+        if not isinstance(messages, (list, tuple)):
+            return None, 0.0, "messages 参数格式非法"
+        if len(messages) == 0:
+            req_messages = [{"role": "user", "content": user_message}]
+        else:
+            req_messages = []
+            for m in messages:
+                if (not isinstance(m, dict)
+                        or m.get("role") not in ("system", "user", "assistant")
+                        or not isinstance(m.get("content"), str)
+                        or not m["content"].strip()):
+                    return None, 0.0, "messages 包含非法角色或空内容"
+                req_messages.append({"role": m["role"], "content": m["content"]})
+    else:
+        req_messages = [{"role": "user", "content": user_message}]
+
     payload = {
         "model": LLM_API_MODEL,
-        "messages": [{"role": "user", "content": user_message}],
+        "messages": req_messages,
         "max_tokens": max_tokens,
         "stream": False,
     }
@@ -348,30 +468,90 @@ def call_llm_non_streaming(user_message, max_tokens, temperature=None,
     if temperature is not None:
         payload["temperature"] = temperature
     if isinstance(extra_body, dict):
-        payload.update(extra_body)
+        for k, v in extra_body.items():
+            if k not in ("model", "messages", "stream"):
+                payload[k] = v
 
+    prompt_chars = sum(len(m["content"]) for m in req_messages)
     start = time.time()
     try:
-        try:
-            from core import route_metrics
-            route_metrics.record_api_call(provider=LLM_API_MODEL, label="non_streaming")
-        except Exception:  # noqa: BLE001
-            pass
-        resp = requests.post(url, headers=headers, json=payload,
-                             timeout=timeout)
-        resp.encoding = "utf-8"  # 强制 UTF-8，避免响应头无 charset 时中文乱码
+        def _send_once(req_payload, req_timeout, call_label):
+            res = _reserve_api_call_or_raise(
+                LLM_API_MODEL, call_label,
+                max_tokens=req_payload.get("max_tokens", max_tokens),
+                prompt_chars=prompt_chars,
+            )
+            try:
+                r = requests.post(url, headers=headers, json=req_payload, timeout=req_timeout)
+                r.encoding = "utf-8"  # 强制 UTF-8，避免响应头无 charset 时中文乱码
+                return r, res
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError):
+                # 仅在明确送达服务端前的建连超时/代理失败时释放预占；
+                # ReadTimeout 与可能包裹响应体读超时的 ConnectionError 均保守保留预占
+                if res:
+                    try:
+                        from core import route_metrics
+                        route_metrics.release_api_reservation(res)
+                    except Exception:
+                        pass
+                raise
+
+        resp, reservation = _send_once(payload, timeout, "non_streaming")
         elapsed = time.time() - start
         if resp.status_code != 200:
+            if reservation:
+                try:
+                    from core import route_metrics
+                    route_metrics.release_api_reservation(reservation)
+                except Exception:
+                    pass
             return None, elapsed, f"HTTP {resp.status_code}: {resp.text[:300]}"
-        data = resp.json()
-        content = data["choices"][0]["message"]["content"]
-        if report_usage and data.get("usage"):
-            try:
-                from llm_token_tracker import tracker
-                tracker.report(LLM_API_MODEL, data["usage"])
-            except Exception:
-                pass
-        return (content or "").strip(), elapsed, None
+        content, finish_reason, parse_err = _parse_non_streaming_response(
+            resp, LLM_API_MODEL, reservation=reservation, report_usage=report_usage,
+        )
+        if parse_err:
+            return None, elapsed, parse_err
+        # 仅限 DeepSeek 思考模型：思考链耗光 max_tokens 导致正文为空或被截断时，在剩余时限与日预算内兜底重试一次
+        is_deepseek_model = "deepseek" in str(LLM_API_MODEL or "").lower()
+        need_ds_fallback = (
+            finish_reason == "length"
+            and is_deepseek_model
+            and payload.get("thinking") != {"type": "disabled"}
+            and ((not content) or reject_truncated)
+        )
+        if need_ds_fallback:
+            remaining = float(timeout) - (time.time() - start)
+            if remaining <= 1.0:
+                return None, time.time() - start, f"超时：思考链截断且剩余时限不足（{remaining:.1f}s）"
+            log.warning(
+                "API 思考链触及 max_tokens 导致正文不完整（model=%s），自动关闭思考兜底重试一次（剩余时限 %.1fs）",
+                LLM_API_MODEL, remaining,
+            )
+            fallback_payload = dict(payload)
+            fallback_payload.pop("reasoning_effort", None)
+            fallback_payload["thinking"] = {"type": "disabled"}
+            resp2, reservation2 = _send_once(fallback_payload, remaining, "non_streaming_fallback")
+            elapsed = time.time() - start
+            if resp2.status_code != 200:
+                if reservation2:
+                    try:
+                        from core import route_metrics
+                        route_metrics.release_api_reservation(reservation2)
+                    except Exception:
+                        pass
+                return None, elapsed, f"HTTP {resp2.status_code}: {resp2.text[:300]}"
+            content, finish_reason, parse_err2 = _parse_non_streaming_response(
+                resp2, LLM_API_MODEL, reservation=reservation2, report_usage=report_usage,
+            )
+            if parse_err2:
+                return None, elapsed, parse_err2
+        if reject_truncated and finish_reason == "length":
+            return None, elapsed, "响应因触及 max_tokens 被截断（finish_reason=length）"
+        if not content:
+            return None, elapsed, "响应内容为空"
+        return content, elapsed, None
+    except ApiBudgetExceededError:
+        raise
     except requests.exceptions.Timeout:
         return None, time.time() - start, f"超时：{timeout}s 无响应"
     except requests.exceptions.RequestException as exc:

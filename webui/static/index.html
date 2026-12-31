@@ -887,7 +887,13 @@
           我手动操作时，自动化让路</label>
         <label class="auto-check"><input type="checkbox" id="autoPairWritePublish" checked>
           先写后发（写完后随机间隔排发布，优先发刚写完的新稿）</label>
-        <div class="mp-hint">排班会把时段等分成 N 份并随机抖动，确保两两间隔 ≥ 最小间隔，不在时段内也可提前点「开始自动化」待命。</div>
+        <label class="auto-line">排班模式
+          <select id="autoScheduleMode" aria-describedby="autoScheduleHint" style="flex:1;min-width:0">
+            <option value="random">全时段随机铺开（默认）</option>
+            <option value="offpeak_peak">闲时高峰双优（午12:02写→12:35发 · 晚18:08写→19:30发）</option>
+          </select>
+        </label>
+        <div class="mp-hint" id="autoScheduleHint"></div>
       </div>
 
       <div class="drawer-section">

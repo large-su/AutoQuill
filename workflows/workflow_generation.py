@@ -56,9 +56,21 @@ class GenerationMixin:
                 is GenerationMixin.generate_story_with_retry
                 and getattr(self.generate_story, '__func__', None) is GenerationMixin.generate_story)
 
-    def generate_story_studio(self, title, answer):
+    def generate_story_studio(self, title, answer, *, topic_tags=None):
         from core.story_studio import run_story_studio
-        result = run_story_studio(title, answer, author=getattr(self, 'author', None))
+        if topic_tags is None:
+            batch_tags = getattr(self._generation_state, 'batch_topic_tags', None)
+            if batch_tags is not None:
+                topic_tags = tuple(t for t in batch_tags if t)
+            else:
+                topic_meta = getattr(self, 'last_topic_meta', None)
+                topic_tags = tuple(topic_meta.get('q_topics') or ()) if isinstance(topic_meta, dict) else ()
+        else:
+            topic_tags = tuple(t for t in topic_tags if t)
+        kw = {'author': getattr(self, 'author', None)}
+        if topic_tags:
+            kw['topic_tags'] = topic_tags
+        result = run_story_studio(title, answer, **kw)
         self._set_last_story_model_chain(result['model_chain'])
         self.last_failure_reason = result['failure_reason']
         self.last_studio_meta = result['studio_meta']

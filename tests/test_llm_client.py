@@ -6,10 +6,12 @@
 # ============================================================
 
 import json
+import tempfile
 import time
 import unittest
 from unittest import mock
 
+from core import paths
 from llm_client import _call_llm_streaming
 
 
@@ -38,6 +40,15 @@ def _sse(payload):
 
 
 class TestCallLlmStreaming(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_data_root = paths.DATA_ROOT
+        paths.DATA_ROOT = self._tmp.name
+
+    def tearDown(self):
+        paths.DATA_ROOT = self._orig_data_root
+        self._tmp.cleanup()
+
     def _call(self, lines, **kw):
         resp = _FakeResponse(lines)
         with mock.patch("config.LLM_MODE", "api"), \
