@@ -18,12 +18,14 @@
 """
 
 import hashlib
+import heapq
 import json
 import random
 from datetime import datetime, timedelta
 
+from automation import independent
 from automation.model import (
-    DECOLLISION_MINUTES, OFFPEAK_PEAK_SLOTS, TASK_PRIORITY, TASK_TYPES,
+    DECOLLISION_MINUTES, INDEPENDENT_TASKS, OFFPEAK_PEAK_SLOTS, TASK_PRIORITY, TASK_TYPES,
     job_key, parse_hhmm,
 )
 
@@ -86,6 +88,9 @@ def plan_fingerprint(plan) -> str:
 
 def _window_bounds(day, plan, cfg):
     """返回 (窗口起点 datetime, 窗口终点 datetime)。"""
+    if independent.active(plan) and cfg.get("windows"):
+        spans = list(independent.spans(day, cfg))
+        return spans[0][0], spans[-1][1]
     win = cfg.get("window") if isinstance(cfg.get("window"), dict) else None
     win = win or plan.get("window") or {}
     start_t = parse_hhmm(win.get("start"), parse_hhmm("08:00"))
@@ -177,6 +182,12 @@ def spread_times(win_start, win_end, count, min_gap_minutes, rng,
 
 def window_bounds(day, plan, cfg=None):
     """当天运行时段的 (起点, 终点)——公开版本：调度器要判断「时段是不是已经过了」。"""
+    if independent.active(plan) and not cfg:
+        bounds = [_window_bounds(day, plan, task)
+                  for name, task in plan["tasks"].items() if task.get("enabled")
+                  and TASK_TYPES[name].get("job_mode") != "fixed_daily"]
+        if bounds:
+            return min(t[0] for t in bounds), max(t[1] for t in bounds)
     return _window_bounds(day, plan, cfg or {})
 
 
@@ -760,7 +771,10 @@ def _build_schedule(day, plan, schedule=None, counters=None, not_before=None):
     counters = counters or {}
     jobs = []
     pair_jobs = {}
-    if plan.get("schedule_mode") == "offpeak_peak":
+    if independent.active(plan):
+        pair_jobs = independent.build_jobs(day, plan, schedule, counters, not_before,
+                                           plan_fingerprint(plan))
+    elif plan.get("schedule_mode") == "offpeak_peak":
         pair_jobs = _build_peak_jobs(day, plan, schedule, counters, not_before)
     elif _pair_write_enabled(plan):
         pd_jobs, fc_jobs = _build_paired_jobs(
@@ -844,7 +858,7 @@ def _build_schedule(day, plan, schedule=None, counters=None, not_before=None):
             times = spread_times(eff_start, win_end, 1, min_gap, rng,
                                  jitter_minutes=jitter, spread=spread)
             when = times[0] if times else eff_start
-            if plan.get("schedule_mode") == "offpeak_peak":
+            if plan.get("schedule_mode") in ("offpeak_peak", "independent"):
                 when = _avoid_peak_jobs(when, eff_start, win_end, jobs)
             jobs.append({
                 "key": job_key(task_type, day, "single", 0),
@@ -908,11 +922,11 @@ def _build_schedule(day, plan, schedule=None, counters=None, not_before=None):
         params["is_last_of_day"] = True
         last_chain[-1]["params"] = params
         last_chain[-1]["note"] = (last_chain[-1].get("note") or "") + "（当天最后一班：打卡可翻转）"
-    _, plan_win_end = _window_bounds(day, plan, {})
-    return _deconflict(jobs, win_end=plan_win_end)
+    _, plan_win_end = window_bounds(day, plan)
+    return _deconflict(jobs, win_end=plan_win_end, plan=plan)
 
 
-def _deconflict(jobs, win_end=None):
+def _deconflict(jobs, win_end=None, *, plan=None):
     """去碰撞：任意两个待执行作业至少隔开 DECOLLISION_MINUTES 分钟。
 
     只会往后推，所以同类型的最小间隔不会被破坏；但密集排班（比如把时段排满）
@@ -920,6 +934,8 @@ def _deconflict(jobs, win_end=None):
     """
     pending = [j for j in jobs
                if j.get("status") == STATUS_PLANNED and j.get("planned_at")]
+    if independent.active(plan):
+        return _fit_independent(jobs, pending, plan)
     pending.sort(key=lambda j: j["planned_at"])
     prev = None
     for job in pending:
@@ -944,6 +960,42 @@ def _deconflict(jobs, win_end=None):
     return jobs
 
 
+def _fit_independent(jobs, pending, plan):
+    """补做、浏览器忙和重试都会改变原排班，调整后仍须落在本任务窗口内。"""
+    last = {}
+    previous = None
+    queue = [(datetime.fromisoformat(job["planned_at"]), i, job) for i, job in enumerate(pending)
+             if not job.get("manual")
+             and TASK_TYPES.get(job["type"], {}).get("job_mode") != "fixed_daily"]
+    heapq.heapify(queue)
+    while queue:
+        original, seq, job = heapq.heappop(queue)
+        task = job["type"]
+        cfg = plan["tasks"].get(task, {})
+        day = original.date().isoformat()
+        when = original
+        if previous is not None:
+            when = max(when, previous + timedelta(minutes=DECOLLISION_MINUTES))
+        if task in INDEPENDENT_TASKS:
+            if task in last:
+                gap = cfg.get("min_gap_minutes") or plan["min_gap_minutes"]
+                when = max(when, last[task] + timedelta(minutes=gap))
+            when = independent.next_allowed(day, cfg, when)
+        else:
+            start, end = _window_bounds(day, plan, cfg)
+            when = max(start, when) if when <= end else None
+        if when is None:
+            job.update(status=STATUS_SKIPPED, units=0, planned_at="", note="本任务剩余时段内排不下")
+            continue
+        # 午间发布错过后可能跳到晚间，不能把原定下午的创作一起挤到晚上。
+        if queue and when > queue[0][0]:
+            heapq.heappush(queue, (when, seq, job))
+            continue
+        job["planned_at"] = when.replace(microsecond=0).isoformat()
+        previous = last[task] = when
+    return jobs
+
+
 def materialize_day(now, plan, day_data, done_counts=None):
     """确保当日排班存在且与当前计划一致；返回更新后的 day_data。
 
@@ -959,6 +1011,11 @@ def materialize_day(now, plan, day_data, done_counts=None):
                     "counters": dict(done_counts or {}), "rescheduled": 0,
                     "notes": []}
     changed = day_data.get("plan_hash") != fingerprint
+    if independent.active(plan):
+        day_data["today_caps"] = {t: independent.daily_cap(day, plan, t)
+                                  for t in INDEPENDENT_TASKS}
+    else:
+        day_data.pop("today_caps", None)
     # 台账/线上计数随执行推进，不只在首次建日状态时读取。
     counters = day_data.setdefault("counters", {})
     for task_type, count in (done_counts or {}).items():
@@ -979,7 +1036,7 @@ def materialize_day(now, plan, day_data, done_counts=None):
     # 否则界面还挂着 3 个永远不会执行的「待执行」（2026-09-28 用户反馈的
     # 「后面还规划着 3 篇，甚至排到时间轴之外」）。不影响已完成/执行中/手动作业。
     day_data["schedule"] = _trim_over_quota(now, plan, day_data, done_counts)
-    day_data["schedule"] = _deconflict(day_data["schedule"])
+    day_data["schedule"] = _deconflict(day_data["schedule"], plan=plan)
     return day_data
 
 
@@ -998,7 +1055,7 @@ def _trim_over_quota(now, plan, day_data, done_counts):
     counters = dict(done_counts)
     label = "%s 今日配额已满（已完成 %d/%d，含线上校核修正），本次不再执行"
     for task_type, cfg in (plan.get("tasks") or {}).items():
-        cap = int((cfg or {}).get("daily_cap") or 0)
+        cap = independent.daily_cap(now.date().isoformat(), plan, task_type)
         if cap <= 0:
             continue
         done = int(counters.get(task_type, 0))
@@ -1086,7 +1143,10 @@ def apply_catch_up(now, plan, day_data):
                 or job.get("key") in protected):
             continue
         t = datetime.fromisoformat(job["planned_at"])
-        if t <= now - grace:
+        expired_slot = (t <= now and not job.get("manual")
+                        and independent.active(plan, job["type"])
+                        and not independent.in_window(now, plan["tasks"][job["type"]]))
+        if t <= now - grace or expired_slot:
             missed.append((t, job))
         elif t > now:
             future.append((t, job))
@@ -1095,13 +1155,22 @@ def apply_catch_up(now, plan, day_data):
     missed.sort(key=lambda x: x[0])
     future.sort(key=lambda x: x[0])
     if policy != "same_day":
-        for _, job in missed:
+        for original, job in missed:
+            if policy == "next_window" and independent.active(plan, job["type"]):
+                cfg = plan["tasks"][job["type"]]
+                # A missed lunch may move into the evening, never outside either window.
+                later = next((max(start, now) for start, end in independent.spans(day_data["date"], cfg)
+                              if start > original and end >= now), None)
+                if later is not None:
+                    job.update(planned_at=later.replace(microsecond=0).isoformat(),
+                               caught_up=True, note="错过原时间点，已顺延到下一时段")
+                    continue
             job["status"] = STATUS_SKIPPED
             job["note"] = ("错过时间点（策略：不补做）" if policy == "none"
-                           else "错过时间点（策略：顺延到下一个运行时段）")
+                           else "错过时间点，今天已无后续时段")
         changed = True
         if changed:
-            day_data["schedule"] = _deconflict(day_data["schedule"])
+            day_data["schedule"] = _deconflict(day_data["schedule"], plan=plan)
         return day_data
     # ---- same_day：从 now 起按间隔把错过的作业排进当天剩余时段 ----
     anchor = {}                     # {type: 该类最后一次「占位」时间}
@@ -1175,7 +1244,7 @@ def apply_catch_up(now, plan, day_data):
             job["note"] = (job.get("note") or "") + "（因补做顺延）"
         anchor[task_type] = base
     day_data["rescheduled"] = int(day_data.get("rescheduled") or 0) + placed_missed
-    day_data["schedule"] = _deconflict(day_data["schedule"])
+    day_data["schedule"] = _deconflict(day_data["schedule"], plan=plan)
     return day_data
 
 
@@ -1200,18 +1269,21 @@ def plan_retry(now, plan, day_data, failed_job, delay_minutes=20):
         failed_job["note"] = ((failed_job.get("note") or "") +
                               "（反馈刷新失败，今天稍后重试）")
         return True
-    cap = int(cfg.get("daily_cap") or 0)
+    cap = independent.daily_cap(day_data["date"], plan, task_type)
     if cap <= 0:
         return False
     sched = day_data.get("schedule") or []
     same = [j for j in sched if j.get("type") == task_type]
-    done = len([j for j in same if j.get("status") in _CONSUMED])
+    done = max(len([j for j in same if j.get("status") in _CONSUMED]),
+               int((day_data.get("counters") or {}).get(task_type) or 0))
     pending = len([j for j in same if j.get("status") == STATUS_PLANNED])
     if done + pending >= cap:
         return False
     win_end = _window_bounds(day_data["date"], plan, cfg)[1]
     when = now + timedelta(minutes=max(5, int(delay_minutes)))
-    if when > win_end:
+    if independent.active(plan, task_type):
+        when = independent.next_allowed(day_data["date"], cfg, when)
+    if when is None or when > win_end:
         return False
     seq = len(same)
     job = {
@@ -1266,8 +1338,8 @@ def plan_retry(now, plan, day_data, failed_job, delay_minutes=20):
                 other["planned_at"] = new_time.replace(microsecond=0).isoformat()
                 other["note"] = ((other.get("note") or "")
                                  + "（已跟随配对撰写补位顺延）")
-    day_data["schedule"] = _deconflict(sched)
-    return True
+    day_data["schedule"] = _deconflict(sched, plan=plan)
+    return job["status"] == STATUS_PLANNED
 
 
 def single_stage_of(task_type):
@@ -1377,6 +1449,16 @@ def due_jobs(now, day_data, plan=None):
             continue
         if datetime.fromisoformat(job["planned_at"]) > now:
             continue
+        if not job.get("manual") and independent.active(plan):
+            task = job["type"]
+            cfg = plan["tasks"].get(task, {})
+            if task in INDEPENDENT_TASKS:
+                if not cfg.get("enabled") or not independent.in_window(now, cfg):
+                    continue
+            elif TASK_TYPES.get(task, {}).get("job_mode") != "fixed_daily":
+                start, end = _window_bounds(now.date().isoformat(), plan, cfg)
+                if not start <= now <= end:
+                    continue
         if _stage_blocked(job, schedule, plan=plan, now=now):
             continue
         if _pair_blocked(job, schedule, plan=plan, now=now):
@@ -1398,6 +1480,18 @@ def next_job(now, day_data):
 
 def window_open(now, plan):
     """当前是否在运行时段内。"""
+    if independent.active(plan):
+        for name, cfg in plan["tasks"].items():
+            if not cfg.get("enabled") or TASK_TYPES[name].get("job_mode") == "fixed_daily":
+                continue
+            if name in INDEPENDENT_TASKS:
+                if independent.in_window(now, cfg):
+                    return True
+            else:
+                start, end = _window_bounds(now.date().isoformat(), plan, cfg)
+                if start <= now <= end:
+                    return True
+        return False
     win = plan.get("window") or {}
     start_t = parse_hhmm(win.get("start"), parse_hhmm("08:00"))
     end_t = parse_hhmm(win.get("end"), parse_hhmm("23:30"))
@@ -1435,7 +1529,7 @@ def summarize(now, plan, day_data):
             "implemented": meta["implemented"],
             "enabled": bool(cfg.get("enabled")),
             # 每天只有一次的项（打卡）：次数恒为 1，不参与「时段÷间隔」的推算
-            "cap": 1 if meta.get("cap_fixed") else int(cfg.get("daily_cap") or 0),
+            "cap": 1 if meta.get("cap_fixed") else independent.daily_cap(now.date().isoformat(), plan, task_type),
             "window": win,
             "min_gap_minutes": min_gap,
             # ★ 上限 = floor(时段分钟 / 最小间隔) + 1：设置页据此提示「最多能排几个」
@@ -1456,6 +1550,10 @@ def summarize(now, plan, day_data):
             "show_interval": meta.get("job_mode") not in ("single", "fixed_daily"),
             "once_a_day": meta.get("job_mode") in ("single", "fixed_daily"),
         }
+        if independent.active(plan, task_type):
+            minutes, limit = independent.capacity(now.date().isoformat(), cfg, min_gap)
+            per_type[task_type].update(windows=cfg["windows"], window_minutes=minutes,
+                                       max_per_day=limit)
     # 倒计时/进度只算主时间轴上的任务（单次任务有自己的轴，混在一起会误导）
     nxt = next_job(now, day_data)
     if nxt and (TASK_TYPES.get(nxt.get("type"), {}).get("axis") == "single"):
@@ -1474,7 +1572,7 @@ def summarize(now, plan, day_data):
         "done_total": sum(v["done"] for v in per_type.values()
                           if v.get("axis") != "single"),
         "plan_total": sum(v["cap"] for v in active_types),
-        "window_label": "%s-%s" % ((plan.get("window") or {}).get("start", ""),
+        "window_label": "按任务独立排班" if independent.active(plan) else "%s-%s" % ((plan.get("window") or {}).get("start", ""),
                                    (plan.get("window") or {}).get("end", "")),
         "notes": (day_data.get("notes") or [])[-5:],
     }

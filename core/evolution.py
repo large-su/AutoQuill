@@ -270,6 +270,11 @@ def _compact_studio_meta(meta):
     if not isinstance(meta, dict):
         return None
     out = {}
+    from core.writing_choice import STRATEGIES
+    if isinstance(meta.get("strategy"), str) and meta["strategy"] in STRATEGIES:
+        out["strategy"] = meta["strategy"]
+        if meta.get("channel") in ("api", "web"):
+            out["channel"] = meta["channel"]
     for key in ("rubric_version", "gate_mode", "exemplar_source", "api_action", "execution_mode"):
         value = meta.get(key)
         if isinstance(value, str) and value:
@@ -313,13 +318,17 @@ def _compact_studio_meta(meta):
 def record_generation(story_file, story_text, settings=None, workflow_mode=None, model_chain=None,
                       studio_meta=None):
     safe = _settings(settings)
+    studio = _compact_studio_meta(studio_meta)
+    if studio and studio.get("strategy"):
+        safe["WRITING_STRATEGY"] = studio["strategy"]
+        if studio.get("channel"):
+            safe["LLM_MODE"] = studio["channel"]
     if workflow_mode in ('classic', 'clean'):
         safe['WORKFLOW_MODE'] = workflow_mode
     code = _code_id()
     fingerprint = code + ':' + _sha(json.dumps(safe, sort_keys=True, ensure_ascii=False).encode())
     name = Path(str(story_file or '')).name
     content = _sha(str(story_text or '').encode())
-    studio = _compact_studio_meta(studio_meta)
     with _LOCK:
         d, _ = _load()
         if d is None:
@@ -383,6 +392,34 @@ def record_draft(question_url, story_file, title='', *, story_text=None, rendere
         _save(d)
         return dict(x)
 
+def pending_writing_drafts():
+    """Oldest saved first. An empty mapping never permits a fallback to an arbitrary draft."""
+    with _LOCK:
+        data, _ = _load()
+        if not data:
+            return {}
+        created = {g['id'] for g in data['generations'] if (g.get('studio_meta') or {}).get('strategy')}
+        pending = {}
+        for draft in data['drafts']:
+            qid = draft.get('qid')
+            pending.pop(qid, None)
+            if (qid and draft.get('generation_id') in created and draft.get('content_fingerprint')
+                    and not any(draft.get(k) for k in ('public', 'publication_receipt_at', 'changed_at'))):
+                pending[qid] = draft['content_fingerprint']
+        return pending
+
+
+def mark_changed_draft(qid, expected):
+    """Keep a manual edit out of the automatic queue, without touching it online."""
+    with _LOCK:
+        data, _ = _load()
+        for draft in reversed((data or {}).get('drafts', [])):
+            if draft.get('qid') == qid and draft.get('content_fingerprint') == expected:
+                draft['changed_at'] = _now()
+                _save(data)
+                break
+
+
 def record_publication(result):
     result = result or {}
     m = _ANSWER.match(str(result.get('url') or ''))
@@ -402,6 +439,10 @@ def record_publication(result):
         if not any(x.get('id') == receipt['id'] for x in receipts):
             receipts.append(dict(receipt, observed_at=_now(), aid=m.group(1) if m else None))
         if not m:
+            for draft in d['drafts']:
+                if (qid and draft.get('qid') == qid and draft.get('content_fingerprint')
+                        and draft['content_fingerprint'] == receipt.get('draft_content_fingerprint')):
+                    draft['publication_receipt_at'] = _now()
             _save(d)
             return None
         aid = m.group(1)
@@ -977,6 +1018,48 @@ def _observation_change(observations):
                         for k in _METRICS}}
 
 
+def _writing_history(data, articles, published_only):
+    """Follow the actual generation and receipt. Never guess a writing style from a date."""
+    from core.writing_choice import STRATEGIES
+    public = {a['generation_id']: a for a in articles if a.get('generation_id')}
+    drafts = {d['generation_id']: d for d in data['drafts'] if d.get('generation_id')}
+    rows = []
+    for g in reversed(data['generations']):
+        meta = g.get('studio_meta') or {}
+        strategy = meta.get('strategy')
+        if strategy not in STRATEGIES:
+            continue
+        a = public.get(g['id'], {})
+        d = drafts.get(g['id'], {})
+        if published_only and not a:
+            continue
+        chain = g.get('model_chain') or {}
+        verified = a.get('attribution_reason') == 'verified_chain'
+        if verified:
+            status = '已发布'
+        elif a and a.get('observations'):
+            status = '关联待核实'
+        elif a or d.get('publication_receipt_at'):
+            status = '已发待反馈'
+        elif d.get('changed_at'):
+            status = '手改待处理'
+        else:
+            status = '已存草稿' if d else '仅本地'
+        rows.append({
+            'strategy': strategy, 'label': STRATEGIES[strategy],
+            'channel': meta.get('channel') or chain.get('channel'),
+            'provider': chain.get('provider'), 'model': chain.get('model'),
+            'created_at': g.get('observed_at'), 'status': status,
+            'title': a.get('title') or d.get('title') or g.get('basename'),
+            'url': a.get('url') if verified else None,
+            'published_at': a.get('publish_time') or d.get('publication_receipt_at')
+                            or a.get('published_at') or a.get('publish_date'),
+            'latest': a.get('latest') if verified else None,
+            'stage': a.get('horizon_observation') if verified else None,
+        })
+    return rows
+
+
 def contract(horizon=30, metric='likes', since='', until='', aid='', node_id='', as_of=None, version='', attribution_basis='evidence'):
     with _LOCK:
         report = _cached_contract(read_fingerprint(), horizon, metric, since, until, aid,
@@ -1173,6 +1256,7 @@ def _build_contract(horizon, metric, since, until, aid, node_id, as_of, version,
                 'edges': [{'source': nodes[i - 1]['id'], 'target': n['id'], 'label': '演进'}
                           for i, n in enumerate(nodes) if i],
                 'articles': articles,
+                'writing_history': _writing_history(d, articles, bool(start or end or aid or node_id or filter_version)),
                 'summary': {'nodes': len(nodes), 'articles': len(articles),
                             'confirmed': sum(a['attribution'] == 'confirmed' for a in articles),
                             'unassigned': sum(a['attribution'] != 'confirmed' for a in articles)},

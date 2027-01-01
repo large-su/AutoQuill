@@ -74,7 +74,7 @@ def load_plan() -> dict:
     with _CACHE_LOCK:
         path, mtime_ns, size = _file_fingerprint(plan_file())
         if mtime_ns is None:
-            return normalize_plan({})
+            return normalize_plan({"schedule_mode": "independent"})
         try:
             plan = _read_plan(path, mtime_ns, size)
         except Exception as exc:      # noqa: BLE001

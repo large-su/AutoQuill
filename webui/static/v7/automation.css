@@ -864,3 +864,34 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* Independent writing and publishing lanes */
+#autoLanes { display: grid; gap: 14px; }
+#pane-automation .v7-drawer-body { padding-bottom: 24px; }
+#pane-automation details > summary { cursor: pointer; font-weight: 600; color: var(--text-sub); }
+#pane-automation details[open] > summary { margin-bottom: 18px; }
+#pane-automation #autoUpgrade { color: var(--text-sub); font-size: 12px; line-height: 1.65; }
+#autoUpgrade button { margin-top: 8px; }
+#autoLanes .writeLane { background: var(--panel); padding: 16px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); }
+.writeLane .laneTitle, .writeLane .laneTitle label, .writeLane .laneField, .writeLane .slotRow {
+  display: flex; align-items: center; gap: 8px;
+}
+.writeLane .laneTitle { justify-content: space-between; }
+.writeLane .laneTitle label { font-weight: 650; color: var(--text-strong); cursor: pointer; font-size: 14px; }
+.writeLane .laneTitle span { color: var(--cyan); font-size: 12px; font-weight: 600; }
+.writeLane[data-type=publish_drafts] .laneTitle span { color: var(--green); }
+.writeLane input[type=checkbox] { accent-color: var(--accent); width: 15px; height: 15px; }
+.writeLane .laneField, .writeLane .slotRow { margin-top: 12px; flex-wrap: wrap; color: var(--text-sub); font-size: 12px; }
+.writeLane .laneField > span:first-child { width: 30px; }
+.writeLane .laneField label { margin-left: auto; }
+.writeLane .rangeLow:not([hidden]) { display: inline-flex; align-items: center; gap: 7px; }
+.writeLane .laneField input[type=number] { width: 60px; }
+.writeLane .laneField select { max-width: 138px; }
+.writeLane .laneDesc, .writeLane .slotSummary { margin: 7px 0 0; font-size: 11.5px; line-height: 1.55; color: var(--text-sub); }
+.writeLane .slotSummary { font-variant-numeric: tabular-nums; color: var(--cyan); }
+.writeLane .slotRow input { min-width: 0; flex: 1; }
+.writeLane [data-slot] { cursor: pointer; border: 0; background: transparent; color: var(--cyan); }
+.writeLane [data-slot=remove] { font-size: 18px; padding: 0 6px; }
+.writeLane [data-slot=remove]:disabled { visibility: hidden; }
+.writeLane [data-slot=add] { font-size: 12px; padding: 10px 0 0; }
+#autoStock .auto-hint { margin-top: 8px; line-height: 1.6; }

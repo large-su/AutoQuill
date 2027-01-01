@@ -5,6 +5,7 @@
 
 from fastapi import HTTPException
 from pathlib import Path
+from contextlib import contextmanager, nullcontext
 import builtins
 import json
 import logging
@@ -79,6 +80,7 @@ class _RunSpec(BaseModel):
     # batch=发布数量；clean/single=完整链路轮数（前端显式下发，UI 默认 1）
     publish_count: int = 3
     rounds: int = 1
+    stock_limit: int = 0  # Only automatic writing has a draft inventory ceiling.
     author: str = ""   # profile 模式：要提炼文风的作者名（collect 模式作者名自动识别）
     url: str = ""      # collect 模式：作者回答列表页 URL
     count: int = 5     # collect 模式：本次最多新增篇数
@@ -115,6 +117,7 @@ class TaskRunner:
         self._handler = None
         self._run_seq = 0
         self._active_control = None
+        self._article_scope = None
 
     # ---------------- 状态 ----------------
 
@@ -156,10 +159,13 @@ class TaskRunner:
             if profile_in_use():
                 raise HTTPException(409, "浏览器正被其它任务占用，请稍后再试")
             self._run_seq += 1
+            import config
             frozen_route = current_route()
             control = {
                 "id": self._run_seq,
                 "route": frozen_route,
+                "random_channel": config.RANDOM_WRITING_CHANNEL,
+                "strategy": config.WRITING_STRATEGY,
                 "event": (event or f"manual:{spec.mode}"),
                 "stop": threading.Event(),
                 "finished": threading.Event(),
@@ -204,6 +210,80 @@ class TaskRunner:
 
     # ---------------- 任务体 ----------------
 
+    @staticmethod
+    def _preflight(active_route):
+        from web_drivers.browser_pool import _check_cancel, WebVerificationRequired
+        from config import WEB_DRIVER_NAME
+        if active_route == "web":
+            from web_drivers.capabilities import get_provider_settings
+            selected = get_provider_settings(WEB_DRIVER_NAME)["selection"]
+            log.info("本次网页模型：%s / %s / %s", WEB_DRIVER_NAME,
+                     selected.get("model") or "网页当前模型",
+                     selected.get("options") or {})
+            from web_drivers import reset_driver, web_llm_logged_in
+            from web_drivers.browser_pool import (
+                WebLoginCheckError, WebRateLimited,
+            )
+            try:
+                reset_driver(delete_session=False, only_if_owner=True)
+            except TypeError:
+                reset_driver(delete_session=False)
+            _check_cancel()
+            try:
+                try:
+                    logged_in = web_llm_logged_in(use_shared_browser=True)
+                except TypeError:
+                    logged_in = web_llm_logged_in()
+            except WebVerificationRequired as exc:
+                raise _RunTerminal("error", str(exc), guide="web_verification") from exc
+            except WebRateLimited:
+                raise
+            except WebLoginCheckError as exc:
+                _check_cancel()
+                raise _RunTerminal(
+                    "error", f"{WEB_DRIVER_NAME} 运行前检查暂不可用：{exc}。"
+                    "可稍后重试检测，无需据此重新登录") from exc
+            if not logged_in:
+                raise _RunTerminal(
+                    "error",
+                    f"Web 通道预检未通过（无法确认已登录{WEB_DRIVER_NAME} 网页版）。"
+                    "请点右上角「设置」→ 登录当前网页版模型后重新运行",
+                    guide="deepseek_login")
+        elif not _llm_configured():
+            raise _RunTerminal(
+                "error", "API 模式需要先配置 API Key：请点右上角「设置」→ 引导窗口填写 API Key，完成后重新运行",
+                guide="api_key")
+
+
+    @contextmanager
+    def _random_article(self, control, event):
+        """One independent root route per manuscript, including all revisions."""
+        from core.llm_route import route_scope
+        from core.writing_choice import draw, strategy_scope
+        strategy, channel = draw(control["strategy"], "random")
+        with route_scope(channel, event=event), strategy_scope(strategy):
+            if channel == "web":
+                control["used_web"] = True
+            self._preflight(channel)
+            log.info("本篇创作 %s / %s", strategy, channel)
+            yield
+
+    @staticmethod
+    def _inventory_skip(limit):
+        from applications.zhihu_story.browser_progress import read_raw
+        from core.progress import parse_draft_count
+        from workflows.zhihu import ZhihuWorkflow
+        workflow = ZhihuWorkflow()
+        browser = workflow._browser()
+        workflow._require_login(browser)
+        raw = read_raw(browser)
+        count = parse_draft_count((raw or {}).get("drafts"))
+        if count is None:
+            return "未能核实草稿数量，本次暂缓创作"
+        if count >= limit:
+            return f"草稿箱已有 {count} 篇，达到库存上限 {limit} 篇，本次暂停创作"
+        return ""
+
     def _run_task(self, spec: _RunSpec, control=None):
         """Run one task and expose its terminal state only after cleanup."""
         from core import checkin
@@ -244,7 +324,12 @@ class TaskRunner:
             is_llm_mode = spec.mode in ("generate", "single", "clean", "batch",
                                         "profile", "general_profile")
             run_event = control.get("event") or f"manual:{spec.mode}"
-            with route_scope(control.get("route"), event=run_event, record=is_llm_mode) as active_route, cancellation_scope(_run_cancel_reason), generation_activity_scope(_observe_generation):
+            mixed = control.get("random_channel") and spec.mode in ("single", "batch", "generate")
+            if mixed:
+                self._article_scope = lambda: self._random_article(control, run_event)
+            # Mixed runs freeze only inside each article. Never unfreeze a live route.
+            scope = nullcontext() if mixed else route_scope(control.get("route"), event=run_event, record=is_llm_mode)
+            with scope as active_route, cancellation_scope(_run_cancel_reason), generation_activity_scope(_observe_generation):
                 control["route"] = active_route
                 _check_cancel()
                 # 防卡死：workflow 内部有阻塞 input()（zhihu.py:204 手动选题编号），
@@ -259,53 +344,21 @@ class TaskRunner:
                     target=self._watchdog, args=(spec, control), daemon=True)
                 watchdog.start()
 
+                if spec.mode == "single" and spec.stock_limit > 0:
+                    reason = self._inventory_skip(spec.stock_limit)
+                    if reason:
+                        self.last_context = {"skipped": reason}
+                        terminal = ("done", reason, None)
+                        return
                 # 闭环兜底：LLM 任务运行前检测当前冻结路由可用性。预检异常也
                 # 必须经过 finally，以免状态显示结束但浏览器仍在清理。
                 if spec.mode in ("generate", "single", "clean", "batch",
                                  "profile", "general_profile"):
-                    from config import WEB_DRIVER_NAME
-                    if active_route == "web":
-                        from web_drivers.capabilities import get_provider_settings
-                        selected = get_provider_settings(WEB_DRIVER_NAME)["selection"]
-                        log.info("本次网页模型：%s / %s / %s", WEB_DRIVER_NAME,
-                                 selected.get("model") or "网页当前模型",
-                                 selected.get("options") or {})
-                        from web_drivers import reset_driver, web_llm_logged_in
-                        from web_drivers.browser_pool import (
-                            WebLoginCheckError, WebRateLimited,
-                        )
-                        try:
-                            reset_driver(delete_session=False, only_if_owner=True)
-                        except TypeError:
-                            reset_driver(delete_session=False)
-                        _check_cancel()
-                        try:
-                            try:
-                                logged_in = web_llm_logged_in(use_shared_browser=True)
-                            except TypeError:
-                                logged_in = web_llm_logged_in()
-                        except WebVerificationRequired as exc:
-                            raise _RunTerminal("error", str(exc), guide="web_verification") from exc
-                        except WebRateLimited:
-                            raise
-                        except WebLoginCheckError as exc:
-                            _check_cancel()
-                            raise _RunTerminal(
-                                "error", f"{WEB_DRIVER_NAME} 运行前检查暂不可用：{exc}。"
-                                "可稍后重试检测，无需据此重新登录") from exc
-                        if not logged_in:
-                            raise _RunTerminal(
-                                "error",
-                                f"Web 通道预检未通过（无法确认已登录{WEB_DRIVER_NAME} 网页版）。"
-                                "请点右上角「设置」→ 登录当前网页版模型后重新运行",
-                                guide="deepseek_login")
-                    elif not _llm_configured():
-                        raise _RunTerminal(
-                            "error", "API 模式需要先配置 API Key：请点右上角「设置」→ 引导窗口填写 API Key，完成后重新运行",
-                            guide="api_key")
-
+                    if not mixed:
+                        self._preflight(active_route)
                 _check_cancel()
-                result = self._dispatch(spec)
+                with self._article_scope() if mixed and spec.mode == "generate" else nullcontext():
+                    result = self._dispatch(spec)
                 if not result:
                     _check_cancel()
                     raise RuntimeError(f"任务执行未成功：{spec.mode}")
@@ -364,7 +417,8 @@ class TaskRunner:
             builtins.input = _orig_input
             # 任务拥有的浏览器只能由任务线程清理；API 路由不触碰网页模型驱动，
             # Web 路由关页默认保留平台历史（零自动删会话），且只清理当前线程自有实例。
-            if control.get("route") == "web":
+            self._article_scope = None
+            if control.get("route") == "web" or control.get("used_web"):
                 try:
                     from web_drivers import reset_driver
                     try:
@@ -471,21 +525,23 @@ class TaskRunner:
                     log.info("\n%s\n%s · 第 %d/%d 轮\n%s",
                              "=" * 50, label, rnd, rounds, "=" * 50)
                 try:
-                    if run_round(on_extracted=on_extracted, on_story=on_story):
+                    with self._article_scope() if self._article_scope else nullcontext():
+                        succeeded = run_round(on_extracted=on_extracted, on_story=on_story)
+                    if succeeded:
                         success += 1
                     elif wf.last_failure_reason:
                         if (getattr(wf, "last_studio_meta", None) or {}).get("no_retry"):
                             with self._lock:
                                 self.no_retry = True
                         last_error = RuntimeError(wf.last_failure_reason)
-                except (WorkflowCancelled, WebInteractionError):
+                except (WorkflowCancelled, WebInteractionError, _RunTerminal):
                     raise
                 except Exception as exc:
                     last_error = exc
                     log.warning("%s第 %d/%d 轮失败：%s", label, rnd, rounds, exc)
                 if rnd < rounds:
                     from core.llm_route import current_route
-                    if current_route() == "web":
+                    if not self._article_scope and current_route() == "web":
                         try:
                             from web_drivers import reset_driver
                             try:
@@ -501,6 +557,8 @@ class TaskRunner:
             return success > 0
 
         if mode == "batch":
+            if self._article_scope:
+                wf._mixed_story_scope = self._article_scope
             published = wf.run_batch(
                 spec.gen_count, publish_count=spec.publish_count)
             return bool(published)

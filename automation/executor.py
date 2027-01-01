@@ -87,6 +87,7 @@ def _full_chain(job, should_stop=None, progress=None):
     params = job.get("params") or {}
     mode = params.get("mode") if params.get("mode") in ("single", "clean") else "single"
     rounds = max(1, int(params.get("rounds") or 1))
+    stock_limit = int(params.get("stock_limit") or 0) if params.get("independent") else 0
     # ★ 这里**刻意不做**进度校核（2026-09-29 事故复盘）：
     #   full_chain 的浏览器是 TaskRunner 在**另一个线程**里创建的，而本函数跑在
     #   调度线程；在这里调 get_browser() 会在调度线程把共享浏览器单例唤醒，
@@ -100,7 +101,7 @@ def _full_chain(job, should_stop=None, progress=None):
     checkin_ctx = _checkin_context(job)
     try:
         run = runner.start(
-            _RunSpec(mode=mode, rounds=rounds),
+            _RunSpec(mode=mode, rounds=rounds, stock_limit=stock_limit),
             checkin_context=checkin_ctx,
             event="auto:full_chain",
         )
@@ -136,6 +137,9 @@ def _full_chain(job, should_stop=None, progress=None):
         except Exception:          # noqa: BLE001
             pass
     context = st.get("context") if isinstance(st.get("context"), dict) else {}
+    if context.get("skipped"):
+        return {"ok": False, "units": 0, "status": STATUS_SKIPPED,
+                "message": context["skipped"], "artifacts": []}
     qid = ""
     url = context.get("url") or ""
     if url:
@@ -210,8 +214,17 @@ def _publish_drafts(job, should_stop=None, progress=None):
                     except Exception:      # noqa: BLE001
                         pass
 
+            options = {}
+            if params.get("independent"):
+                from core import evolution
+                options["eligible"] = evolution.pending_writing_drafts()
+                qid, order = "", "oldest_first"
             r = b.publish_draft(qid=qid, progress=_say,
-                                dry_run=bool(job.get("dry_run")), order=order)
+                                dry_run=bool(job.get("dry_run")), order=order, **options)
+            if r.get("reason") == "edited" and not job.get("dry_run"):
+                edited = str(r.get("qid") or "")
+                if edited in options.get("eligible", {}):
+                    evolution.mark_changed_draft(edited, options["eligible"][edited])
             if not r.get("ok") and r.get("reason") != "empty":
                 # 发布没成功：**当场再校核一次**。这篇草稿如果已经不在草稿箱里，
                 # 说明其实发出去了（今天的真实事故）——下一次排班就会用线上数字，
@@ -256,7 +269,7 @@ def _publish_drafts(job, should_stop=None, progress=None):
                                else STATUS_FAILED),
                     "message": r.get("detail") or "演练完成（未发布）",
                     "artifacts": []}
-        if not ok and r.get("reason") == "empty":
+        if not ok and r.get("reason") in ("empty", "edited"):
             # 草稿箱空 = 今天没有可发的，记「跳过」：不计失败、不触发熔断，
             # 也不占用当日配额（done_counts 只累加 status=done 的 units）。
             return {"ok": False, "units": 0, "status": STATUS_SKIPPED,

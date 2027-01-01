@@ -28,6 +28,44 @@ class EvolutionTest(unittest.TestCase):
         self.assertEqual(a['likes'], 0)
         self.assertIsNone(a['reads'])
 
+    def test_writing_history_tracks_verified_cross_day_feedback_for_real_choice(self):
+        from webui.evolution_api import _compact
+        url = 'https://www.zhihu.com/question/42'
+        with patch.object(evolution, '_now', return_value='2026-11-10T03:00:00+08:00'):
+            evolution.record_generation('one.md', '甲', model_chain={
+                'channel': 'api', 'provider': 'DeepSeek', 'model': 'deepseek-v4-flash'},
+                studio_meta={'strategy': 'v710', 'channel': 'api'})
+            draft = evolution.record_draft(url, 'one.md', '同名题', story_text='甲', rendered_html='<p>甲</p>')
+            evolution.record_generation('old.md', '乙')
+        pending = evolution.contract()['writing_history']
+        self.assertEqual([row['status'] for row in pending], ['已存草稿'])
+        with patch.object(evolution, '_now', return_value='2026-11-12T19:20:00+08:00'):
+            evolution.record_publication(dict(ok=True, qid='42', url=url + '/answer/99',
+                draft_content_fingerprint=draft['content_fingerprint']))
+        for day, likes in ((19, 0), (26, 30)):
+            evolution.ingest_snapshot([dict(aid='99', title='同名题', publish_date='2026-11-12',
+                metrics=dict(likes=likes, reads=123, comments=4))], f'2026-11-{day}T22:00:00+08:00')
+        report = _compact(evolution.contract(horizon=7, metric='likes', as_of='2026-11-30'))
+        row, = report['writing_history']
+        self.assertEqual((row['channel'], row['strategy'], row['model']), ('api', 'v710', 'deepseek-v4-flash'))
+        self.assertEqual(row['status'], '已发布')
+        self.assertTrue(row['created_at'].startswith('2026-11-10'))
+        self.assertTrue(row['published_at'].startswith('2026-11-12'))
+        self.assertEqual((row['stage']['likes'], row['latest']['likes']), (0, 30))
+        self.assertIsNone(row['latest']['collects'])
+        self.assertEqual(evolution.pending_writing_drafts(), {})
+
+    def test_edited_draft_does_not_credit_an_unverified_strategy(self):
+        evolution.record_generation('q.md', 'A', studio_meta={'strategy': 'v730', 'channel': 'web'})
+        evolution.record_draft('https://www.zhihu.com/question/20', 'q.md', '题目',
+                               story_text='A', rendered_html='<p>A</p>')
+        evolution.record_publication(dict(ok=True, qid='20', url='https://www.zhihu.com/answer/88',
+                draft_content_fingerprint=evolution.content_fingerprint('<p>B</p>')))
+        evolution.ingest_snapshot([{'aid':'88', 'metrics':{'likes':90}}], '2026-11-20T00:00:00+00:00')
+        row, = evolution.contract()['writing_history']
+        self.assertEqual(row['status'], '关联待核实')
+        self.assertIsNone(row['latest'])
+
     def test_draft_not_public_and_title_does_not_match(self):
         evolution.record_generation('a.md', 'body')
         evolution.record_draft('https://www.zhihu.com/question/9', 'a.md', 'same')

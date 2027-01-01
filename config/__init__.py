@@ -20,6 +20,9 @@ import time
 # 首启引导让用户选择并配置对应信息；已配置 API 的老用户不受影响
 # （运行时状态 webui_model.json 覆盖此默认值）
 LLM_MODE = "web"
+# Keep a concrete route for setup, comments and older versions. Random applies to writing only.
+RANDOM_WRITING_CHANNEL = False
+WRITING_STRATEGY = "v730"
 
 # 浏览器是否无头运行（调试/工作模式）
 # False = 弹到前台（默认，调试可观察；同账号下可见生成过程）
@@ -290,13 +293,26 @@ def set_runtime_mode(mode, persist=True):
     立即生效；持久化到 webui_model.json（已 gitignore，不入库），
     下次启动自动恢复。
     """
-    global LLM_MODE
-    if mode not in ("api", "web"):
-        raise ValueError(f"未知生成通道：{mode}，可选：api / web")
-    LLM_MODE = mode
+    global LLM_MODE, RANDOM_WRITING_CHANNEL
+    if mode not in ("api", "web", "random"):
+        raise ValueError(f"未知生成通道：{mode}，可选：api / web / random")
+    RANDOM_WRITING_CHANNEL = mode == "random"
+    if not RANDOM_WRITING_CHANNEL:
+        LLM_MODE = mode
     if persist:
-        _save_webui_state(mode=mode)
-    return {"mode": LLM_MODE}
+        _save_webui_state(mode=LLM_MODE, random_writing_channel=RANDOM_WRITING_CHANNEL)
+    return {"mode": mode}
+
+
+def set_writing_strategy(strategy, persist=True):
+    from core.writing_choice import STRATEGIES
+    global WRITING_STRATEGY
+    if strategy not in (*STRATEGIES, "random"):
+        raise ValueError("未知创作策略")
+    WRITING_STRATEGY = strategy
+    if persist:
+        _save_webui_state(writing_strategy=strategy)
+    return strategy
 
 
 def set_runtime_web_driver(name, persist=True):
@@ -409,6 +425,13 @@ def _apply_webui_model_override():
         mode = data.get("mode")
         if mode in ("api", "web"):
             set_runtime_mode(mode, persist=False)
+        if data.get("random_writing_channel") is True:
+            set_runtime_mode("random", persist=False)
+        if isinstance(data.get("writing_strategy"), str):
+            try:
+                set_writing_strategy(data["writing_strategy"], persist=False)
+            except ValueError:
+                pass
         headless = data.get("headless")
         if isinstance(headless, bool):
             set_runtime_browser_headless(headless, persist=False)

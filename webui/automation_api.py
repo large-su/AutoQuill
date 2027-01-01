@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from automation import store as _store
-from automation.model import DEFAULT_PLAN, TASK_TYPES, normalize_plan
+from automation.model import TASK_TYPES, normalize_plan
 from automation.scheduler import get_scheduler
 
 log = logging.getLogger(__name__)
@@ -42,7 +42,7 @@ def api_automation_status():
 def api_automation_types():
     """任务类型目录（UI 用它渲染泳道与配置表；未实现的类型也返回，标 implemented=false）。"""
     return {"types": [dict(id=k, **v) for k, v in TASK_TYPES.items()],
-            "default_plan": DEFAULT_PLAN}
+            "default_plan": normalize_plan({"schedule_mode": "independent"})}
 
 
 @router.post("/api/automation/plan")

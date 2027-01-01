@@ -1,4 +1,4 @@
-"""One reference-reading and drafting workflow for web and API stories."""
+"""Selectable writing approaches with shared web/API transport and editorial checks."""
 from collections import Counter
 from contextvars import copy_context
 from datetime import date
@@ -28,6 +28,7 @@ from core.story_length import (budget_instruction, explicit_range_issue,
                                resolve_studio_length_policy)
 from core.story_text import (_quoted_mask, count_chapter_headings,
                              is_chapter_heading_line, story_content_issues)
+from core.writing_strategies import PLANNED, m3_sample, planning_prompt, references_for
 from core.zhihu_format import format_zhihu_story, zhihu_format_audit
 
 log = logging.getLogger(__name__)
@@ -734,7 +735,7 @@ _WRITER_ROLE = (
 
 
 def build_story_messages(title, reference_texts=(), *, author_profile=None, recent_names=(),
-                         diversity_prompt="", trope_prompt=""):
+                         diversity_prompt="", trope_prompt="", direction=""):
     """Keep the same ordered reading material and task on both transports."""
     messages = [{"role": "system", "content": _WRITER_ROLE}]
     for index, text in enumerate(reference_texts, start=1):
@@ -747,7 +748,7 @@ def build_story_messages(title, reference_texts=(), *, author_profile=None, rece
             "你也可以发现我没想到的东西。无需讲解你学到了什么。"
         )
     task.extend((
-        "先想清楚读者在这道题下最期待读到什么。自行决定初始处境，把题目要的感受写进关键场面，"
+        direction or "先想清楚读者在这道题下最期待读到什么。自行决定初始处境，把题目要的感受写进关键场面，"
         "别让范文带偏题意。给每个人自己的打算，"
         "让他们做出读者想不到、这个人却一定会做的选择，让选择的后果推动后面的故事。"
         "写完前核对人物关系、动机、时间线与结局，兑现题目要求。",
@@ -767,6 +768,59 @@ def build_story_messages(title, reference_texts=(), *, author_profile=None, rece
 
 def _as_web_prompt(messages):
     return "\n\n".join(message["content"] for message in messages)
+
+
+def _write_draft(calls, strategy, title, texts, context):
+    """Only the planning/reading stage differs. All paths return one manuscript."""
+    history = []
+    direction = ""
+    if strategy in PLANNED:
+        brief = planning_prompt(
+            strategy, title, texts, _pov_directive(title),
+            (_name_hint(context.get("recent_names")), context.get("diversity_prompt"),
+             context.get("trope_prompt")),
+        )
+        direction = (
+            "沿用主编终选的开篇与走势。让第一场冲突升级，在中段兑现翻面，写出选择的后果。"
+            if strategy == "v701" else
+            "按选定的五项提纲写出完整故事。保留成稿导语，写透三场戏，结尾回收开头的物件或那句话。"
+        ) + "只写选中的故事，检查时间线、动机和题目承诺，正文里不出现方案或提纲标签。"
+        if calls.web and calls._web_send_budget() == 1:
+            # A user-imposed single-send limit leaves no separate planning turn.
+            direction = "只在心里完成以下构思，不输出构思过程。\n" + brief + "\n" + direction
+        else:
+            prompt = _WRITER_ROLE + "\n" + brief + "\n本轮只交付构思，控制在 900 字内，先不写全文。"
+            plan = calls.send("plan", prompt)
+            if not plan:
+                return None
+            history = [{"role": "user", "content": prompt},
+                       {"role": "assistant", "content": plan}]
+        texts = ()
+    elif strategy == "v720":
+        if texts:
+            history = [
+                {"role": "user", "content": "请以知乎故事作者的身份写一篇让人一口气读完的短篇故事。"},
+                {"role": "assistant", "content": m3_sample(texts[0])},
+            ]
+            direction = (
+                "把上一篇作为你的写作样本，延续那位作者的语气、句子呼吸、开场力度、冲突强度与结尾余韵。"
+                "为新题另起人物、舞台、核心矛盾和关键意象，不能改名翻写，也不续写原有故事。"
+                "让人物的行动兑现新题，写完核对动机与时间线。"
+            )
+        texts = ()
+
+    messages = build_story_messages(title, texts, direction=direction, **context)
+    if calls.web:
+        if strategy == "v720" and history:
+            # A web editor has no role fields. Mark the example as a prior exchange.
+            messages.insert(1, {"role": "user", "content":
+                            f"【上轮问题】{history[0]['content']}\n【上轮作者回答】\n"
+                            f"{history[1]['content']}\n【上轮结束】"})
+        elif history and not calls.can_reuse_writer_session():
+            messages.insert(1, {"role": "user", "content": "【上轮构思】\n" + history[1]["content"]})
+        return calls.send("draft", _as_web_prompt(messages))
+    messages[1:1] = history
+    return calls.send("draft", messages[-1]["content"], messages=messages)
 
 
 def build_relay_prompt(title, *, ref_answer="", include_ref_excerpt=False, **context):
@@ -1083,7 +1137,7 @@ class _StudioCalls:
                 self.writer = web_drivers.get_driver()
             self.web_sends += 1
             # First Studio writer call MUST start a fresh chat (never inherit prior story!).
-            reuse = stage == "polish" and self.can_reuse_writer_session()
+            reuse = stage in ("draft", "polish") and self.can_reuse_writer_session()
             log.info("Studio 阶段开始：%s（网页单页作者）", stage)
             started = time.monotonic()
             reply = self.writer.generate(prompt, reuse_session=reuse)
@@ -1119,10 +1173,12 @@ class _StudioCalls:
             tokens = 32768 if stage == "draft" else 24576
             extra.pop("thinking", None)
             extra["reasoning_effort"] = "low"
-            if stage == "draft":
+            if stage in ("plan", "draft"):
                 extra.update(thinking={"type": "enabled"}, reasoning_effort="high")
         else:
             tokens = max(4096, min(cfg_max_int, 16000))
+        if stage == "plan":
+            tokens = min(tokens, 8192)
         if stage == "review":
             tokens = 12288 if is_ds_v4 else min(tokens, 6000)
             extra.pop("temperature", None)
@@ -1146,7 +1202,7 @@ class _StudioCalls:
         )
         if messages:
             req_kw["messages"] = messages
-        if stage in ("draft", "polish"):
+        if stage in ("plan", "draft", "polish"):
             req_kw["reject_truncated"] = True
         reply, _, error = llm_client.call_llm_non_streaming(prompt, **req_kw)
         log.info("Studio 阶段结束：%s（%d 字，%.0fs%s）", stage,
@@ -1486,22 +1542,29 @@ def local_prompt_context(author=None, author_profile=None):
 
 def run_story_studio(title, ref_answer="", author=None, *, author_profile=None, topic_tags=()):
     """Select once, write once, then check and optionally revise that same story."""
-    from core.reference_corpus import record_exemplar_used, select_story_references
+    from core.reference_corpus import record_exemplar_used
+    from core.writing_choice import current_strategy
 
     calls = _StudioCalls()
-    references = select_story_references(title, topic_tags=topic_tags, ref_answer=ref_answer)
+    strategy = current_strategy()
+    references = references_for(strategy, title, topic_tags, ref_answer)
     texts = tuple(item["full_content"] for item in references)
     source = references[0]["source"] if references else ""
-    messages = build_story_messages(title, texts, **local_prompt_context(author, author_profile))
-    log.info("Studio %s 直接成稿，参考 %d 篇", "网页" if calls.web else "API", len(texts))
-    if calls.web:
-        raw = calls.send("draft", _as_web_prompt(messages))
-    else:
-        raw = calls.send("draft", messages[-1]["content"], messages=messages)
+    channel = "web" if calls.web else "api"
+    attribution = dict(strategy=strategy, channel=channel, reference_count=len(texts))
+    if strategy in PLANNED:
+        mode = "plan_inline" if calls.web and calls._web_send_budget() == 1 else "planned"
+        attribution["execution_mode"] = f"{channel}_{mode}"
+    elif strategy == "v720" and texts:
+        attribution["execution_mode"] = f"{channel}_m3"
+    log.info("Studio %s %s，参考 %d 篇", channel, strategy, len(texts))
+    raw = _write_draft(calls, strategy, title, texts, local_prompt_context(author, author_profile))
     if not raw:
-        return _generation_failed_result(
+        result = _generation_failed_result(
             calls, local_only=calls.web, exemplar_source=source, reference_count=len(texts),
         )
+        result["studio_meta"].update(attribution)
+        return result
     best = _Candidate(calls, title, ref_answer, raw, run_remote_review=not calls.web,
                       reference_texts=texts)
     best = _try_rescue_unnumbered_sections(
@@ -1523,6 +1586,7 @@ def run_story_studio(title, ref_answer="", author=None, *, author_profile=None, 
             if candidate.rank() > best.rank():
                 best, polished = candidate, True
     result = best.result(calls, polished, exemplar_source=source)
+    result["studio_meta"].update(attribution)
     if not calls.web:
         result["studio_meta"]["api_action"] = (
             "polish" if polished else "pass_first_try" if result["ok"] else "held"

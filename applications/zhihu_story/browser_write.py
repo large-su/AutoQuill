@@ -719,7 +719,7 @@ class WriteActionsMixin:
         return cards if isinstance(cards, list) else []
 
     def publish_draft(self, qid="", verify_timeout=90, progress=None, dry_run=False,
-                      *, order="oldest_first"):
+                      *, order="oldest_first", eligible=None):
         """发布草稿箱里的一篇草稿（qid 为空时按 order 选最新/最旧一篇）。
 
         order: "oldest_first"（默认，向下兼容）/ "newest_first"（新鲜度优先）。
@@ -766,7 +766,10 @@ class WriteActionsMixin:
                     "title": "", "url": self.page.url or "", "detail": detail}
         _say("草稿箱可见 %d 篇草稿" % len(cards))
         target = None
-        if qid:
+        if eligible is not None:
+            by_question = {str(c.get("qid")): c for c in cards}
+            target = next((by_question[key] for key in eligible if key in by_question), None)
+        elif qid:
             target = next((c for c in cards if str(c.get("qid")) == str(qid)), None)
         elif cards:
             # 列表按「编辑于」倒序：第一张最新、最后一张最旧
@@ -851,8 +854,13 @@ class WriteActionsMixin:
                 return _finish(False, self.page.url or "",
                                "未能读取完整草稿正文，已停止发布；请检查草稿后重试",
                                reason="content_unavailable", certain=True)
-            ensure_story_content(plain)
             draft_content_digest = content_fingerprint(draft_html)
+            if eligible is not None and (not draft_content_digest or
+                    eligible.get(str(target.get("qid"))) != draft_content_digest):
+                return _finish(False, self.page.url or "",
+                               "草稿正文与创作时不同，已留给你处理，本次不公开",
+                               reason="edited", certain=True)
+            ensure_story_content(plain)
             _check_cancel()
         except StoryContentError as exc:
             _say(str(exc))

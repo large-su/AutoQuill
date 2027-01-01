@@ -44,8 +44,8 @@ def api_config():
     try:
         # WEB_DRIVER_NAME 是早期网页驱动时代的残留（知乎 workflow
         # 固定走 browser_adapter 直连 Edge），不再对外展示
-        from config import LLM_MODE, LLM_PROVIDER, LLM_MODEL_ID
-        cfg["LLM_MODE"] = LLM_MODE
+        from config import LLM_MODE, LLM_PROVIDER, LLM_MODEL_ID, RANDOM_WRITING_CHANNEL
+        cfg["LLM_MODE"] = "随机轮换" if RANDOM_WRITING_CHANNEL else LLM_MODE
         cfg["LLM_PROVIDER"] = LLM_PROVIDER
         cfg["LLM_MODEL"] = LLM_MODEL_ID
     except Exception as exc:
@@ -264,6 +264,21 @@ class _ModeSpec(BaseModel):
     mode: str
 
 
+class _StrategySpec(BaseModel):
+    strategy: str
+
+
+@router.post("/api/writing-strategy")
+def api_writing_strategy(spec: _StrategySpec):
+    import config
+    if runner.status().get("worker_alive"):
+        raise HTTPException(409, "任务结束后可切换写法")
+    try:
+        return {"ok": True, "strategy": config.set_writing_strategy(spec.strategy)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 class _BrowserSpec(BaseModel):
     headless: bool  # False=前台调试 / True=无头工作
 
@@ -283,8 +298,9 @@ def api_set_model(spec: _ModelSpec):
 @router.get("/api/mode")
 def api_mode():
     """生成通道：api（API 调用）/ web（网页版浏览器操作）。"""
-    from config import LLM_MODE, WEB_DRIVER_NAME
-    return {"mode": LLM_MODE, "allowed": ["api", "web"],
+    from config import LLM_MODE, WEB_DRIVER_NAME, RANDOM_WRITING_CHANNEL, WRITING_STRATEGY
+    return {"mode": "random" if RANDOM_WRITING_CHANNEL else LLM_MODE,
+            "allowed": ["api", "web", "random"], "strategy": WRITING_STRATEGY,
             "web_driver": WEB_DRIVER_NAME}
 
 
@@ -298,15 +314,15 @@ def api_set_mode(spec: _ModeSpec):
     """
     from config import set_runtime_mode
     try:
-        if spec.mode not in ("api", "web"):
+        if spec.mode not in ("api", "web", "random"):
             raise HTTPException(400, f"未知生成通道：{spec.mode}")
         from config import LLM_MODE
-        if spec.mode == LLM_MODE:
+        if spec.mode == api_mode()["mode"]:
             return {"ok": True, "effective": {"mode": spec.mode}}
         status = runner.status()
         if status.get("worker_alive") or status.get("state") in ("running", "stopping"):
             raise HTTPException(409, "任务正在运行，完成后再切换生成通道")
-        if spec.mode == "web":
+        if spec.mode in ("web", "random"):
             # 走 15s 缓存：登录成功回调会立即清缓存（ts=0），登录刚完成
             # 时此处必定真实检测，不会误拦；重复切换/轮询则命中缓存秒回
             from config import WEB_DRIVER_NAME
@@ -316,7 +332,7 @@ def api_set_mode(spec: _ModeSpec):
                               "请在引导窗口中打开 Edge 完成登录后重试。",
                     "needs": "deepseek_login",
                 })
-        else:
+        if spec.mode in ("api", "random"):
             _require_llm_ready({
                 "detail": "尚未配置 API Key，无法切换。"
                           "请在设置中填写有效的 API Key 后重试。",

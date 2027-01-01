@@ -107,54 +107,36 @@ process.stdout.write(elements.autoHint.textContent);
         self.assertIn("全链路撰写 冷却至 12:36", proc.stdout)
         self.assertIn("到期自动重试", proc.stdout)
 
-    def test_schedule_mode_round_trips_and_updates_hint(self):
+    def test_separate_lanes_collect_random_quota_custom_times_and_stock(self):
         runner = r"""
 const fs = require('fs'), vm = require('vm');
-const listeners = {};
-const elements = {
-  autoTaskConfig: {childElementCount: 0, querySelectorAll: () => [], addEventListener: () => {}},
-  autoScheduleMode: {value: '', addEventListener: (type, fn) => (listeners[type] ??= []).push(fn)},
-  autoScheduleHint: {textContent: ''},
-};
-for (const id of ['Start', 'Stop', 'Pause', 'RunNow', 'DryRun', 'Refresh']) {
-  elements['auto' + id + 'Btn'] = {addEventListener: () => {}};
-}
-const context = {
-  console, listeners,
-  $: id => elements[id] || null,
-  esc: value => String(value), applyLeftMode: () => {},
-  document: {activeElement: null, querySelectorAll: () => [], body: {classList: {toggle: () => {}}}},
-  setTimeout: () => 0, clearTimeout: () => {},
-};
+const values = {enabled: {checked:true}, numberMode:{value:'range'}, cap:{value:'4'},
+  low:{value:'2'}, timeMode:{value:'custom'}, gap:{value:'60'}};
+const spans = [{start:'12:00',end:'14:00'}, {start:'18:00',end:'23:00'}];
+const role = s => s.split('=')[1].slice(0,-1);
+const lane = {dataset:{type:'publish_drafts'},querySelector:s => values[role(s)],
+  querySelectorAll:s => s === '.slotRow' ? spans.map(span => ({querySelector:q => ({value:span[role(q)]})})) : []};
+const elements = {autoLanes:{querySelectorAll:()=>[lane]},autoStockLimit:{value:'9'}};
+const context = {console, $:id=>elements[id] || null, applyLeftMode:()=>{},
+  document:{querySelectorAll:()=>[],body:{classList:{toggle:()=>{}}}}};
 vm.createContext(context);
-vm.runInContext(fs.readFileSync(process.argv[1], 'utf8') + `
-initAutomationPanel();
-autoData = {plan: {tasks: {}}, summary: {per_type: {}}};
-renderAutoTaskConfig();
-if ($('autoScheduleMode').value !== 'random') throw new Error('legacy default missing');
-$('autoScheduleMode').value = 'offpeak_peak';
-listeners.input.forEach(fn => fn());
-if (!autoDirty) throw new Error('input did not queue save');
-autoDirty = false;
-listeners.change.forEach(fn => fn());
-if (!autoDirty) throw new Error('change did not queue save');
-if (!$('autoScheduleHint').textContent.includes('DeepSeek')) throw new Error('stale hint');
-autoData.plan = collectAutoPlan();
-autoDirty = false;  // Simulate acknowledgement of the saved plan.
-$('autoScheduleMode').value = 'random';
-renderAutoTaskConfig();
-if ($('autoScheduleMode').value !== 'offpeak_peak') throw new Error('mode not rendered');
-$('autoScheduleMode').value = 'random';
-listeners.change.forEach(fn => fn());
-if (!$('autoScheduleHint').textContent.includes('随机')) throw new Error('random hint missing');
-const out = collectAutoPlan();
-roundTrip = JSON.stringify({mode: out.schedule_mode});`, context, {timeout: 1000});
-process.stdout.write(context.roundTrip);
+vm.runInContext(fs.readFileSync(process.argv[1],'utf8') + `
+autoData={plan:{tasks:{full_chain:{enabled:true}}}};
+roundTrip=collectAutoPlan();
+`, context, {timeout:1000});
+process.stdout.write(JSON.stringify(context.roundTrip));
 """
-        proc = subprocess.run([self.node, "-e", runner, self.script],
-                              capture_output=True, text=True, encoding="utf-8", timeout=10)
+        proc = subprocess.run([self.node, "-e", runner, self.script], capture_output=True,
+                              text=True, encoding="utf-8", timeout=10)
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(proc.stdout)["mode"], "random")
+        plan = json.loads(proc.stdout)
+        self.assertEqual(plan["schedule_mode"], "independent")
+        self.assertFalse(plan["pair_write_publish"])
+        self.assertEqual(plan["stock_limit"], 9)
+        publish = plan["tasks"]["publish_drafts"]
+        self.assertEqual((publish["daily_min"], publish["daily_cap"]), (2, 4))
+        self.assertEqual([w["start"] for w in publish["windows"]], ["12:00", "18:00"])
+        self.assertTrue(plan["tasks"]["full_chain"]["enabled"])
 
 
 if __name__ == "__main__":

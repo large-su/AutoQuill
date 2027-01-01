@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """自动化模块：任务类型契约 + 计划默认值与校验。
 
-设计取自用户口径（2026-09-19 讨论）：
-  - 发布草稿 3 篇 / 全链路撰写 3 篇，都可自由设置；**发布顺序默认从新到旧**
-    （params.order="oldest_first" 仍可显式指定旧口径）；
+独立排班中创作和发布各有一组窗口与每日篇数，优先发布最早的合格稿。
+已保存的旧计划在用户切换到独立排班前保留原有时段和配对行为。
+历史设计（2026-09-19 讨论）：
   - 运行时段默认 08:00–23:30（可设置）；
   - 同类任务最小间隔 ≥60 分钟且**随机化**，当日完成即可（不固定时间点）；
   - 随时可停；再次开始时先看「今天已发布多少 / 已写多少」，在此基础上续做。
@@ -69,16 +69,16 @@ TASK_TYPES = {
         # （一天一班把该回的都回完，所以"同类最小间隔"对它没有意义。）
     },
     "publish_drafts": {
-        "label": "发布草稿",
+        "label": "发布时间",
         "unit": "篇",
         "lane": 0,
         "implemented": True,           # M2 已接入（2026-09-19 真机探针 + 发布链路）
         "default_cap": 3,
-        "desc": "从草稿箱按「从新到旧」逐篇发布（公开可见，不可逆）",
+        "desc": "从草稿箱逐篇公开发布，独立排班优先发较早的合格存稿",
         "params": {"order": "newest_first", "source": "all"},
     },
     "full_chain": {
-        "label": "全链路撰写",
+        "label": "创作时间",
         "unit": "篇",
         "lane": 1,
         "implemented": True,
@@ -153,7 +153,16 @@ def hhmm(t):
     return "%02d:%02d" % (t.hour, t.minute)
 
 
-SCHEDULE_MODES = ("random", "offpeak_peak")
+SCHEDULE_MODES = ("random", "offpeak_peak", "independent")
+INDEPENDENT_TASKS = ("publish_drafts", "full_chain")
+TIME_PRESETS = {
+    "random": [{"start": "00:00", "end": "23:59"}],
+    "offpeak": [{"start": "00:00", "end": "09:00"},
+                {"start": "12:00", "end": "14:00"},
+                {"start": "18:00", "end": "23:59"}],
+    "peak": [{"start": "12:00", "end": "14:00"},
+             {"start": "18:00", "end": "23:00"}],
+}
 
 # 北京本地时间，含起止分钟。按配额优先级排列，每档依次为撰写窗口和发布窗口。
 # 一篇优先晚间，两篇午晚各一，深夜用于加量或补位，四篇起才使用早间。
@@ -168,6 +177,7 @@ OFFPEAK_PEAK_SLOTS = {
 DEFAULT_PLAN = {
     "enabled": False,                 # 总开关（用户点「开始」才置 True）
     "schedule_mode": "random",
+    "stock_limit": 10,
     "window": {"start": "08:00", "end": "23:30"},
     "jitter_minutes": 8,              # 触发点随机抖动上限（±）
     "min_gap_minutes": 60,            # 同类任务最小间隔（用户要求 ≥1 小时）
@@ -180,6 +190,55 @@ DEFAULT_PLAN = {
 }
 
 
+def _normalize_windows(raw):
+    """清洗、拆分跨午夜时段并合并重叠部分。无效时段不扩大成全天。"""
+    spans = []
+    for span in raw if isinstance(raw, list) else ():
+        if not isinstance(span, dict):
+            continue
+        start = parse_hhmm(span.get("start"), None)
+        end = parse_hhmm(span.get("end"), None)
+        if start is None or end is None:
+            continue
+        if start > end:
+            spans.extend([("00:00", hhmm(end)), (hhmm(start), "23:59")])
+        else:
+            spans.append((hhmm(start), hhmm(end)))
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1]["end"]:
+            merged[-1]["end"] = max(merged[-1]["end"], end)
+        else:
+            merged.append({"start": start, "end": end})
+    return merged
+
+
+def _independent_task(plan, task_type, raw):
+    cfg = plan["tasks"][task_type]
+    raw = raw if isinstance(raw, dict) else {}
+    try:
+        low = int(raw.get("daily_min", cfg["daily_cap"]))
+    except (TypeError, ValueError, OverflowError):
+        low = cfg["daily_cap"]
+    cfg["daily_min"] = min(cfg["daily_cap"], max(0, low))
+    preset = "peak" if task_type == "publish_drafts" else "offpeak"
+    mode = str(raw.get("time_mode") or ("custom" if "windows" in raw else preset))
+    if mode in TIME_PRESETS:
+        spans = copy.deepcopy(TIME_PRESETS[mode])
+    else:
+        mode = "custom"
+        spans = _normalize_windows(raw.get("windows", [cfg.get("window") or plan["window"]]))
+    cfg.update(time_mode=mode, windows=spans)
+    cfg["window"] = {"start": spans[0]["start"], "end": spans[-1]["end"]} if spans else None
+    if not spans:
+        cfg["enabled"] = False
+    if task_type == "publish_drafts":
+        cfg["params"] = {"independent": True, "order": "oldest_first", "source": "all"}
+    else:
+        cfg["params"] = {"independent": True, "mode": "single", "rounds": 1,
+                         "stock_limit": plan["stock_limit"]}
+
+
 def _norm_task(task_type, raw):
     """归一单个任务配置：缺省值来自 TASK_TYPES，非法值退回默认。"""
     meta = TASK_TYPES[task_type]
@@ -187,7 +246,7 @@ def _norm_task(task_type, raw):
     cap = raw.get("daily_cap", meta["default_cap"])
     try:
         cap = max(0, int(cap))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         cap = meta["default_cap"]
     if task_type == "prepare_relay":
         cap = min(int(meta.get("max_cap", 3)), cap)
@@ -247,6 +306,10 @@ def normalize_plan(raw):
     plan["enabled"] = bool(raw.get("enabled", False))
     mode = str(raw.get("schedule_mode") or "").strip().lower()
     plan["schedule_mode"] = mode if mode in SCHEDULE_MODES else "random"
+    try:
+        plan["stock_limit"] = max(1, int(raw.get("stock_limit", DEFAULT_PLAN["stock_limit"])))
+    except (TypeError, ValueError, OverflowError):
+        plan["stock_limit"] = DEFAULT_PLAN["stock_limit"]
     win = raw.get("window") if isinstance(raw.get("window"), dict) else {}
     start = parse_hhmm(win.get("start"), parse_hhmm(DEFAULT_PLAN["window"]["start"]))
     end = parse_hhmm(win.get("end"), parse_hhmm(DEFAULT_PLAN["window"]["end"]))
@@ -271,6 +334,10 @@ def normalize_plan(raw):
     plan["pair_write_publish"] = bool(raw.get("pair_write_publish", True))
     tasks_raw = raw.get("tasks") if isinstance(raw.get("tasks"), dict) else {}
     plan["tasks"] = {t: _norm_task(t, tasks_raw.get(t)) for t in TASK_TYPES}
+    if plan["schedule_mode"] == "independent":
+        plan["pair_write_publish"] = False
+        for task_type in INDEPENDENT_TASKS:
+            _independent_task(plan, task_type, tasks_raw.get(task_type))
     return plan
 
 

@@ -619,3 +619,18 @@
     grid-template-columns: 1fr;
   }
 }
+
+#writingReview { margin-top: 14px; padding: 14px; border: 1px solid var(--border-strong); background: var(--bg-shell); border-radius: var(--radius-md); }
+#writingReview summary { font-size: 14px; font-weight: 650; cursor: pointer; color: var(--text-strong); }
+#writingReview summary span { margin-left: 6px; font-weight: 400; }
+#writingReview .evo-toolbar { margin: 12px 0; }
+#reviewGroups { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px,1fr)); gap: 8px; }
+#reviewGroups > div { display: grid; gap: 4px; background: var(--panel-2); border-radius: var(--radius-sm); padding: 12px; font-size: 12px; color: var(--text-sub); }
+#reviewGroups strong { color: var(--cyan); font-size: 20px; font-variant-numeric: tabular-nums; }
+#reviewGroups small, #reviewItems small { color: var(--text-sub); font-size: 11px; }
+#reviewItems { margin-top: 10px; max-height: 340px; }
+#reviewItems > p { padding: 12px; }
+#reviewItems .evo-table { min-width: 780px; }
+#reviewItems .reviewDates { white-space: nowrap; }
+#reviewItems .evo-title { max-width: 280px; overflow-wrap: anywhere; }
+#writingStrategy { min-width: 180px; }

@@ -567,8 +567,14 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
         start_all = time.time()
 
         from config.story import BATCH_QUALITY_FIRST, STORY_EDITOR_ENABLE
-        quality_first = BATCH_QUALITY_FIRST or STORY_EDITOR_ENABLE
-        if active_route == "api":
+        mixed_scope = getattr(self, "_mixed_story_scope", None)
+        quality_first = BATCH_QUALITY_FIRST or STORY_EDITOR_ENABLE or bool(mixed_scope)
+        if mixed_scope:
+            # Browser sessions are thread-bound. Mixed runs keep every story on this thread.
+            for mat in materials:
+                with mixed_scope():
+                    self._run_one_story_quality(mat)
+        elif active_route == "api":
             if quality_first:
                 self._batch_generate_api_quality(materials, print_progress,
                                                  reset_progress)

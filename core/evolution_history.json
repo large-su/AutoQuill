@@ -3166,27 +3166,28 @@
       ],
       "writing_code_id": "43811c865a60abe8ed001f850d9462f8badd4754f72a4f688c9420b783d865e3",
       "provenance": "git-tag",
-      "interval_end": "2027-01-01T15:36:06+00:00"
+      "interval_end": "2027-01-01T23:40:20+08:00"
     },
     {
       "version": "7.3.0",
       "tag": "v7.3.0",
-      "commit": null,
-      "source_commit": null,
+      "commit": "52aaddc66f81814f852e0c897a2fd88323f8e1e5",
+      "source_commit": "52aaddc66f81814f852e0c897a2fd88323f8e1e5",
       "parent": "f24904c2b8d5e04b94094ac4302b4236c8189d22",
       "date": "2027-01-01",
-      "released_at": "2027-01-01T15:36:06+00:00",
-      "release_time_source": "build-time-estimate",
+      "released_at": "2027-01-01T23:40:20+08:00",
+      "release_time_source": "git-commit",
       "summary": "v7.3.0: 统一网页和 API 原文写作，支持选择历史版本回退",
       "summaries": [
         "v7.3.0: 统一网页和 API 原文写作，支持选择历史版本回退"
       ],
-      "changed_file_count": 40,
+      "changed_file_count": 41,
       "changed_files": [
         "CHANGELOG.md",
         "README.md",
         "config/story.py",
         "core/evolution.py",
+        "core/evolution_history.json",
         "core/prompt_relay.py",
         "core/reference_corpus.py",
         "core/rollback_catalog.py",
@@ -3221,8 +3222,7 @@
         "tests/test_v800_api_studio_v8.py",
         "webui/run_manager.py",
         "webui/static/app.js",
-        "webui/static/index.html",
-        "webui/update_api.py"
+        "webui/static/index.html"
       ],
       "change_kind": "mixed",
       "writing_files_changed": [
@@ -3231,6 +3231,67 @@
         "core/story_studio.py"
       ],
       "writing_code_id": "4c4dc979da60fa59b37b4162a6789c31bdd48c262a5d378ad80182f008e3a82b",
+      "provenance": "git-tag",
+      "interval_end": "2027-01-01T23:13:46+00:00"
+    },
+    {
+      "version": "7.3.1",
+      "tag": "v7.3.1",
+      "commit": null,
+      "source_commit": null,
+      "parent": "52aaddc66f81814f852e0c897a2fd88323f8e1e5",
+      "date": "2027-01-02",
+      "released_at": "2027-01-01T23:13:46+00:00",
+      "release_time_source": "build-time-estimate",
+      "summary": "v7.3.1: 支持四种写法轮换、独立创作与发布排班及逐篇效果回看",
+      "summaries": [
+        "v7.3.1: 支持四种写法轮换、独立创作与发布排班及逐篇效果回看"
+      ],
+      "changed_file_count": 37,
+      "changed_files": [
+        "CHANGELOG.md",
+        "README.md",
+        "applications/zhihu_story/browser_write.py",
+        "automation/executor.py",
+        "automation/independent.py",
+        "automation/model.py",
+        "automation/planner.py",
+        "automation/scheduler.py",
+        "automation/store.py",
+        "config/__init__.py",
+        "core/evolution.py",
+        "core/rollback_catalog.py",
+        "core/story_studio.py",
+        "core/version.py",
+        "core/writing_choice.py",
+        "core/writing_strategies.py",
+        "docs/EVOLUTION-MODULE.md",
+        "docs/WRITING-STRATEGY.md",
+        "installer/AutoQuill.iss",
+        "tests/test_automation_independent.py",
+        "tests/test_automation_ui.py",
+        "tests/test_evolution.py",
+        "tests/test_independent_stock.py",
+        "tests/test_v62_topic_radar.py",
+        "tests/test_v800_offpeak_scheduler.py",
+        "tests/test_writing_choice.py",
+        "tests/test_writing_strategies.py",
+        "webui/api_settings.py",
+        "webui/automation_api.py",
+        "webui/run_manager.py",
+        "webui/static/app.js",
+        "webui/static/automation.js",
+        "webui/static/evolution.js",
+        "webui/static/index.html",
+        "webui/static/v7/automation.css",
+        "webui/static/v7/studio.css",
+        "workflows/base.py"
+      ],
+      "change_kind": "mixed",
+      "writing_files_changed": [
+        "core/story_studio.py"
+      ],
+      "writing_code_id": "6db987b66ac15d1daa68732305aea46ccc76f59d0a1eabbf936b8fc050d28f1e",
       "provenance": "working-tree",
       "pending": true,
       "interval_end": null

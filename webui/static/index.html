@@ -126,7 +126,7 @@
                         title="把排班里最近的一个作业提前到现在执行（若是发布草稿则会真实发布）">立即执行</button>
                 <button class="btn ghost sm" id="autoDryRunBtn"
                         title="只走到「发布回答」按钮前就停下，不点击、不公开">演练发布</button>
-                <button class="btn cyan sm" id="btnAutoConfig" title="打开排班时段、最小间隔与每日任务配额抽屉">⚙ 排班与配额</button>
+                <button class="btn cyan sm" id="btnAutoConfig" title="打开排班时段、最小间隔与每日任务配额抽屉">⚙ 创作与发布</button>
                 <button class="btn ghost sm" id="autoRefreshBtn" title="刷新状态">↻</button>
               </div>
             </div>
@@ -140,7 +140,7 @@
           <div class="auto-tl-card">
             <div class="auto-tl-head">
               <div class="auto-tl-title"><span>▤</span>24 小时调度时间轴</div>
-              <span class="auto-tl-sub">点击任意时段色块或药丸查看任务明细 · 配对的「撰写 → 发布」自动联动高亮</span>
+              <span class="auto-tl-sub">浅色区域为允许执行的时段，点击任务查看详情</span>
             </div>
             <div class="tl" id="autoTimeline"></div>
             <div class="single-axis" id="autoSingleAxis"></div>
@@ -466,6 +466,19 @@
               <label>作品发布自 <input id="evoSince" type="date" aria-label="作品发布起始日期"></label>
               <label>至 <input id="evoUntil" type="date" aria-label="作品发布结束日期"></label>
             </div>
+            <details id="writingReview" open>
+              <summary>创作回看 <span id="reviewCount" class="evo-muted"></span></summary>
+              <div class="evo-toolbar">
+                <label>写法 <select id="reviewStrategy" aria-label="筛选写法"><option value="">全部写法</option>
+                  <option value="v730">完整原文</option><option value="v720">单篇片段</option>
+                  <option value="v710">五项提纲</option><option value="v701">三选一开篇</option></select></label>
+                <label>通道 <select id="reviewChannel" aria-label="筛选通道"><option value="">全部通道</option>
+                  <option value="web">网页版</option><option value="api">API</option></select></label>
+                <span id="reviewStage" class="evo-muted"></span>
+              </div>
+              <div id="reviewGroups"></div>
+              <div id="reviewItems" class="evo-articles"></div>
+            </details>
             <div id="evoStatus" class="evo-muted" role="status">进入此页后加载本地记录。</div>
             <div class="evo-archive" id="evoArchive" hidden>
               <div class="evo-archive-head"><b>本地反馈快照</b><span id="evoArchiveState" class="evo-muted"></span></div>
@@ -561,7 +574,7 @@
               <div class="relay-steps-guide">
                 <div class="rs-item"><span class="rs-n">1</span><div><b>一键备料（0 模型调用）</b><p>自动走知乎话题标签硬筛 + 盐选全文展开采样 + 机会分排序，直接拼好盐选级单次成稿 Prompt。</p></div></div>
                 <div class="rs-item"><span class="rs-n">2</span><div><b>复制到 Gemini / 任意网页模型</b><p>由你本人直接在网页端操作消耗个人会员额度，避免自动化脚本触发模型网页端风控与验证码。</p></div></div>
-                <div class="rs-item"><span class="rs-n">3</span><div><b>粘贴回本地排版并写入知乎草稿箱</b><p>瞬间完成直角引号、纯数字分节与本地体检；确认无冲突后写入知乎草稿，无缝衔接定时「发布草稿」。</p></div></div>
+                <div class="rs-item"><span class="rs-n">3</span><div><b>粘贴回本地排版并写入知乎草稿箱</b><p>排版并检查正文，确认无冲突后写入草稿。独立排班会将接力稿留给你手动发布。</p></div></div>
               </div>
             </div>
 
@@ -712,9 +725,9 @@
                 <label class="mode-opt"><input type="radio" name="mode" value="generate">
                   <div><div class="t">环节测试 · 生成</div><div class="d">提取 + 生成故事并存盘</div></div></label>
                 <label class="mode-opt"><input type="radio" name="mode" value="single">
-                  <div><div class="t">经典模式 · 完整链路</div><div class="d">选题 → 生成 → 发布草稿（可设轮数）</div></div></label>
+                  <div><div class="t">经典模式 · 完整链路</div><div class="d">选题 → 按所选策略创作 → 保存草稿（可设轮数）</div></div></label>
                 <label class="mode-opt"><input type="radio" name="mode" value="clean">
-                  <div><div class="t">纯净模式 · 完整链路</div><div class="d">流量选题 → 赞门槛提取 → 高赞风格原创 → 洗稿审核 → 发布草稿</div></div></label>
+                  <div><div class="t">纯净模式 · 完整链路</div><div class="d">流量选题 → 赞门槛提取 → 高赞风格原创 → 原创检查 → 保存草稿</div></div></label>
                 <label class="mode-opt"><input type="radio" name="mode" value="batch">
                   <div><div class="t">批量运行</div><div class="d">多轮生成 + 发布到草稿</div></div></label>
               </div>
@@ -815,7 +828,7 @@
               <div class="set-row">
                 <button class="btn cyan sm" id="btnGeneralProfile" style="flex:1">提炼通用文风</button>
               </div>
-              <div class="mp-hint">样本来自采集库；调用大模型分析约需 1–3 分钟，完成后可在「设置 → 创作策略」选用。</div>
+              <div class="mp-hint">样本来自采集库。分析约需 1–3 分钟，完成后可在「设置 → 选题与文风」选用。</div>
             </div>
 
             <div class="card res-card" id="profileCard">
@@ -859,13 +872,23 @@
 <div class="v7-drawer-mask" id="autoConfigDrawerMask">
   <aside class="v7-drawer" id="pane-automation" aria-label="排班与配额设置">
     <div class="v7-drawer-head">
-      <span class="v7-drawer-title">⚙ 自动化排班与配额</span>
-      <span class="v7-drawer-sub">改动自动保存</span>
+      <span class="v7-drawer-title">创作与发布</span>
+      <span class="v7-drawer-sub" id="autoSaveState" role="status">改动自动保存</span>
       <button type="button" class="btn ghost xs" id="btnAutoDrawerClose" style="margin-left:auto">完成 ✕</button>
     </div>
     <div class="v7-drawer-body">
-      <div class="drawer-section">
-        <h3><span>▤</span>运行时段与调度间隔</h3>
+      <div id="autoUpgrade" class="drawer-section" hidden>
+        <p>当前沿用旧排班。确认下方两组时间后切换，新计划按库存从早到晚发布。</p>
+        <button type="button" class="btn primary sm" id="autoUpgradeApply">应用独立排班</button>
+      </div>
+      <div id="autoLanes"><div class="empty-note">正在读取排班…</div></div>
+      <div class="drawer-section" id="autoStock">
+        <label class="auto-line">草稿库存上限（篇）<input type="number" id="autoStockLimit" min="1" max="999" value="10"></label>
+        <p class="auto-hint">库存满时暂停创作。有空位后，下个创作时段自动恢复。</p>
+      </div>
+      <details class="drawer-section">
+        <summary>其他任务与高级设置</summary>
+        <h3>其他任务的默认时段</h3>
         <div class="row2">
           <label>时段开始<input type="time" id="autoWinStart" value="08:00"></label>
           <label>时段结束<input type="time" id="autoWinEnd" value="23:30"></label>
@@ -885,21 +908,8 @@
         </label>
         <label class="auto-check"><input type="checkbox" id="autoPauseBusy" checked>
           我手动操作时，自动化让路</label>
-        <label class="auto-check"><input type="checkbox" id="autoPairWritePublish" checked>
-          先写后发（写完后随机间隔排发布，优先发刚写完的新稿）</label>
-        <label class="auto-line">排班模式
-          <select id="autoScheduleMode" aria-describedby="autoScheduleHint" style="flex:1;min-width:0">
-            <option value="random">全时段随机铺开（默认）</option>
-            <option value="offpeak_peak">闲时高峰双优（午12:02写→12:35发 · 晚18:08写→19:30发）</option>
-          </select>
-        </label>
-        <div class="mp-hint" id="autoScheduleHint"></div>
-      </div>
-
-      <div class="drawer-section">
-        <h3><span>☰</span>任务开关与每日配额</h3>
         <div id="autoTaskConfig"><div class="empty-note">加载中…</div></div>
-      </div>
+      </details>
     </div>
   </aside>
 </div>
@@ -973,7 +983,7 @@
       <nav class="settings-nav" id="settingsNav" aria-label="设置分类">
         <button type="button" class="settings-tab-btn sel" data-stab="model">🤖 模型与通道</button>
         <button type="button" class="settings-tab-btn" data-stab="zhihu">🌐 知乎与浏览器</button>
-        <button type="button" class="settings-tab-btn" data-stab="strategy">✍ 创作策略</button>
+        <button type="button" class="settings-tab-btn" data-stab="strategy">✍ 选题与文风</button>
         <button type="button" class="settings-tab-btn" data-stab="system">💻 托盘与系统</button>
       </nav>
       <div class="settings-body" id="settingsGroups">
@@ -981,16 +991,30 @@
 
         <!-- 分类 1：模型与通道 -->
         <div class="st-group" data-sgroup="model">
-          <div class="st-title">模型与生成通道</div>
+          <div class="st-title">创作策略与生成通道</div>
+          <div class="st-row">
+            <label class="st-k" for="writingStrategy">创作策略</label>
+            <div class="st-ctl">
+              <select id="writingStrategy">
+                <option value="v730">完整原文 · 7.3.0</option>
+                <option value="v720">单篇片段 · 7.2.0</option>
+                <option value="v710">五项提纲 · 7.1.0</option>
+                <option value="v701">三选一开篇 · 7.0.1</option>
+                <option value="random">随机轮换 · 四种写法</option>
+              </select>
+            </div>
+            <div class="st-d" id="writingHint">阅读最多两篇完整原作，自主构思，一次写完初稿。</div>
+          </div>
           <div class="st-row">
             <div class="st-k">生成通道</div>
             <div class="st-ctl">
               <span class="seg">
-                <label class="seg-opt"><input type="radio" name="genMode" value="api">API（付费，快）</label>
-                <label class="seg-opt"><input type="radio" name="genMode" value="web">Web 网页版（按网站额度）</label>
+                <label class="seg-opt"><input type="radio" name="genMode" value="api">API</label>
+                <label class="seg-opt"><input type="radio" name="genMode" value="web">网页版</label>
+                <label class="seg-opt"><input type="radio" name="genMode" value="random">随机轮换</label>
               </span>
             </div>
-            <div class="st-d">未配置的通道首次切换时会弹出引导完成配置</div>
+            <div class="st-d">随机轮换需两个通道均可用，每篇选一次。API 可能产生费用，网页按站点额度计。</div>
           </div>
           <div class="st-row" id="modelRow" hidden>
             <div class="st-k">API 故事模型</div>

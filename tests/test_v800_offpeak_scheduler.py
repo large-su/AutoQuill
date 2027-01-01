@@ -54,7 +54,7 @@ class OffpeakSchedulerTest(unittest.TestCase):
                 self.assertNotIn("paired_write_key", pub)
 
     def test_normalization(self):
-        self.assertEqual(SCHEDULE_MODES, ("random", "offpeak_peak"))
+        self.assertEqual(SCHEDULE_MODES, ("random", "offpeak_peak", "independent"))
         self.assertEqual(DEFAULT_PLAN["schedule_mode"], "random")
         for value in (None, 42, "", "other", " RANDOM "):
             self.assertEqual(normalize_plan({"schedule_mode": value})["schedule_mode"], "random")

@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 
-from automation import model, planner, store
+from automation import independent, model, planner, store
 from automation.executor import BrowserBusy, NeedHuman, execute
 from automation.planner import (
     STATUS_DONE, STATUS_FAILED, STATUS_NEEDS_HUMAN, STATUS_PLANNED,
@@ -642,26 +642,29 @@ class AutomationScheduler:
         A schedule is a plan, not permission to bypass the day's quota or the
         interval since an actual publication. No browser calls occur here.
         """
-        if job.get("type") != "publish_drafts" or job.get("dry_run"):
+        task = job.get("type")
+        separate = independent.active(plan, task)
+        if job.get("dry_run") or (task != "publish_drafts" and not separate):
             return None
-        cfg = (plan.get("tasks") or {}).get("publish_drafts") or {}
+        cfg = (plan.get("tasks") or {}).get(task) or {}
+        label = "发布" if task == "publish_drafts" else "创作"
         counts = store.done_counts(day)
-        done = max(int(counts.get("publish_drafts") or 0),
-                   int((day_data.get("counters") or {}).get("publish_drafts") or 0))
-        cap = int(cfg.get("daily_cap") or 0)
+        done = max(int(counts.get(task) or 0),
+                   int((day_data.get("counters") or {}).get(task) or 0))
+        cap = independent.daily_cap(day, plan, task)
         note = ""
         if not cfg.get("enabled") and not job.get("manual"):
             job["status"] = STATUS_SKIPPED
             job["finished_at"] = now.replace(microsecond=0).isoformat()
-            note = "发布任务已停用，执行前拦截"
+            note = f"{label}任务已停用，执行前拦截"
         elif done >= cap:
             job["status"] = STATUS_SKIPPED
             job["finished_at"] = now.replace(microsecond=0).isoformat()
-            note = "今日发布配额已满（已完成 %d/%d），执行前拦截" % (done, cap)
+            note = f"今日{label}配额已满（已完成 {done}/{cap}），执行前拦截"
         else:
             latest = None
             for row in store.load_ledger(day) + day_data.get("schedule", []):
-                if (row.get("type") != "publish_drafts" or row.get("status") != STATUS_DONE
+                if (row.get("type") != task or row.get("status") != STATUS_DONE
                         or row.get("dry_run")):
                     continue
                 stamp = row.get("finished_at") or row.get("started_at") or row.get("planned_at")
@@ -672,14 +675,19 @@ class AutomationScheduler:
                     continue
             gap = float(cfg.get("min_gap_minutes") or plan.get("min_gap_minutes") or 60)
             earliest = latest + timedelta(minutes=gap) if latest else None
-            if earliest and now < earliest:
-                job["planned_at"] = earliest.replace(microsecond=0).isoformat()
-                note = "距上次实际发布不足 %g 分钟，顺延至 %s" % (gap, earliest.strftime("%H:%M:%S"))
-                _, end = planner.window_bounds(day, plan, cfg)
-                if earliest > end:
-                    job["status"] = STATUS_SKIPPED
-                    job["finished_at"] = now.replace(microsecond=0).isoformat()
-                    note += "（超出今日时段）"
+            candidate = max(now, earliest or now)
+            if separate and not job.get("manual"):
+                candidate = independent.next_allowed(day, cfg, candidate)
+            _, end = planner.window_bounds(day, plan, cfg)
+            if candidate is None or (candidate > now and candidate > end):
+                job["status"] = STATUS_SKIPPED
+                job["finished_at"] = now.replace(microsecond=0).isoformat()
+                note = f"超出今日时段，{label}已跳过"
+            elif candidate > now:
+                job["planned_at"] = candidate.replace(microsecond=0).isoformat()
+                reason = (f"距上次实际{label}不足 {gap:g} 分钟" if earliest and earliest > now
+                          else f"当前不在{label}时段")
+                note = f"{reason}，顺延至 {candidate:%H:%M:%S}"
         if not note:
             return None
         job["note"] = note
@@ -725,6 +733,13 @@ class AutomationScheduler:
                 return {"ok": False, "status": STATUS_PLANNED, "units": 0,
                         "message": "任务已重新排班，尚未到执行时间"}
             current_plan = store.load_plan()
+            if independent.active(current_plan, job["type"]):
+                # 计划刚刚被修改时，以新计划配置派发，旧配对不能指定发布目标。
+                job.pop("paired_write_key", None)
+                params = dict(current_plan["tasks"][job["type"]]["params"])
+                if (job.get("params") or {}).get("is_last_of_day"):
+                    params["is_last_of_day"] = True
+                job["params"] = params
             blocked_pair = self._guard_paired_publish(
                 started, day, job, day_data)
             if blocked_pair is not None:
@@ -759,7 +774,13 @@ class AutomationScheduler:
             nxt = (self._now() + timedelta(minutes=BUSY_RETRY_MINUTES))
             fixed_daily = (model.TASK_TYPES.get(job.get("type"), {})
                            .get("job_mode") == "fixed_daily")
-            if fixed_daily and nxt.date().isoformat() != day:
+            if independent.active(plan, job["type"]) and not job.get("manual"):
+                nxt = independent.next_allowed(day, plan["tasks"][job["type"]], nxt)
+            if nxt is None:
+                job["status"] = STATUS_SKIPPED
+                result = {"ok": False, "units": 0, "status": STATUS_SKIPPED,
+                          "message": "浏览器被占用，今日任务时段已过", "artifacts": []}
+            elif fixed_daily and nxt.date().isoformat() != day:
                 # 每日反馈观测不能跨日补写：过了午夜应如实留下当日未采集，
                 # 次日会生成新一天的固定责任。
                 job["status"] = STATUS_SKIPPED
@@ -1022,6 +1043,8 @@ class AutomationScheduler:
         return {
             "now": now.strftime("%Y-%m-%dT%H:%M:%S"),
             "plan": plan,
+            "time_presets": model.TIME_PRESETS,
+            "today_caps": day_data.get("today_caps", {}),
             "enabled": bool(plan.get("enabled")),
             "paused": paused,
             "pause_reason": reason,

@@ -787,9 +787,10 @@ class PublishOrderV62Test(unittest.TestCase):
                          "newest_first")
         js = pathlib.Path("webui/static/automation.js").read_text(
             encoding="utf-8")
-        self.assertIn('params.order === "newest_first"', js)
-        self.assertIn("顺序：从新到旧", js)
-        self.assertIn("顺序：从旧到新", js)
+        self.assertIn("最早保存的合格稿先公开", js)
+        self.assertNotIn('params.order === "newest_first"', js)
+        self.assertEqual(normalize_plan({"schedule_mode": "independent"})["tasks"]
+                         ["publish_drafts"]["params"]["order"], "oldest_first")
 
 
 class _FunnelResp:

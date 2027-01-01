@@ -515,6 +515,39 @@ providerSel.addEventListener("change", () => {
 });
 modelSel.addEventListener("change", () => { queueModelSubmit(); });
 
+const strategyHints = {
+  v730: "阅读最多两篇完整原作，自主构思，一次写完初稿。",
+  v720: "阅读一篇作品的开头、中段和结尾，沿着语感写新故事。",
+  v710: "先比较两个方案，定好开头、道具、人物、三场戏和收尾，再写正文。",
+  v701: "先看开篇短例，构思三个开头，选一个写成完整故事。",
+  random: "每篇抽取一次。通道也随机时，八种组合打乱后轮流使用。"
+};
+const strategySelect = $("writingStrategy");
+function syncStrategy(value) {
+  if (!strategySelect) return;
+  strategySelect.value = value;
+  strategySelect.dataset.saved = value;
+  $("writingHint").textContent = strategyHints[value];
+}
+strategySelect?.addEventListener("change", async () => {
+  strategySelect.disabled = true;
+  try {
+    const r = await fetch("/api/writing-strategy", {
+      method: "POST", headers: {"Content-Type":"application/json"},
+      body: JSON.stringify({strategy: strategySelect.value})
+    });
+    const data = await r.json();
+    if (!r.ok || !data.ok) throw new Error(data.detail || "设置未保存");
+    syncStrategy(data.strategy);
+    showStStatus("创作策略已保存", "ok");
+  } catch (e) {
+    syncStrategy(strategySelect.dataset.saved || "v730");
+    showStStatus(e.message, "err");
+  } finally {
+    strategySelect.disabled = false;
+  }
+});
+
 let _modeSubmitBusy = false;
 async function applyMode() {
   if (_modeSubmitBusy) return;
@@ -546,8 +579,8 @@ async function applyMode() {
     genMode = data.effective.mode;
     loadConfig();
     hideSetupWizard();
-    addLog(`生成通道已切换 → ${genMode === "web" ? "Web 网页版" : "API"}`, "result");
-    showStStatus(`生成通道 → ${genMode === "web" ? "Web 网页版" : "API"}`, "ok");
+    addLog(`生成通道已切换 → ${({web:"网页版",api:"API",random:"随机轮换"})[genMode]}`, "result");
+    showStStatus(`生成通道 → ${({web:"网页版",api:"API",random:"随机轮换"})[genMode]}`, "ok");
     syncWebDriverUI();
   } catch (e) {
     // 还原选择并提示
@@ -570,6 +603,7 @@ async function loadMode() {
     const r = await fetch("/api/mode");
     const data = await r.json();
     genMode = data.mode;
+    syncStrategy(data.strategy || "v730");
     document.querySelectorAll('input[name="genMode"]').forEach((el) => {
       el.checked = (el.value === genMode);
     });
@@ -1223,7 +1257,7 @@ function stopTaskTimer() {
 
 const LEFT_MODES = [
   { id: "automation", name: "自动化",
-    desc: "24 小时时间轴：到点自动发布草稿 / 全链路撰写（无人化，可随时暂停）" },
+    desc: "创作和发布时间分开设置，按库存自动执行" },
   { id: "dashboard", name: "已发布内容看板",
     desc: "管理已发布内容：账号概览、内容分析、官方数据融合" },
   { id: "evolution", name: "演进记录",

@@ -39,14 +39,14 @@ let autoSaveRetry = 0;          // 保存失败重试次数（有界，避免死
 
 const AUTO_PLAN_INPUT_IDS = ["autoWinStart", "autoWinEnd", "autoMinGap",
                              "autoGapRatio", "autoJitter", "autoCatchUp",
-                             "autoPauseBusy", "autoPairWritePublish", "autoScheduleMode"];
+                             "autoPauseBusy", "autoStockLimit"];
 
 function autoFormBusy() {
   const el = document.activeElement;
   const box = $("autoTaskConfig");
   const inTasks = !!(box && el && box.contains(el));
   const inPlan = !!(el && el.id && AUTO_PLAN_INPUT_IDS.indexOf(el.id) >= 0);
-  return autoDirty || inTasks || inPlan;
+  return autoDirty || inTasks || inPlan || !!(el && $("autoLanes")?.contains(el));
 }
 
 function flushAutoRender() {
@@ -272,7 +272,7 @@ function renderAutoProgress() {
       : single
       ? ("窗口 " + esc((m.window || {}).start || "-") + "–" + esc((m.window || {}).end || "-")
          + " · " + jstatus + " " + when)
-      : ("窗口 " + esc((m.window || {}).start || "-") + "–" + esc((m.window || {}).end || "-")
+      : ("窗口 " + esc(formatWindows(m.windows || [m.window || {}]))
          + " · 间隔 ≥ " + m.min_gap_minutes + " 分钟");
     html += "<div class=\"auto-pcard\">"
       + "<div class=\"l\">" + esc(m.label) + "</div>"
@@ -284,7 +284,7 @@ function renderAutoProgress() {
   const next = (s.next_job || {});
   const nextLabel = next.type ? ((per[next.type] || {}).label || next.type) : "";
   const winTag = s.in_window
-    ? ("时段 " + esc(s.window_label || "-") + " 内")
+    ? (st.plan?.schedule_mode === "independent" ? "按任务独立排班" : "时段 " + esc(s.window_label || "-") + " 内")
     : ("时段外待机 · 反馈按点独立采集");
   html += "<div class=\"auto-pcard\"><div class=\"l\">下一次执行</div>"
     + "<div class=\"v\">" + esc(autoClock(next.planned_at)) + "</div>"
@@ -462,7 +462,6 @@ function renderAutoTimeline() {
   const plan = st.plan || {};
   const win = plan.window || {};
   if (!_autoChanged("timeline", [String(st.now || "").slice(0, 16), win, per, st.schedule || []])) return;
-  const wStart = autoHHMMToMin(win.start), wEnd = autoHHMMToMin(win.end);
   const nowMin = autoMinutes(st.now);
   let html = "<div class=\"tl-ruler\"><div></div><div class=\"tl-ticks\">";
   for (let h = 0; h <= 24; h += 2) {
@@ -483,8 +482,11 @@ function renderAutoTimeline() {
     html += "<div class=\"tl-lane\"><div class=\"tl-lane-label" + off + "\">"
       + esc(m.label) + "<span class=\"cap\">" + esc(capText) + "</span></div>";
     html += "<div class=\"tl-track\">";
-    html += "<div class=\"tl-window\" style=\"left:" + (wStart / 1440 * 100)
-      + "%;width:" + ((wEnd - wStart) / 1440 * 100) + "%\"></div>";
+    (m.windows || [m.window || win]).forEach(function(span) {
+      const start = autoHHMMToMin(span.start), end = autoHHMMToMin(span.end);
+      html += "<div class=\"tl-window\" style=\"left:" + (start / 1440 * 100)
+        + "%;width:" + (Math.max(1, end - start) / 1440 * 100) + "%\"></div>";
+    });
     jobs.forEach(function (j) {
       if (!j.planned_at) return;
       const mMin = autoMinutes(j.planned_at);
@@ -774,12 +776,127 @@ function renderAutoNotices() {
   box.innerHTML = html;
 }
 
-function renderAutoScheduleHint() {
-  const hint = $("autoScheduleHint");
-  if (!hint) return;
-  hint.textContent = ($("autoScheduleMode") || {}).value === "offpeak_peak"
-    ? "按北京时间，优先在 DeepSeek 闲时 5 折时段（12:00–14:00、18:00–09:00）写作，在知乎午晚阅读高峰发布。每天一篇优先晚间，具体分钟随机。"
-    : "排班会把时段等分并随机抖动，保留同类任务的最小间隔。时段外也可提前点「开始自动化」待命。";
+const laneTypes = ["full_chain", "publish_drafts"];
+
+function timeRow(span) {
+  return `<div class="slotRow"><input aria-label="开始时间" type="time" data-role="start" value="${esc(span.start)}" required>
+    <span>至</span><input aria-label="结束时间" type="time" data-role="end" value="${esc(span.end)}" required>
+    <button type="button" data-slot="remove" aria-label="移除时段">×</button></div>`;
+}
+
+function formatWindows(spans) {
+  return (spans || []).map(w => w.start + "–" + w.end).join("　");
+}
+
+function refreshLane(el) {
+  const get = key => el.querySelector("[data-role=" + key + "]");
+  const range = get("numberMode").value === "range";
+  const mode = get("timeMode").value;
+  el.querySelector(".rangeLow").hidden = !range;
+  get("low").disabled = !range;
+  el.querySelector(".laneSlots").hidden = mode !== "custom";
+  const summary = el.querySelector(".slotSummary");
+  summary.hidden = mode === "custom";
+  summary.textContent = formatWindows((autoData.time_presets || {})[mode]);
+  el.querySelectorAll("[data-slot=remove]").forEach(b => b.disabled = el.querySelectorAll(".slotRow").length === 1);
+}
+
+function renderLanes(plan, per) {
+  const box = $("autoLanes");
+  if (!box) return;
+  const legacy = plan.schedule_mode !== "independent";
+  $("autoUpgrade").hidden = !legacy;
+  $("autoStockLimit").value = plan.stock_limit || 10;
+  $("autoSaveState").textContent = legacy ? "待应用" : "改动自动保存";
+  box.innerHTML = laneTypes.map((t, index) => {
+    const cfg = plan.tasks?.[t] || {};
+    const m = per[t] || {};
+    const cap = cfg.daily_cap ?? 3, low = cfg.daily_min ?? cap;
+    const mode = cfg.time_mode || (plan.schedule_mode === "offpeak_peak" ? (index ? "peak" : "offpeak") : "custom");
+    const spans = cfg.windows?.length ? cfg.windows : [cfg.window || plan.window || {start:"08:00",end:"23:30"}];
+    const title = index ? "发布时间" : "创作时间";
+    const desc = index ? "最早保存的合格稿先公开。没有稿件就等下一班。" : "选题并写入知乎草稿箱，暂不公开。";
+    const badge = legacy ? "预览" : cfg.enabled ? "今日 " + (autoData.today_caps?.[t] ?? m.cap ?? cap) + " 篇" : "已关闭";
+    const options = {offpeak:"API 低峰时段",peak:"午间与晚间",random:"全天随机",custom:"自定义时段"};
+    const note = !legacy && cfg.enabled && cap > m.max_per_day ? `<p class="auto-task-note warn">当前时段和间隔最多容纳 ${m.max_per_day} 篇。</p>` : "";
+    return `<section class="drawer-section writeLane" data-type="${t}">
+      <div class="laneTitle"><label><input type="checkbox" data-role="enabled" ${cfg.enabled ? "checked" : ""}>${title}</label><span>${badge}</span></div>
+      <p class="laneDesc">${desc}</p>
+      <div class="laneField"><span>每天</span><select data-role="numberMode" aria-label="${title}数量模式">
+        <option value="fixed">固定</option><option value="range" ${low !== cap ? "selected" : ""}>随机</option>
+      </select><span class="rangeLow"><input aria-label="${title}最少篇数" type="number" min="0" max="99" required data-role="low" value="${low}"> 至 </span>
+      <input type="number" min="0" max="99" required data-role="cap" aria-label="${title}每日篇数上限" value="${cap}"> 篇</div>
+      <div class="laneField"><span>时段</span><select aria-label="${title}选择" data-role="timeMode">${Object.keys(options).map(v =>
+        `<option value="${v}" ${mode === v ? "selected" : ""}>${options[v]}</option>`).join("")}</select>
+      <label>间隔 <input type="number" min="5" max="720" required data-role="gap" value="${cfg.min_gap_minutes || 60}"> 分钟</label></div>
+      <p class="slotSummary"></p>
+      <div class="laneSlots"><div class="slotList">${spans.map(timeRow).join("")}</div>
+        <button type="button" data-slot="add">＋ 添加时段</button></div>${note}
+    </section>`;
+  }).join("");
+  box.querySelectorAll(".writeLane").forEach(refreshLane);
+}
+
+function collectLanes(plan) {
+  const lanes = $("autoLanes");
+  if (!lanes) return;
+  plan.schedule_mode = "independent";
+  plan.pair_write_publish = false;
+  plan.stock_limit = Number($("autoStockLimit").value);
+  if (!Number.isInteger(plan.stock_limit) || plan.stock_limit < 1 || plan.stock_limit > 999) throw Error("请填写有效的库存上限");
+  lanes.querySelectorAll(".writeLane").forEach(el => {
+    const t = el.dataset.type;
+    const cfg = plan.tasks[t] || {};
+    const get = key => el.querySelector("[data-role=" + key + "]");
+    cfg.enabled = get("enabled").checked;
+    cfg.time_mode = get("timeMode").value;
+    if (Array.from(el.querySelectorAll('input[type="number"]')).some(input => !input.checkValidity())) throw Error("请检查每日篇数和间隔");
+    cfg.daily_cap = Number(get("cap").value);
+    cfg.daily_min = get("numberMode").value === "range" ? Number(get("low").value) : cfg.daily_cap;
+    if (cfg.daily_min > cfg.daily_cap) throw Error("最少篇数不能大于最多篇数");
+    cfg.min_gap_minutes = Number(get("gap").value);
+    if (cfg.time_mode === "custom") {
+      cfg.windows = Array.from(el.querySelectorAll(".slotRow"), row => ({
+        start: row.querySelector("[data-role=start]").value, end: row.querySelector("[data-role=end]").value
+      }));
+      if (!cfg.windows.length || cfg.windows.some(w => !w.start || !w.end)) throw Error("请填写完整时段");
+    }
+    plan.tasks[t] = cfg;
+  });
+}
+
+function initLanes() {
+  const box = $("autoLanes");
+  if (!box) return;
+  $("autoUpgradeApply").addEventListener("click", () => {
+    autoDirty = true;
+    saveAutoPlan();
+  });
+  box.addEventListener("click", event => {
+    const button = event.target.closest("[data-slot]");
+    if (!button) return;
+    const el = button.closest(".writeLane");
+    if (button.dataset.slot === "add") {
+      el.querySelector(".slotList").insertAdjacentHTML("beforeend", timeRow({start:"18:00",end:"23:00"}));
+    } else if (el.querySelectorAll(".slotRow").length > 1) {
+      button.closest(".slotRow").remove();
+    }
+    refreshLane(el);
+    queueAutoSave();
+  });
+  box.addEventListener("input", queueAutoSave);
+  box.addEventListener("change", event => {
+    const el = event.target.closest(".writeLane");
+    const role = event.target.dataset.role;
+    if (role === "numberMode" && event.target.value === "range") {
+      const low = el.querySelector("[data-role=low]");
+      const high = el.querySelector("[data-role=cap]");
+      if (+low.value >= +high.value) low.value = Math.max(0, +high.value - 1);
+    }
+    refreshLane(el);
+    queueAutoSave();
+  });
+  box.addEventListener("focusout", () => setTimeout(flushAutoRender, 700));
 }
 
 function renderAutoTaskConfig() {
@@ -794,7 +911,8 @@ function renderAutoTaskConfig() {
   const per = ((st.summary || {}).per_type || {});
   if (box.childElementCount > 0 && !_autoChanged("config", [plan, per])) return;
   _autoSigs.config = JSON.stringify([plan, per]);
-  const order = Object.keys(per).sort(function (a, b) { return per[a].lane - per[b].lane; });
+  renderLanes(plan, per);
+  const order = Object.keys(per).filter(t => !laneTypes.includes(t)).sort(function (a, b) { return per[a].lane - per[b].lane; });
   let html = "";
   order.forEach(function (t) {
     const m = per[t];
@@ -855,24 +973,6 @@ function renderAutoTaskConfig() {
     }
     html += "<div class=\"auto-task-note" + (over && showCap && showGap ? " warn" : "") + "\">"
       + note + "</div>";
-    if (t === "full_chain") {
-      const mode = ((cfg.params || {}).mode) || "single";
-      html += "<div class=\"auto-task-ctl\">链路 <select data-role=\"mode\">"
-        + "<option value=\"single\"" + (mode === "single" ? " selected" : "")
-        + ">经典模式（带格式守则）</option>"
-        + "<option value=\"clean\"" + (mode === "clean" ? " selected" : "")
-        + ">纯净模式（去限制）</option></select></div>";
-    }
-    if (t === "publish_drafts") {
-      const params = cfg.params || {};
-      const newestFirst = params.order === "newest_first";
-      html += "<div class=\"auto-task-ctl\">发布顺序 <select data-role=\"order\">"
-        + "<option value=\"newest_first\"" + (newestFirst ? " selected" : "")
-        + ">顺序：从新到旧</option>"
-        + "<option value=\"oldest_first\"" + (!newestFirst ? " selected" : "")
-        + ">顺序：从旧到新</option></select>"
-        + "（按草稿更新时间）</div>";
-    }
     if (t === "reply_comment") {
       // 演练/自动开关：默认演练（只生成不发送），语气确认后再切自动
       const dry = ((cfg.params || {}).dry_run !== false);
@@ -892,9 +992,6 @@ function renderAutoTaskConfig() {
   if ($("autoJitter")) $("autoJitter").value = (plan.jitter_minutes != null ? plan.jitter_minutes : 8);
   if ($("autoCatchUp")) $("autoCatchUp").value = plan.catch_up || "same_day";
   if ($("autoPauseBusy")) $("autoPauseBusy").checked = plan.pause_when_user_busy !== false;
-  if ($("autoPairWritePublish")) $("autoPairWritePublish").checked = plan.pair_write_publish !== false;
-  if ($("autoScheduleMode")) $("autoScheduleMode").value = plan.schedule_mode || "random";
-  renderAutoScheduleHint();
   box.querySelectorAll("input,select").forEach(function (el) {
     // input = 边打边存（500ms 防抖）；change = 失焦/回车兜底
     el.addEventListener("input", queueAutoSave);
@@ -918,9 +1015,8 @@ function collectAutoPlan() {
   plan.jitter_minutes = parseInt(($("autoJitter") || {}).value, 10) || 0;
   plan.catch_up = ($("autoCatchUp") || {}).value || "same_day";
   plan.pause_when_user_busy = !!($("autoPauseBusy") || {}).checked;
-  plan.pair_write_publish = !!($("autoPairWritePublish") || {}).checked;
-  plan.schedule_mode = ($("autoScheduleMode") || {}).value || "random";
   plan.tasks = plan.tasks || {};
+  collectLanes(plan);
   document.querySelectorAll("#autoTaskConfig .auto-task").forEach(function (el) {
     const t = el.dataset.type;
     const cfg = plan.tasks[t] || {};
@@ -928,9 +1024,7 @@ function collectAutoPlan() {
     const cap = el.querySelector("[data-role=cap]");
     const gap = el.querySelector("[data-role=gap]");
     const at = el.querySelector("[data-role=at]");
-    const mode = el.querySelector("[data-role=mode]");
     const dryrun = el.querySelector("[data-role=dryrun]");
-    const order = el.querySelector("[data-role=order]");
     if (en) cfg.enabled = en.checked;
     // 空/非法一律**保留原值**：边打边存时用户可能正处在「清空重打」的中间态，
     // 用 `|| 0` 会把配额瞬间写成 0（任务直接不排班），也是「改几遍都变回去」的帮凶
@@ -949,12 +1043,7 @@ function collectAutoPlan() {
         cfg.at = at.value;
       }
     }
-    if (mode) { cfg.params = cfg.params || {}; cfg.params.mode = mode.value; }
     if (dryrun) { cfg.params = cfg.params || {}; cfg.params.dry_run = dryrun.value === "1"; }
-    if (order) {
-      cfg.params = cfg.params || {};
-      cfg.params.order = order.value === "oldest_first" ? "oldest_first" : "newest_first";
-    }
     plan.tasks[t] = cfg;
   });
   return plan;
@@ -963,19 +1052,32 @@ function collectAutoPlan() {
 function queueAutoSave() {
   autoDirty = true;              // 未保存期间禁止重建表单
   if (autoSaveTimer) clearTimeout(autoSaveTimer);
+  if ($("autoUpgrade") && !$("autoUpgrade").hidden) return;
   autoSaveTimer = setTimeout(saveAutoPlan, 500);
 }
 
+let autoSaving = false;
 async function saveAutoPlan() {
+  if (autoSaving) { queueAutoSave(); return; }
+  let plan;
+  const state = $("autoSaveState");
+  try { plan = collectAutoPlan(); }
+  catch (e) { if (state) state.textContent = e.message; return; }
+  autoSaving = true;
+  if (state) state.textContent = "保存中…";
+  const savedTimer = autoSaveTimer;
   try {
     const r = await fetch("/api/automation/plan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ plan: collectAutoPlan() }),
+      body: JSON.stringify({ plan }),
     });
     const d = await r.json();
-    if (d && d.status) {
+    if (!r.ok || !d?.status) throw Error("未能保存排班");
+    if (savedTimer === autoSaveTimer) {
       autoData = d.status;
+      if ($("autoUpgrade")) $("autoUpgrade").hidden = true;
+      if (state) state.textContent = "已保存";
       autoDirty = false;           // 服务端已确认 → 解除保护
       autoSaveRetry = 0;
       delete _autoSigs.config;     // 服务端可能归一化/回滚非法输入，强制允许回显确认值
@@ -985,11 +1087,14 @@ async function saveAutoPlan() {
       setTimeout(flushAutoRender, 0);
     }
   } catch (e) {
+    if (state) state.textContent = "保存失败，请检查连接";
     // 保存失败：保留 dirty（不把用户刚输入的值冲掉），有界重试
     if (autoSaveRetry < 3) {
       autoSaveRetry += 1;
       setTimeout(function () { if (autoDirty) queueAutoSave(); }, 2000);
     }
+  } finally {
+    autoSaving = false;
   }
 }
 
@@ -1041,7 +1146,7 @@ function initAutomationPanel() {
       });
     });
   }
-  if ($("autoScheduleMode")) $("autoScheduleMode").addEventListener("change", renderAutoScheduleHint);
+  initLanes();
   AUTO_PLAN_INPUT_IDS.forEach(function (id) {
     const el = $(id);
     if (!el) return;
@@ -1057,7 +1162,7 @@ function initAutomationPanel() {
     LEFT_MODES.push({
       id: "automation",
       name: "自动化",
-      desc: "24 小时时间轴：到点自动发布草稿 / 全链路撰写（无人化，可随时暂停）",
+      desc: "创作和发布时间分开设置，按库存自动执行",
     });
   }
   const baseApply = applyLeftMode;

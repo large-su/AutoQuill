@@ -108,7 +108,52 @@ window.AutoQuillEvolution = (() => {
     }
   }
 
+  const reviewTime = stamp => stamp ? h(String(stamp).replace("T", " ").slice(0,16)) : "—";
+  function renderWritingReview() {
+    if (!el("writingReview")) return;
+    const pick = el("reviewStrategy").value, channel = el("reviewChannel").value;
+    const rows = (data?.writing_history || []).filter(r =>
+      (!pick || r.strategy === pick) && (!channel || r.channel === channel));
+    el("reviewCount").textContent = rows.length + " 篇";
+    el("reviewStage").textContent = "按发布后第 " + data.horizon + " 天的" + name() + "中位数比较，缺少观测不计入。";
+    const groups = new Map();
+    rows.forEach(row => {
+      const id = row.strategy + "/" + row.channel;
+      if (!groups.has(id)) groups.set(id, {label:row.label, channel:row.channel, samples:[], posts:0});
+      const g = groups.get(id);
+      if (row.status === "已发布" || row.status === "已发待反馈") g.posts++;
+      const v = row.stage?.[key()];
+      if (Number.isFinite(v)) g.samples.push(v);
+    });
+    const route = v => ({web:"网页",api:"API"})[v] || "未知";
+    el("reviewGroups").innerHTML = Array.from(groups.keys()).sort().map(id => {
+      const g = groups.get(id), s = g.samples.sort((a,b) => a - b);
+      const i = Math.floor(s.length/2);
+      const median = s.length ? (s[i] + s[s.length - 1 - i])/2 : null;
+      return `<div><span>${h(g.label)} · ${route(g.channel)}</span>
+        <strong>${num(median)}</strong><small>${s.length} 篇有观测 / ${g.posts} 篇已发</small></div>`;
+    }).join("");
+    el("reviewItems").innerHTML = rows.length ? `<table class="evo-table"><thead>
+      <tr><th>作品</th><th>写法与模型</th><th>创作 / 发布</th>
+      <th class="evo-num">阅读</th><th class="evo-num">赞同</th><th class="evo-num">收藏</th><th class="evo-num">评论</th></tr>
+      </thead><tbody>${rows.map(row => {
+        const link = publicLink(row.url);
+        const label = link ? `<a href="${h(link)}" target="_blank" rel="noopener">${h(row.title)} ↗</a>` : h(row.title);
+        const model = [row.provider,row.model].filter(Boolean).join(" · ") || "未识别模型";
+        const stageMetric = row.stage?.[key()];
+        const hint = stageMetric == null ? "" : " · 第 " + row.stage.age_days + " 天" + name() + " " + num(stageMetric);
+        return `<tr><td><span class="evo-title">${label}</span><small>${h(row.status + hint)}</small></td>
+          <td>${h(row.label)} · ${route(row.channel)}<small>${h(model)}</small></td>
+          <td class="reviewDates">${reviewTime(row.created_at)}<small>${reviewTime(row.published_at)}</small></td>
+          ${["reads","likes","collects","comments"].map(k => `<td class="evo-num">${num(row.latest?.[k])}</td>`).join("")}</tr>`;
+      }).join("")}</tbody></table>` : '<p class="evo-muted">没有匹配的创作记录。从 7.3.1 开始记录每篇新稿的写法与通道。</p>';
+  }
+  ["reviewStrategy","reviewChannel"].forEach(id => el(id)?.addEventListener("change", () => {
+    if (data) renderWritingReview();
+  }));
+
   function render() {
+    renderWritingReview();
     const quality = data.quality || {}, records = data.articles || [];
     el("evoStatus").textContent = "当前 v" + data.current_version + " · " + releases().length + " 个每日版本节点 · " + num(quality.public_articles || records.filter((a) => a.observations?.length).length) + " 篇公开作品 · 按发布日推定 " + num(quality.time_attributed || 0) + " 篇 · 方案已确认 " + num(quality.confirmed || 0) + " 篇";
     const warnings = [...(data.warnings || [])];
