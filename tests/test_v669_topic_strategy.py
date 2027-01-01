@@ -103,11 +103,13 @@ class TrackTaggingAndPersistenceTest(unittest.TestCase):
                 # unanswerable 跳过记录绝不污染近期相似度指纹
                 self.assertEqual(topic_selector.load_recent_fingerprints(12), [])
 
-    def test_studio_craft_cues_cover_all_four_golden_tracks(self):
-        self.assertIn("现实心理悬疑", studio._genre_craft_cue("你发现枕边人藏过最细思恐极的秘密是什么？"))
-        self.assertIn("清醒大女主", studio._genre_craft_cue("老公出轨后你做过最清醒的反击是什么？"))
-        self.assertIn("职场/行业写实爽文", studio._genre_craft_cue("职场上被同事抢功后怎么反杀？"))
-        self.assertIn("都市轻奇幻", studio._genre_craft_cue("如果有家能典当记忆的当铺，你会典当什么？"))
+    def test_title_drives_the_task_without_prescribing_genre_specific_plots(self):
+        for title in ("你发现枕边人藏过最细思恐极的秘密是什么？", "老公出轨后你做过最清醒的反击是什么？",
+                      "职场上被同事抢功后怎么反杀？", "如果有家能典当记忆的当铺，你会典当什么？"):
+            prompt = studio.build_story_messages(title)[-1]["content"]
+            self.assertIn(title, prompt)
+            self.assertNotIn("题材真味锚点", prompt)
+            self.assertIn("选择的后果", prompt)
 
 
 if __name__ == "__main__":

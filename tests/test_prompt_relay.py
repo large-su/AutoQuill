@@ -178,14 +178,14 @@ class PromptRelayTests(unittest.TestCase):
 
     def test_section_rescue_requires_original_floor_and_regular_title(self):
         task_id = self.prepare()
-        short = "\n".join([PARAGRAPH] * 60)[:2999]
+        short = "\n".join([PARAGRAPH] * 120)[:5999]
         result = relay.check_relay_story(task_id, short)["check_result"]
         self.assertFalse(result["rescued_sections"])
         self.assertTrue(any("篇幅" in issue for issue in result["structural_issues"]))
-        long = "\n\n".join([PARAGRAPH] * 85)
+        long = "\n\n".join([PARAGRAPH] * 135)
         result = relay.check_relay_story(task_id, long)["check_result"]
         self.assertTrue(result["rescued_sections"])
-        self.assertGreaterEqual(result["chapters"], 4)
+        self.assertGreaterEqual(result["chapters"], 5)
         relay._save_update(task_id, title="如何用100字写一个故事？")
         result = relay.check_relay_story(task_id, long)["check_result"]
         self.assertFalse(result["rescued_sections"])
@@ -327,7 +327,7 @@ class PromptRelayTests(unittest.TestCase):
 
     def test_clean_story_saves_without_force_and_repairs_interrupted_generation(self):
         task_id = self.prepare()
-        card = relay.check_relay_story(task_id, "\n\n".join([PARAGRAPH] * 85))
+        card = relay.check_relay_story(task_id, "\n\n".join([PARAGRAPH] * 135))
         self.assertTrue(card["check_result"]["ok"])
         self.assertEqual(card["revision_prompt"], "")
         story = card["formatted_story"]

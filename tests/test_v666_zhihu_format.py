@@ -123,12 +123,12 @@ class ZhihuTypographyFormatterTest(unittest.TestCase):
 class StudioZhihuSpecIntegrationTest(unittest.TestCase):
     def test_studio_length_policy_and_prompts_embed_zhihu_spec(self):
         policy = resolve_studio_length_policy("有没有让人欲罢不能的悬疑故事？")
-        self.assertEqual(policy["target"], (4000, 5200))
-        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (3000, 2600, 15000))
-        self.assertEqual((policy["min_chapters"], policy["target_chapters"]), (4, 5))
+        self.assertEqual(policy["target"], (7000, 9200))
+        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (6000, 3500, 11500))
+        self.assertEqual((policy["min_chapters"], policy["target_chapters"]), (5, 8))
 
-        prompt = studio.build_web_single_pass_prompt("有没有高反转的悬疑故事？")
-        for needle in ("100–150 字", "直角引号「」", "分成 5 节", "对话单独成段", "形容词替读者解释情绪"):
+        prompt = studio.build_relay_prompt("有没有高反转的悬疑故事？")
+        for needle in ("140–230 字", "直角引号「」", "分 7–9 节", "对话单独成段", "只交付完整故事正文"):
             self.assertIn(needle, prompt)
 
     def test_deterministic_check_flags_bloated_lead_and_allows_crisp_zhihu_short_paras(self):
@@ -160,7 +160,7 @@ class StudioZhihuSpecIntegrationTest(unittest.TestCase):
             "我把旧船票塞回被窝，强忍着笑意说：“没事，找拖鞋呢。”\n\n"
             + "\n\n".join(
                 f"0{i}\n\n" + "\n\n".join(
-                    ["满屋子人齐刷刷盯过来，我把袖口里的绣帕按紧，茶还没凉透便笑着开口：“各位别急，好戏刚开场。”"] * 18
+                    ["满屋子人齐刷刷盯过来，我把袖口里的绣帕按紧，茶还没凉透便笑着开口：“各位别急，好戏刚开场。”"] * 25
                 )
                 for i in range(1, 7)
             )
@@ -171,18 +171,18 @@ class StudioZhihuSpecIntegrationTest(unittest.TestCase):
             enter(patch.multiple(settings, STORY_DIVERSITY_LEDGER_ENABLE=False,
                                  RECENT_NAMES_AVOID_ENABLE=False, STORY_QUALITY_GATE_ENABLE=True,
                                  WEB_STORY_MAX_SENDS=3, STORY_STUDIO_MAX_WEB_SENDS=3,
-                                 WEB_STORY_SOUL_TWO_STEP_ENABLE=True,
+                                 STORY_API_EXEMPLAR_MODE="off",
                                  STORY_STUDIO_MAX_POLISH_ROUNDS=1))
             web_mock = enter(patch("web_drivers.get_driver"))
             writer = web_mock.return_value
             writer.provider_name = "DeepSeek"
             writer.observed_model_selection = {"model": "DeepSeek"}
-            writer.generate.side_effect = ["【主编终选】方案A", raw_from_llm]
+            writer.generate.side_effect = [raw_from_llm]
             result = studio.run_story_studio("有没有高反转的悬疑故事？")
 
         self.assertTrue(result["ok"], result)
-        self.assertEqual(result["studio_meta"]["web_sends"], 2)
-        self.assertEqual(result["studio_meta"]["rubric_version"], "v7.1.0-soul-engine-2")
+        self.assertEqual(result["studio_meta"]["web_sends"], 1)
+        self.assertEqual(result["studio_meta"]["rubric_version"], "v7.3.0-direct")
         story = result["story"]
         self.assertNotIn("“", story)
         self.assertNotIn("”", story)

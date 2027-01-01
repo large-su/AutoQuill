@@ -233,7 +233,6 @@ class AntiBanWebPrimitivesTest(unittest.TestCase):
         self.assertFalse(settings.WEB_ALLOW_AUTOMATIC_RESEND)
         self.assertEqual(settings.WEB_MAX_ACTIVE_PAGES, 1)
         self.assertEqual(settings.WEB_STORY_MAX_SENDS, 3)
-        self.assertTrue(settings.WEB_STORY_SOUL_TWO_STEP_ENABLE)
         self.assertEqual(config.WEB_DRIVERS["DeepSeek"]["parallel_tabs"], 1)
         self.assertEqual(settings.WEB_TOPIC_SCREEN_MODE, "local")
         self.assertEqual(settings.WEB_BATCH_SCORE_MODE, "local")
@@ -479,7 +478,6 @@ class LightweightWebWorkflowQualityTest(unittest.TestCase):
             enter(patch.multiple(settings, STORY_DIVERSITY_LEDGER_ENABLE=False,
                                  RECENT_NAMES_AVOID_ENABLE=False, STORY_QUALITY_GATE_ENABLE=True,
                                  WEB_STORY_MAX_SENDS=2, STORY_STUDIO_MAX_WEB_SENDS=2,
-                                 WEB_STORY_SOUL_TWO_STEP_ENABLE=False,
                                  STORY_STUDIO_MAX_POLISH_ROUNDS=1))
             enter(patch("llm_client.requests.post", side_effect=AssertionError("零 API")))
             web_mock = enter(patch("web_drivers.get_driver"))
@@ -490,12 +488,12 @@ class LightweightWebWorkflowQualityTest(unittest.TestCase):
             iso = enter(patch("web_drivers.generate_isolated", side_effect=AssertionError("零并发复核页")))
             result = studio.run_story_studio("有没有高反转的现实心理悬疑故事？")
 
-        self.assertTrue(result["ok"], result)
-        self.assertEqual(result["studio_meta"]["web_sends"], 1)
+        self.assertFalse(result["ok"], result)
+        self.assertIn(result["disposition"], {"HOLD_QUALITY", "GENERATION_FAILED"})
+        self.assertEqual(result["studio_meta"]["web_sends"], 2)
         self.assertFalse(result["studio_meta"]["polished"])
-        self.assertEqual(result["studio_meta"]["execution_mode"], "web_light_single_session")
-        self.assertIn("题材真味锚点（现实心理悬疑）", writer.generate.call_args.args[0])
-        self.assertIn("文学去量化红线", writer.generate.call_args.args[0])
+        self.assertEqual(result["studio_meta"]["execution_mode"], "web_direct")
+        self.assertIn("定向修订", writer.generate.call_args.args[0])
         iso.assert_not_called()
 
     def test_web_studio_turn2_falls_back_to_standalone_polish_when_session_broken(self):
@@ -506,7 +504,6 @@ class LightweightWebWorkflowQualityTest(unittest.TestCase):
             enter(patch.multiple(settings, STORY_DIVERSITY_LEDGER_ENABLE=False,
                                  RECENT_NAMES_AVOID_ENABLE=False, STORY_QUALITY_GATE_ENABLE=True,
                                  WEB_STORY_MAX_SENDS=2, STORY_STUDIO_MAX_WEB_SENDS=2,
-                                 WEB_STORY_SOUL_TWO_STEP_ENABLE=False,
                                  STORY_STUDIO_MAX_POLISH_ROUNDS=1))
             web_mock = enter(patch("web_drivers.get_driver"))
             writer = web_mock.return_value
@@ -516,11 +513,11 @@ class LightweightWebWorkflowQualityTest(unittest.TestCase):
             writer.generate.side_effect = [draft_with_issue, CLEAN_STORY]
             result = studio.run_story_studio("有没有让人后背发凉的民俗灵异故事？")
 
-        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["ok"], result)
         self.assertEqual(writer.generate.call_count, 2)
         second_prompt = writer.generate.call_args_list[1].args[0]
         # 会话不可复用时，绝不能发送“刚才这篇”，必须携带完整原稿做独立局部修订
-        self.assertIn("<manuscript>", second_prompt)
+        self.assertIn("【待修原稿】", second_prompt)
         self.assertNotIn("刚才这篇回答", second_prompt)
 
 

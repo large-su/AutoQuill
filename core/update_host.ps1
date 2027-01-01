@@ -192,7 +192,16 @@ try {
         if ([string]::IsNullOrWhiteSpace($installer) -or -not (Test-Path -LiteralPath $installer -PathType Leaf)) { throw ('未找到更新安装包：' + $installer) }
         if (-not $dryRun -and ([string]::IsNullOrWhiteSpace($installDir) -or -not [IO.Path]::IsPathRooted($installDir))) { throw '安装目录必须是绝对路径' }
         if (-not [string]::IsNullOrWhiteSpace($expectedHash)) {
-            $actualHash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash
+            # A detached Windows PowerShell host may inherit a module path without Get-FileHash.
+            $algorithm = [Security.Cryptography.SHA256]::Create()
+            $stream = $null
+            try {
+                $stream = [IO.File]::OpenRead($installer)
+                $actualHash = [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-', '')
+            } finally {
+                if ($stream) { $stream.Dispose() }
+                $algorithm.Dispose()
+            }
             if (-not $actualHash.Equals($expectedHash, [StringComparison]::OrdinalIgnoreCase)) { throw '更新安装包校验失败（SHA-256 不一致）' }
         }
     }

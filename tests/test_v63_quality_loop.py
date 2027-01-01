@@ -19,7 +19,7 @@ SPINE = "=== 选定故事骨架 ===\n【读者核心情绪】心软\n【人物�
 AUX = ("aux-key", "https://review.invalid", "deepseek-v4-pro", {})
 
 
-def make_story(lines=34, sections=(1, 2, 3, 4, 5)):
+def make_story(lines=50, sections=(1, 2, 3, 4, 5)):
     chunks = ["我伸手去摸锅。妹妹拍开了我的手。"]
     for number in sections:
         chunks.append(f"{number}\n\n" + "\n\n".join([LINE] * lines))
@@ -56,21 +56,21 @@ class StudioStructureGateTest(unittest.TestCase):
         return studio.run_story_studio("题目")
 
     def test_missing_sections_and_under_floor_hold_in_shadow_mode(self):
-        short = make_story(lines=21)
-        self.assertTrue(2600 <= len(short) < 3000, len(short))
-        result = self.run_api(SPINE, short, review())
+        short = make_story(lines=40)
+        self.assertTrue(3500 <= len(short) < 6000, len(short))
+        result = self.run_api(short, review())
         self.assertFalse(result["ok"])
         self.assertEqual(result["disposition"], "HOLD_QUALITY")
-        self.assertIn("篇幅", result["failure_reason"])
+        self.assertTrue(any("篇幅" in issue for issue in result["studio_meta"]["structural_issues"] + result["studio_meta"]["hard_issues"]))
         self.assertTrue(result["studio_meta"]["would_hold_strict"])
-        result = self.run_api(SPINE, make_story(lines=80, sections=(1, 2)), review())
+        result = self.run_api(make_story(lines=125, sections=(1, 2)), review())
         self.assertFalse(result["ok"])
         self.assertIn("章节不足", result["failure_reason"])
         self.assertTrue(any("章节不足" in x for x in result["studio_meta"]["structural_issues"]))
 
     def test_one_polish_round_can_fix_structure_and_is_persisted(self):
         settings.STORY_STUDIO_MAX_POLISH_ROUNDS = 1
-        result = self.run_api(SPINE, make_story(lines=80, sections=(1, 2)), review(), make_story(), review())
+        result = self.run_api(make_story(lines=80, sections=(1, 2)), review(), make_story(), review())
         self.assertTrue(result["ok"])
         self.assertTrue(result["studio_meta"]["polished"])
         self.assertEqual(result["studio_meta"]["total"], 36)
@@ -78,7 +78,7 @@ class StudioStructureGateTest(unittest.TestCase):
 
     def test_structure_gate_can_be_disabled_with_gate(self):
         settings.STORY_QUALITY_GATE_ENABLE = False
-        result = self.run_api(SPINE, make_story(lines=80, sections=(1, 2)))
+        result = self.run_api(make_story(lines=80, sections=(1, 2)))
         self.assertTrue(result["ok"])
 
     def test_prompts_are_genre_adaptive_and_keep_voice_techniques(self):
@@ -86,13 +86,12 @@ class StudioStructureGateTest(unittest.TestCase):
         voice = studio.render_studio_voice(profile)
         self.assertIn("叙事技法", voice)
         self.assertIn("用动作代替解释", voice)
-        draft = studio.build_draft_prompt("题目", SPINE, profile)
-        architect = studio.build_architect_prompt("题目")
-        self.assertIn("不把强情节题", draft)
-        self.assertIn("不强行改成生活流", architect)
-        self.assertIn("全篇不少于 3000 字", draft)
-        self.assertIn("不超过 15000 字", draft)
-        self.assertIn("编号小节", studio.build_polish_prompt("题目", make_story(), []))
+        draft = studio.build_story_messages("题目", [SPINE], author_profile=profile)[-1]["content"]
+        self.assertIn("自行决定初始处境", draft)
+        self.assertIn("鲜明主观口吻", draft)
+        self.assertIn("目标 7000–9200 字", draft)
+        self.assertIn("硬底线不少于 6000 字", draft)
+        self.assertIn("完整故事正文", studio.build_polish_prompt("题目", make_story(), []))
 
 
 class StudioMetaPersistenceTest(unittest.TestCase):

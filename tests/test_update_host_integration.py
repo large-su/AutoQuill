@@ -64,7 +64,7 @@ class UpdateHostIntegrationTests(unittest.TestCase):
     def _compile(cls, name):
         out = cls.build / name
         source = base64.b64encode(_FAKE_CS.encode("utf-8")).decode("ascii")
-        script = "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s')); Add-Type -TypeDefinition $s -OutputType ConsoleApplication -OutputAssembly '%s'" % (source, out)
+        script = "$s=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('%s')); Add-Type -TypeDefinition $s -OutputType WindowsApplication -OutputAssembly '%s'" % (source, out)
         result = subprocess.run([cls.powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         if result.returncode != 0 or not out.exists():
             raise RuntimeError("could not compile fake executable: %s" % result.stderr)
@@ -227,7 +227,9 @@ class UpdateHostIntegrationTests(unittest.TestCase):
         result = self._run(expected_hash="0" * 64)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self._events(), [])
-        self.assertEqual(json.loads(self.stage_path.read_text(encoding="utf-8"))["stage"], update_stage.STAGE_FAILED)
+        state = update_stage.load()
+        self.assertEqual(state["stage"], update_stage.STAGE_FAILED)
+        self.assertIn("SHA-256", state["error"])
         self.assertTrue(self.installer.exists())
 
     def test_manifest_mismatch_does_not_relaunch_or_cleanup(self):
@@ -245,18 +247,31 @@ class UpdateHostIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(self.stage_path.read_text(encoding="utf-8"))["stage"], update_stage.STAGE_FAILED)
 
     def test_utf8_runtime_status_completes_unicode_install(self):
+        self._verify_runtime_install("9.9.9")
+
+    def test_rollback_relaunches_exact_older_version_and_keeps_user_data(self):
+        config = self.data_root / "config" / "user.json"
+        config.parent.mkdir()
+        config.write_bytes(b"retained")
+        update_stage.update(stage=update_stage.STAGE_APPLYING, operation="rollback",
+                            current="7.3.0", version="7.1.0")
+        self._verify_runtime_install("7.1.0")
+        self.assertEqual(update_stage.load()["operation"], "rollback")
+        self.assertEqual(config.read_bytes(), b"retained")
+
+    def _verify_runtime_install(self, version):
         install_dir = self.temp / "安装目录 'quoted' 中文"
         install_dir.mkdir()
         internal = install_dir / "_internal"
         internal.mkdir()
         (internal / "build_info.json").write_text(
-            json.dumps({"version": "9.9.9"}), encoding="utf-8")
+            json.dumps({"version": version}), encoding="utf-8")
         self.install_dir = install_dir
 
         class StatusHandler(BaseHTTPRequestHandler):
             def do_GET(self):
                 payload = json.dumps({
-                    "running_version": "9.9.9",
+                    "running_version": version,
                     "running_pid": 424242,
                     "running_install_dir": str(install_dir),
                 }, ensure_ascii=False).encode("utf-8")
@@ -274,12 +289,12 @@ class UpdateHostIntegrationTests(unittest.TestCase):
         thread.start()
         try:
             result = self._run(
-                expected_version="9.9.9",
+                expected_version=version, expected_hash=updater.sha256_file(self.installer),
                 runtime_url="http://127.0.0.1:%d/status" % server.server_port)
             self.assertEqual(result.returncode, 0, result.stderr)
             state = json.loads(self.stage_path.read_text(encoding="utf-8"))
-            self.assertEqual(state["stage"], update_stage.STAGE_DONE)
-            self.assertEqual(state["installed_version"], "9.9.9")
+            self.assertEqual(state["stage"], update_stage.STAGE_DONE, state)
+            self.assertEqual(state["installed_version"], version)
             self.assertEqual(self._wait_events(2), ["installer", "relauncher"])
             self.assertFalse(self.installer.exists())
         finally:

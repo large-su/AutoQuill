@@ -79,7 +79,7 @@ class StructuralLabelHygieneTest(unittest.TestCase):
         self.assertTrue(cleaned.startswith("我妈逼我去相亲"), cleaned)
 
     def test_prompts_explicitly_forbid_literal_lead_label(self):
-        p = studio.build_web_single_pass_prompt("有没有让人欲罢不能的古言故事？")
+        p = studio.build_relay_prompt("有没有让人欲罢不能的古言故事？")
         self.assertIn("严禁写出「导语：」「引子：」「正文：」", p)
 
     def test_web_studio_cleans_lead_prefix_without_wasting_second_send(self):
@@ -88,7 +88,7 @@ class StructuralLabelHygieneTest(unittest.TestCase):
             "他背对着我翻了个身：「怎么还不睡？」\n\n"
             + "\n\n".join(
                 f"{i}\n\n" + "\n\n".join(
-                    ["满屋子人齐刷刷盯过来，我把袖口里的绣帕按紧，茶还没凉透便笑着开口：「各位别急，好戏刚开场。」"] * 18
+                    ["满屋子人齐刷刷盯过来，我把袖口里的绣帕按紧，茶还没凉透便笑着开口：「各位别急，好戏刚开场。」"] * 25
                 )
                 for i in range(1, 7)
             )
@@ -103,18 +103,18 @@ class StructuralLabelHygieneTest(unittest.TestCase):
                 STORY_QUALITY_GATE_ENABLE=True,
                 WEB_STORY_MAX_SENDS=3,
                 STORY_STUDIO_MAX_WEB_SENDS=3,
-                WEB_STORY_SOUL_TWO_STEP_ENABLE=True,
+                STORY_API_EXEMPLAR_MODE="off",
                 STORY_STUDIO_MAX_POLISH_ROUNDS=1,
             ))
             web_mock = enter(patch("web_drivers.get_driver"))
             writer = web_mock.return_value
             writer.provider_name = "DeepSeek"
             writer.observed_model_selection = {"model": "DeepSeek"}
-            writer.generate.side_effect = ["【主编终选】方案A", raw_with_label]
+            writer.generate.side_effect = [raw_with_label]
             res = studio.run_story_studio("有没有高反转的悬疑故事？")
 
         self.assertTrue(res["ok"], res)
-        self.assertEqual(res["studio_meta"]["web_sends"], 2)
+        self.assertEqual(res["studio_meta"]["web_sends"], 1)
         self.assertTrue(res["story"].startswith("半夜醒来"))
         self.assertNotIn("导语：", res["story"])
 

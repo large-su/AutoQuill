@@ -60,6 +60,19 @@ class CancellationScopeTest(unittest.TestCase):
 
 
 class TaskRunnerCancellationTest(unittest.TestCase):
+    def test_generate_only_uses_the_same_studio_as_single_and_batch(self):
+        runner = TaskRunner()
+        with mock.patch("workflows.zhihu.ZhihuWorkflow") as workflow:
+            wf = workflow.return_value
+            wf._should_use_story_studio.return_value = True
+            wf.extract_content.return_value = ("题目", "同题回答", {}, "url")
+            wf.generate_story_studio.return_value = ("完整故事", True)
+            self.assertTrue(runner._dispatch(_RunSpec(mode="generate")))
+            wf.generate_story_studio.assert_called_once_with("题目", "同题回答")
+            wf.generate_story_with_retry.assert_not_called()
+            wf.save_story_file.assert_called_once_with("完整故事")
+            self.assertEqual(runner.last_story["text"], "完整故事")
+
     def _cleanup_patches(self):
         return (mock.patch("web_drivers.reset_driver"),
                 mock.patch.object(browser_pool, "close_shared_browser"))

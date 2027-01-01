@@ -2338,6 +2338,80 @@ async function checkUpdateOnStartup() {
 
 let _updTimer = null;
 
+async function loadRollbackVersions() {
+  const load = $("btnRollbackVersions"), select = $("rollbackVersion");
+  const submit = $("btnRollback"), hint = $("rollbackHint");
+  load.disabled = true;
+  select.hidden = submit.hidden = submit.disabled = true;
+  hint.textContent = "正在查询 GitHub 正式版…";
+  try {
+    const d = await readApiJson(await fetch("/api/update/rollback/versions"));
+    if (!d.ok) throw new Error(d.message || "请稍后重试");
+    if (!d.versions.length) {
+      hint.textContent = "当前 v" + d.current + "，暂无可回退的历史正式版。";
+      return;
+    }
+    select.replaceChildren(new Option("选择历史版本", ""));
+    for (const version of d.versions) select.add(new Option("v" + version, version));
+    select.dataset.current = d.current;
+    select.hidden = submit.hidden = false;
+    load.textContent = "刷新列表";
+    hint.textContent = "当前 v" + d.current + "。" + (d.source === "catalog"
+      ? "GitHub 查询暂不可用，已列出内置核验过的版本。下载仍需联网。"
+      : "回退保留本机数据，旧版可能不支持新设置。");
+    select.focus();
+  } catch (e) {
+    hint.textContent = e.message;
+  } finally {
+    load.disabled = false;
+  }
+}
+
+async function startRollback() {
+  const select = $("rollbackVersion"), target = select.value;
+  const load = $("btnRollbackVersions"), submit = $("btnRollback");
+  const btn = $("btnUpdate"), hint = $("rollbackHint");
+  if (!target || submit.disabled) return;
+  if (btn.disabled || _updTimer) {
+    hint.textContent = "正在检查或安装其他版本，请稍候。";
+    return;
+  }
+  if (!confirm(`确认从 v${select.dataset.current} 回退到 v${target}？\n\n`
+    + "下载并校验通过后，当前任务会停止，程序将覆盖安装并自动重启。\n"
+    + "本机配置、登录状态和草稿会保留。旧版可能不支持新设置，请先保存正在编辑的内容。")) return;
+  load.disabled = select.disabled = submit.disabled = btn.disabled = true;
+  hint.textContent = "正在核对 v" + target + " 的发布信息和校验值…";
+  try {
+    const d = await readApiJson(await fetch("/api/update/rollback", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ version: target, confirmed: true }),
+    }));
+    if (!d.ok) throw new Error(d.message || "请重新选择版本");
+    delete btn.dataset.staged;
+    btn.classList.remove("update-available");
+    btn.textContent = "准备回退至 v" + target + "…";
+    hint.textContent = "已开始回退至 v" + target + "，进度显示在顶部更新按钮。";
+    window.closeSettingsPanel();
+    pollUpdateStatus(target);
+  } catch (e) {
+    hint.textContent = "无法开始回退：" + e.message;
+    btn.disabled = false;
+  } finally {
+    load.disabled = select.disabled = submit.disabled = false;
+  }
+}
+
+$("btnRollbackVersions").addEventListener("click", loadRollbackVersions);
+$("rollbackVersion").addEventListener("change", () => {
+  $("btnRollback").disabled = !$("rollbackVersion").value;
+});
+$("btnRollback").addEventListener("click", startRollback);
+
+function completedUpdateText(st) {
+  const label = st.operation === "restart" ? "已重启" : st.operation === "rollback" ? "已回退至" : "已更新至";
+  return label + " v" + st.running_version;
+}
+
 function fmtMB(n) {
   return (Number(n || 0) / 1048576).toFixed(1) + " MB";
 }
@@ -2370,7 +2444,8 @@ function pollUpdateStatus(version) {
       st = await readApiJson(await fetch("/api/update/status"));
     } catch (e) { return; }               // 网络抖动：下一轮再试
     const dl = st.download || {};
-    if (st.stage === "downloading" || dl.running) {
+    const action = st.operation === "rollback" ? "回退" : "更新";
+    if (st.stage === "downloading" || (dl.running && !["staged", "applying"].includes(st.stage))) {
       btn.textContent = dl.total
         ? `下载中 ${fmtMB(dl.bytes)} / ${fmtMB(dl.total)}`
         : `下载中 ${fmtMB(dl.bytes)}`;
@@ -2393,9 +2468,9 @@ function pollUpdateStatus(version) {
       clearInterval(_updTimer); _updTimer = null;
       btn.disabled = false;
       delete btn.dataset.staged;
-      btn.textContent = "更新失败";
-      let msg = "更新失败：" + (st.error || "未知原因");
-      if (st.installer_exists) {
+      btn.textContent = action + "失败";
+      let msg = action + "失败：" + (st.error || "未知原因");
+      if (st.installer_exists && st.sha256) {
         msg += "\n\n安装包已保留，可手动运行：\n" + st.installer;
       }
       if (st.log_tail) msg += "\n\n日志尾部：\n" + st.log_tail;
@@ -2411,8 +2486,8 @@ function pollUpdateStatus(version) {
       clearInterval(_updTimer); _updTimer = null;
       btn.disabled = false;
       delete btn.dataset.staged;
-      btn.textContent = (st.operation === "restart" ? "已重启 v" : "已更新至 v") + st.running_version;
-      btn.title = "更新已完成，当前运行版本 v" + st.running_version;
+      btn.textContent = completedUpdateText(st);
+      btn.title = "当前运行版本 v" + st.running_version;
       return;
     }
     // idle / done / 其它：停轮询，恢复按钮
@@ -2479,13 +2554,14 @@ async function restoreUpdateStatus() {
         btn.textContent = "安装 v" + st.version + " 并重启";
       }
     } else if (st.stage === "done") {
-      btn.textContent = (st.operation === "restart" ? "已重启 v" : "已更新至 v") + st.running_version;
+      btn.textContent = completedUpdateText(st);
     } else if (st.stage === "failed") {
       const key = "aq-update-result-" + (st.attempt_id || st.updated_at);
       if (!localStorage.getItem(key)) {
         localStorage.setItem(key, "1");
-        alert("上次更新未完成：" + st.error + "\n\n当前运行版本：v" + st.running_version
-          + (st.installer_exists ? "\n安装包已保留：\n" + st.installer : ""));
+        const action = st.operation === "rollback" ? "回退" : "更新";
+        alert("上次" + action + "未完成：" + st.error + "\n\n当前运行版本：v" + st.running_version
+          + (st.installer_exists && st.sha256 ? "\n安装包已保留：\n" + st.installer : ""));
       }
     }
   } catch (e) { /* Service may still be starting; normal actions remain available. */ }

@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from core import paths
+from core.rollback_catalog import ROLLBACK_CATALOG
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +34,9 @@ SETUP_SUFFIX = ".exe"
 SHA_SUFFIX = ".exe.sha256"
 CHUNK = 256 * 1024          # 256 KB：进度回调不至于太频繁，也不至于太粗
 _SHA256_RE = re.compile(r"\b([0-9a-fA-F]{64})\b")
+_STABLE_VERSION = re.compile(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
+# v5.0.5 起才有安装清单和重启后的版本、进程、安装目录核对协议。
+_FIRST_VERIFIABLE_VERSION = (5, 0, 5)
 
 
 # ------------------------------------------------------------
@@ -112,7 +116,7 @@ def parse_release(payload):
     want_sha = sha_asset_name(version)
     installer = sha_asset = None
     for a in assets:
-        if not isinstance(a, dict):
+        if not isinstance(a, dict) or a.get("state", "uploaded") != "uploaded":
             continue
         name = str(a.get("name") or "")
         url = str(a.get("browser_download_url") or "")
@@ -149,6 +153,56 @@ def parse_release(payload):
         "digest": installer.get("digest"),
         "error": None,
     }
+
+
+def is_rollback_target(version, current):
+    """只支持可在重启后验证的旧正式版。版本号也会用于构造 GitHub 标签 URL。"""
+    return (isinstance(version, str) and bool(_STABLE_VERSION.fullmatch(version))
+            and is_newer(current, version) and version_tuple(version) >= _FIRST_VERIFIABLE_VERSION)
+
+
+def _catalog_entry(version):
+    entry = ROLLBACK_CATALOG.get(version)
+    if (isinstance(entry, dict) and type(entry.get("size")) is int and entry["size"] > 0
+            and isinstance(entry.get("sha256"), str) and _SHA256_RE.fullmatch(entry["sha256"])):
+        return entry
+    return None
+
+
+def catalog_versions(current):
+    versions = [v for v in ROLLBACK_CATALOG if is_rollback_target(v, current) and _catalog_entry(v)]
+    return sorted(versions, key=version_tuple, reverse=True)
+
+
+def _rollback_release(payload, current):
+    """列表和确认时共用同一筛选条件，只接受官方仓库对应标签下的安装包和校验来源。"""
+    if not isinstance(payload, dict) or payload.get("draft") or payload.get("prerelease"):
+        return None
+    info = parse_release(payload)
+    version = info.get("version")
+    if (not info.get("ok") or not is_rollback_target(version, current)
+            or payload.get("tag_name") != "v" + version):
+        return None
+    base = "https://github.com/%s/releases/download/v%s/" % (REPO, version)
+    installer, sha = info["installer"], info["sha_asset"]
+    if (not installer["size"] or installer["url"] != base + setup_asset_name(version)
+            or (sha and sha["url"] != base + sha_asset_name(version))
+            or (not sha and not info["digest"])):
+        return None
+    pinned = _catalog_entry(version)
+    if pinned and (installer["size"] != pinned["size"]
+                   or (info["digest"] and info["digest"] != pinned["sha256"].lower())):
+        return None
+    return info
+
+
+def rollback_versions(releases, current):
+    """按版本从新到旧列出可验证的回退目标，不按发布日期猜测版本顺序。"""
+    if not isinstance(releases, list):
+        raise ValueError("历史版本列表格式异常")
+    versions = {info["version"] for payload in releases
+                if (info := _rollback_release(payload, current))}
+    return sorted(versions, key=version_tuple, reverse=True)
 
 
 # ------------------------------------------------------------
@@ -642,6 +696,7 @@ class UpdatePlan:
 
     version: str = ""
     current: str = ""
+    operation: str = "update"
     installer_url: str = ""
     installer_name: str = ""
     installer_size: int = 0
@@ -656,7 +711,7 @@ class UpdatePlan:
 
     def to_dict(self):
         d = {
-            "version": self.version, "current": self.current,
+            "version": self.version, "current": self.current, "operation": self.operation,
             "installer_url": self.installer_url,
             "installer_name": self.installer_name,
             "installer_size": int(self.installer_size or 0),
@@ -668,14 +723,34 @@ class UpdatePlan:
         return d
 
 
-def build_plan(release_payload, current_version, *, sha_lookup=None) -> UpdatePlan:
+def build_catalog_rollback_plan(version, current):
+    """仅在发布查询不可用时使用内置的已核验记录，下载仍须核对包大小和 SHA-256。"""
+    if not is_rollback_target(version, current) or not (entry := _catalog_entry(version)):
+        return UpdatePlan(error="无法查询 GitHub，所选版本没有内置校验记录，请稍后重试")
+    name = setup_asset_name(version)
+    return UpdatePlan(
+        operation="rollback", current=current, version=version, installer_name=name,
+        installer_url="https://github.com/%s/releases/download/v%s/%s" % (REPO, version, name),
+        page_url="https://github.com/%s/releases/tag/v%s" % (REPO, version),
+        installer_size=entry["size"], dest=str(installer_path(version)),
+        sha256=entry["sha256"].lower(), sha_sources=("catalog",))
+
+
+def build_plan(release_payload, current_version, *, sha_lookup=None, rollback_version=None) -> UpdatePlan:
     """把 release JSON + 当前版本 → UpdatePlan（纯函数，便于单测）。
 
     sha_lookup: 可注入的「取期望校验和」函数（默认走网络）；
                 单测里传 lambda info: {"ok": True, "sha256": "..."} 即可脱网。
     """
-    info = parse_release(release_payload)
     plan = UpdatePlan(current=str(current_version or ""))
+    if rollback_version is not None:
+        info = _rollback_release(release_payload, plan.current)
+        if not info or info["version"] != rollback_version:
+            plan.error = "所选版本不可用或安装包信息不完整，请重新查看历史版本"
+            return plan
+        plan.operation = "rollback"
+    else:
+        info = parse_release(release_payload)
     if not info.get("ok"):
         plan.error = info.get("error") or "发布信息不可用"
         plan.page_url = info.get("page_url") or ""
@@ -686,15 +761,21 @@ def build_plan(release_payload, current_version, *, sha_lookup=None) -> UpdatePl
     plan.installer_url = info["installer"]["url"]
     plan.installer_name = info["installer"]["name"]
     plan.installer_size = int(info["installer"]["size"] or 0)
-    plan.dest = str(installer_path(plan.version))
-    if not is_newer(plan.version, plan.current):
-        plan.error = ""                 # 不是错误：只是没有更新
+    if plan.operation == "update" and not is_newer(plan.version, plan.current):
+        # 同版本表示没有更新。旧版本不能借由普通更新通道下载安装。
+        if plan.version != plan.current:
+            plan.error = "发布版本不高于当前版本，已取消更新"
         return plan
+    plan.dest = str(installer_path(plan.version))
+    plan.release_info = info
     lookup = sha_lookup or fetch_expected_sha256
     got = lookup(info) or {}
     plan.sha_sources = tuple(got.get("sources") or ())
     if got.get("ok") and got.get("sha256"):
         plan.sha256 = got["sha256"]
+        pinned = _catalog_entry(rollback_version)
+        if pinned and pinned["sha256"].lower() != plan.sha256:
+            plan.error = "历史安装包与内置校验记录不一致，已拒绝回退"
     else:
         # 拿不到校验和 → 不许更新（宁可不更新，也不装来路不明的东西）
         plan.error = got.get("error") or "拿不到校验和"

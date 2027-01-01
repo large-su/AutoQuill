@@ -27,13 +27,23 @@ if (start < 0 || blockEnd < 0) throw new Error("update block markers missing");
 
 const timers = [];
 const fetches = [];
+const scenario = %s;
+let question = "", closed = false;
 let confirms = 0, alerts = 0;
 const btn = {
   disabled: false, textContent: "检查更新", title: "", dataset: {},
   classList: { add() {}, remove() {} },
   addEventListener() {}
 };
+const control = () => ({
+  dataset: {}, options: [], value: "", disabled: false,
+  addEventListener(event, fn) { this[event] = fn; },
+  replaceChildren(option) { this.options = [option]; this.value = option.value; },
+  add(option) { this.options.push(option); }, focus() {}
+});
 const elements = {btnUpdate: btn, btnRestart: {addEventListener() {}},
+                  btnRollbackVersions: control(), rollbackVersion: control(),
+                  btnRollback: control(), rollbackHint: control(),
                   btnEdgeOk: {addEventListener() {}}};
 const jsonResponse = (value) => ({
   ok: true, status: 200,
@@ -43,7 +53,8 @@ let status = {stage: "staged", version: "5.0.6",
               auto_install: true, running_version: "5.0.5"};
 const context = {
   console,
-  window: {open() {}},
+  window: {open() {}, closeSettingsPanel() { closed = true; }},
+  Option: function(text, value) { this.text = text; this.value = value; },
   document: {},
   localStorage: {getItem() { return null; }, setItem() {}},
   $: (id) => elements[id] || {addEventListener() {}},
@@ -51,11 +62,18 @@ const context = {
   clearTimeout() {},
   setInterval: (fn) => { timers.push(fn); return timers.length; },
   clearInterval() {},
-  confirm: () => { confirms++; return true; },
+  confirm: (msg) => { confirms++; question = msg; return scenario !== "rollback-cancel"; },
   alert: () => { alerts++; },
   fetch: async (url, opts) => {
-    fetches.push({url, method: (opts && opts.method) || "GET"});
-    if (url === "/api/update/check" && %s === "startup-error")
+    fetches.push({url, method: (opts && opts.method) || "GET",
+                  body: opts && opts.body && JSON.parse(opts.body)});
+    if (url === "/api/update/rollback/versions")
+      return jsonResponse({ok: true, current: "7.3.0", versions: ["7.2.0", "7.1.0", "7.0.1"]});
+    if (url === "/api/update/rollback") {
+      status = {...status, version: "7.1.0", operation: "rollback"};
+      return jsonResponse({ok: true, version: "7.1.0"});
+    }
+    if (url === "/api/update/check" && scenario === "startup-error")
       throw new Error("offline");
     if (url === "/api/update/check")
       return jsonResponse(%s);
@@ -73,22 +91,29 @@ vm.runInNewContext(source.slice(start, end),
                    context, {timeout: 1000});
 
 (async () => {
-  if (%s === "manual") {
+  if (scenario.startsWith("rollback")) {
+    await elements.btnRollbackVersions.click();
+    if (!elements.btnRollback.disabled) throw new Error("must explicitly choose an older release");
+    elements.rollbackVersion.value = elements.rollbackVersion.options[2].value;
+    elements.rollbackVersion.change();
+    await elements.btnRollback.click();
+    for (const timer of timers) await timer();
+  } else if (scenario === "manual") {
     await context.checkUpdate();
     for (const timer of timers) await timer();
-  } else if (%s === "startup" || %s === "startup-error") {
+  } else if (scenario === "startup" || scenario === "startup-error") {
     await context.checkUpdateOnStartup();
     await context.checkUpdateOnStartup();
-  } else if (%s === "active-startup") {
+  } else if (scenario === "active-startup") {
     btn.disabled = true;
     btn.textContent = "下载中";
     await context.checkUpdateOnStartup();
-  } else if (%s === "restore") {
+  } else if (scenario === "restore") {
     await context.restoreUpdateStatus();
     for (const timer of timers) await timer();
   }
   process.stdout.write(JSON.stringify({
-    confirms, alerts, fetches, disabled: btn.disabled,
+    confirms, question, closed, alerts, fetches, disabled: btn.disabled,
     text: btn.textContent, timers: timers.length
   }));
 })().catch((e) => { console.error(e.stack || e); process.exit(1); });
@@ -97,11 +122,6 @@ vm.runInNewContext(source.slice(start, end),
         json.dumps(case),
         json.dumps(release if release is not None else {
             "current": "5.0.5", "latest": "5.0.6", "has_update": True, "channel": "api"}),
-        json.dumps(case),
-        json.dumps(case),
-        json.dumps(case),
-        json.dumps(case),
-        json.dumps(case),
     )
     completed = subprocess.run(["node", "-e", script], cwd=ROOT,
                                capture_output=True, text=True, encoding="utf-8",
@@ -113,6 +133,24 @@ vm.runInNewContext(source.slice(start, end),
 
 @unittest.skipUnless(shutil.which("node"), "Node is required for UI regression tests")
 class UpdateUiTest(unittest.TestCase):
+    def test_rollback_shows_both_versions_and_sends_only_selected_tag_once(self):
+        got = run_ui_case("rollback")
+        self.assertEqual(got["confirms"], 1)
+        self.assertIn("v7.3.0", got["question"])
+        self.assertIn("v7.1.0", got["question"])
+        self.assertEqual(got["fetches"][0]["url"], "/api/update/rollback/versions")
+        self.assertEqual([x for x in got["fetches"] if x["method"] == "POST"], [
+            {"url": "/api/update/rollback", "method": "POST",
+             "body": {"version": "7.1.0", "confirmed": True}}])
+        self.assertTrue(got["closed"] and got["disabled"])
+        self.assertEqual(got["text"], "准备安装并重启…")
+
+    def test_cancelled_rollback_never_downloads_or_closes_settings(self):
+        got = run_ui_case("rollback-cancel")
+        self.assertEqual(got["confirms"], 1)
+        self.assertEqual(len(got["fetches"]), 1)
+        self.assertFalse(got["closed"] or got["disabled"])
+
     def test_confirmed_update_uses_one_confirmation_and_auto_install_download(self):
         got = run_ui_case("manual")
         self.assertEqual(got["confirms"], 1)

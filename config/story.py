@@ -30,16 +30,14 @@ __all__ = [
     "STORY_DIVERSITY_LEDGER_ENABLE",
     # v8.0 API 质量引擎、五票铁面审稿门与每日 API 费用安全熔断
     "API_DAILY_BUDGET_GUARD_ENABLE", "API_DAILY_MAX_CALLS", "API_DAILY_MAX_RMB",
-    "STORY_API_ALLOW_REROLL", "STORY_QUALITY_V8_ENABLE",
+    "STORY_QUALITY_V8_ENABLE",
     "STORY_QUALITY_V8_MIN_TOTAL", "STORY_QUALITY_V8_MIN_CTR",
     "STORY_QUALITY_V8_MIN_TITLE_PROMISE", "STORY_QUALITY_V8_MIN_LOGIC",
     "STORY_QUALITY_V8_MIN_SOUL", "STORY_QUALITY_V8_MIN_FRESHNESS",
-    # v7.2.0 多轮同作者流形条件化（M3）与本地盐选语料库三层范文引擎
+    # 本地原文选择及近期使用记录
     "STORY_API_EXEMPLAR_MODE", "STORY_API_EXEMPLAR_COOLDOWN",
-    "STORY_API_MANIFOLD_MIN_CHARS", "STORY_API_MANIFOLD_MAX_CHARS",
-    # v6.6 轻量化网页原语、去风控约束与双路由严格隔离；v6.10.0 网页两步法（先逼神、再保形）
+    # 网页会话和双路由严格隔离
     "ROUTE_ISOLATION_STRICT",
-    "WEB_STORY_SOUL_TWO_STEP_ENABLE",
     "WEB_STORY_MAX_SENDS", "WEB_MAX_ACTIVE_PAGES",
     "WEB_AUTO_DELETE_SESSION", "WEB_PRIVATE_API_ENABLED",
     "WEB_ALLOW_AUTOMATIC_RESEND", "WEB_MIN_SEND_INTERVAL_SECONDS",
@@ -161,10 +159,7 @@ ROUTE_ISOLATION_STRICT = True
 STORY_STUDIO_HYBRID_API_AUX = False
 STORY_STUDIO_MAX_POLISH_ROUNDS = 1
 STORY_STUDIO_DEADLINE_SECONDS = 480
-# v6.10.0 网页端 Soul+Form 两步法（单标签页、单会话、零并发复核页、零自动删会话、零 API Token）：
-# 正常单篇 2 次发送（Step 1 跨题材真爆款笔触校准逼「神」→ 同会话 Step 2 保「形」续写完整正文），
-# 预留至多 1 次本地体检命中硬/软伤时的同会话兜底修订（总发送 ≤ 3）。关闭开关则回退单轮成稿模式。
-WEB_STORY_SOUL_TWO_STEP_ENABLE = True
+# 统一直接起草，至多一次定向修订。网页和 API 各自使用用户选择的通道。
 WEB_STORY_MAX_SENDS = 3
 STORY_STUDIO_MAX_WEB_SENDS = WEB_STORY_MAX_SENDS
 WEB_MAX_ACTIVE_PAGES = 1
@@ -189,8 +184,7 @@ API_DAILY_BUDGET_GUARD_ENABLE = True
 API_DAILY_MAX_CALLS = 24
 API_DAILY_MAX_RMB = 3.0
 
-# v8.0 API 五票铁面主编门禁与智能重摇/外科手术修订（5 项各 10 分，满分 50）
-STORY_API_ALLOW_REROLL = True
+# API 独立审稿与定向修订（5 项各 10 分，满分 50）
 STORY_QUALITY_V8_ENABLE = True
 STORY_QUALITY_V8_MIN_TOTAL = 38
 STORY_QUALITY_V8_MIN_CTR = 8
@@ -199,15 +193,10 @@ STORY_QUALITY_V8_MIN_LOGIC = 7
 STORY_QUALITY_V8_MIN_SOUL = 7
 STORY_QUALITY_V8_MIN_FRESHNESS = 7
 
-# v7.2.0 API 多轮同作者流形条件化（M3）与本地盐选语料库范文引擎
-#   "corpus_first"（默认）：优先从本机 SQLite 盐选库按题材/年代动态匹配未近期使用的高赞真迹；
-#                           无本地库/无匹配时自动降级到本题知乎参考回答；两者皆无则回退策划→起草。
-#   "ref_only"            ：仅使用本题知乎参考回答；
-#   "off"                 ：关闭 M3 范文流形引擎，直接走策划→起草路径。
+# 两个通道共用原文选择；沿用配置键，保留已有的关闭及仅同题设置。
+# corpus_first 优先本地盐选，缺少匹配时用同题回答；ref_only 仅同题；off 不发送范文。
 STORY_API_EXEMPLAR_MODE = "corpus_first"
 STORY_API_EXEMPLAR_COOLDOWN = 15
-STORY_API_MANIFOLD_MIN_CHARS = 6000
-STORY_API_MANIFOLD_MAX_CHARS = 11500
 
 # 选题模式："manual" = 手动选题 / "auto" = 全自动评分选题
 QUESTION_SELECT_MODE = "auto"

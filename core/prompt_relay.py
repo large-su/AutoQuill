@@ -149,7 +149,7 @@ def _new_card(wf, title, answer, footer, url, prepared_by, *, include_ref_excerp
     likes = meta.get("q_ref_likes")
     eff_likes = likes if likes is not None else footer.get("likes")
     use_excerpt = bool(include_ref_excerpt)
-    prompt = story_studio.build_web_single_pass_prompt(
+    prompt = story_studio.build_relay_prompt(
         title, ref_answer=answer, include_ref_excerpt=use_excerpt,
         **story_studio.local_prompt_context(author))
     # 静默沉淀高质量参考回答到本地去重资产库，零额外请求、绝不阻断备料
@@ -244,7 +244,7 @@ def rebuild_relay_prompt(task_id, *, include_ref_excerpt=None, expected_revision
             if include_ref_excerpt is None
             else bool(include_ref_excerpt)
         )
-        prompt = story_studio.build_web_single_pass_prompt(
+        prompt = story_studio.build_relay_prompt(
             card["title"],
             ref_answer=card.get("reference_answer") or "",
             include_ref_excerpt=use_excerpt,

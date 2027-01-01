@@ -375,9 +375,9 @@ class BrowserHygieneAndEdgeUATest(unittest.TestCase):
 
 
 class LengthSectionsAndCommaFormatV671Test(unittest.TestCase):
-    def test_long_9960_and_3319_regular_stories_pass_length_policy(self):
+    def test_long_9960_regular_story_passes_length_policy(self):
         policy = resolve_studio_length_policy("有没有反转超爽的悬疑故事？")
-        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (3000, 2600, 15000))
+        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (6000, 3500, 11500))
 
         # 9960-char 8-section story passes!
         long_story = (
@@ -538,18 +538,18 @@ class CodexAuditP1RegressionsV671Test(unittest.TestCase):
         self.assertTrue(res["no_retry"])
         self.assertTrue(res["studio_meta"]["no_retry"])
 
-        # First draft ~2800 chars (under 3000 floor) + polish TimeoutError -> HOLD_QUALITY still carries no_retry=True
+        # A draft below the normal floor gets one revision attempt, then a timeout holds it.
         short_draft = (
             "半夜手机一震，陌生人发来我家里客厅此刻的监控画面。\n\n"
             + "\n\n".join(
                 f"{i}\n\n" + "\n\n".join(
-                    ["我盯着屏幕角落那只茶杯，反手把门锁扣死，等着楼道里那阵脚步停在门口。"] * 18
+                    ["我盯着屏幕角落那只茶杯，反手把门锁扣死，等着楼道里那阵脚步停在门口。"] * 27
                 )
-                for i in range(1, 5)
+                for i in range(1, 6)
             )
         )
-        self.assertGreater(len(short_draft), 2600)
-        self.assertLess(len(short_draft), 3000)
+        self.assertGreater(len(short_draft), 3500)
+        self.assertLess(len(short_draft), 6000)
         with ExitStack() as stack:
             enter = stack.enter_context
             enter(patch.multiple(config, LLM_MODE="web", LLM_API_KEY="sk-unused"))
@@ -557,8 +557,9 @@ class CodexAuditP1RegressionsV671Test(unittest.TestCase):
                                  RECENT_NAMES_AVOID_ENABLE=False,
                                  STORY_QUALITY_GATE_ENABLE=True))
             writer = enter(patch("web_drivers.get_driver")).return_value
-            writer.generate.side_effect = ["【主编终选】方案A", short_draft, TimeoutError("Studio 修订超时")]
+            writer.generate.side_effect = [short_draft, TimeoutError("Studio 修订超时")]
             res_hold = studio.run_story_studio("有没有反转悬疑故事？")
+            self.assertEqual(writer.generate.call_count, 2)
         self.assertFalse(res_hold["ok"])
         self.assertEqual(res_hold["disposition"], "HOLD_QUALITY")
         self.assertTrue(res_hold["no_retry"])
@@ -640,7 +641,7 @@ class CodexAuditP1RegressionsV671Test(unittest.TestCase):
             "交接本上全是他的签名，系统里连紧急联系人都写着我。",
         ] + [
             "我提着探杆往前走了半条巷子，脚边那口老井又冒出一缕冷风，秦怀安笑着递过一根烟，眼神却直勾勾钉在我袖口。"
-        ] * 85
+        ] * 135
         raw_long = "\n\n".join(paras)
         cand_api = studio._Candidate(calls, "有没有反转悬疑故事？", "", raw_long, run_remote_review=False)
         cand_api.local_only = False
@@ -652,6 +653,7 @@ class CodexAuditP1RegressionsV671Test(unittest.TestCase):
         rescued_api = studio._try_rescue_unnumbered_sections(
             calls, "有没有反转悬疑故事？", "", cand_api, run_remote_review=False,
         )
+        self.assertGreaterEqual(rescued_api.stats["chapters"], 5)
         self.assertEqual(rescued_api.bugs, [cross_bug])
 
     def test_p1_08_merge_newlines_preserves_markdown_lists_dialogue_and_is_idempotent(self):

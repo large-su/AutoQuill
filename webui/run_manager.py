@@ -420,7 +420,10 @@ class TaskRunner:
                 "title": title, "answer": answer,
                 "footer": footer or {}, "url": final_url or url or "",
             }
-            story, _gen_ok = wf.generate_story_with_retry(title, answer)
+            if wf._should_use_story_studio():
+                story, _gen_ok = wf.generate_story_studio(title, answer)
+            else:
+                story, _gen_ok = wf.generate_story_with_retry(title, answer)
             if not story:
                 raise RuntimeError("生成失败（模型无输出）")
             md_path = wf.save_story_file(story)

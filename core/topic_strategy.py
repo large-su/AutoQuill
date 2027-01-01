@@ -3,7 +3,7 @@
 #
 # 架构定位（v6.7.0 职责收敛）：
 #   - 本模块仅提供 classify_track()，用于：
-#       1. core/story_studio.py::_genre_craft_cue() 注入对应题材写作锚点；
+#       1. core/reference_corpus.py 按题意与时代匹配阅读原文；
 #       2. core/topic_ledger.py / core/feedback_loop.py 做分赛道复盘统计。
 #   - 严禁参与选题准入、加权或排序：选题决策统一由
 #     core/topic_selector.py 的「多源召回 → 回答实证 → 机会排序」负责。

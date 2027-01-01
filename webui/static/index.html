@@ -1107,6 +1107,15 @@
             <div class="st-d">托盘图标在 Windows 11 默认收在任务栏右下角 <b>^</b> 折叠区里</div>
           </div>
           <div class="st-row">
+            <label class="st-k" for="rollbackVersion">版本回退</label>
+            <div class="st-ctl">
+              <button type="button" class="btn ghost sm" id="btnRollbackVersions">查看历史版本</button>
+              <select id="rollbackVersion" hidden aria-describedby="rollbackHint"></select>
+              <button type="button" class="btn danger sm" id="btnRollback" hidden disabled>回退并重启</button>
+            </div>
+            <div class="st-d" id="rollbackHint" role="status">只更换程序版本，保留本机配置、登录状态和草稿。</div>
+          </div>
+          <div class="st-row">
             <div class="st-k">退出程序</div>
             <div class="st-ctl">
               <button class="btn danger sm" id="btnQuitApp">退出 AutoQuill</button>

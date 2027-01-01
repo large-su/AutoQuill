@@ -2,7 +2,7 @@
 """v8.0 Module A regression tests:
 - DeepSeek-V4 Flash thinking ON (reasoning_effort='low') + empty length-truncation fallback
 - 5-Veto Independent Editor Gate + flattened 110-char Zhihu feed card preview
-- Smart Routing: pass_first_try / surgical_revision / reroll_from_step1 (abstract lesson) / reroll_then_revise
+- Single draft with optional targeted revision
 - Stock AI given-name blocking (incl. *小满) + Stage/Occupation TropeLedger cooldown
 - Daily API Call & RMB Budget Guard + Beijing-time off-peak 50% pricing
 """
@@ -30,17 +30,10 @@ GOOD_STORY = (
     "满堂宾客瞬间哑了声。\n\n"
     + "\n\n".join(
         f"{i}\n\n" + "\n\n".join([LINE] * 35)
-        for i in range(1, 6)
+        for i in range(1, 8)
     )
 )
 REVISED_STORY = GOOD_STORY.replace("旧铜钥匙", "黄铜算盘")
-SPINE_V8 = (
-    "方案A：略\n"
-    "=== 选定故事骨架 ===\n"
-    "【硬锚点排雷表】单一时间锚点：退婚当日午后；辈分清晰零串台。\n"
-    "【读者核心情绪】清醒解气\n"
-    "【前100字引子钩子】退婚当日掏出侯府借据"
-)
 AUX = ("aux-key", "https://review.invalid", "deepseek-v4-flash", {})
 
 
@@ -155,7 +148,7 @@ class V8FiveVetoGateAndSmartRoutingTest(unittest.TestCase):
         enter(patch.multiple(settings, STORY_DIVERSITY_LEDGER_ENABLE=False,
                              RECENT_NAMES_AVOID_ENABLE=False, STORY_QUALITY_GATE_ENABLE=True,
                              STORY_QUALITY_GATE_MODE="polish_and_shadow",
-                             STORY_STUDIO_MAX_POLISH_ROUNDS=1, STORY_API_ALLOW_REROLL=True,
+                             STORY_STUDIO_MAX_POLISH_ROUNDS=1,
                              STORY_API_EXEMPLAR_MODE="off",
                              STORY_QUALITY_V8_ENABLE=True, API_DAILY_BUDGET_GUARD_ENABLE=False))
         enter(patch("llm_client.resolve_kb_llm_config", return_value=AUX))
@@ -170,23 +163,21 @@ class V8FiveVetoGateAndSmartRoutingTest(unittest.TestCase):
         return studio.run_story_studio(title)
 
     def test_v8_pass_first_try_with_comedy_40pt_score_and_flattened_card_review(self):
-        res = self._run(SPINE_V8, GOOD_STORY, v8_gate(9, 8, 8, 7, 8), title="有没有好看的搞笑沙雕文？")
+        res = self._run(GOOD_STORY, v8_gate(9, 8, 8, 7, 8), title="有没有好看的搞笑沙雕文？")
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["disposition"], "PASS")
-        self.assertEqual(res["studio_meta"]["rubric_version"], "v8.0.0-flash-5veto")
+        self.assertEqual(res["studio_meta"]["rubric_version"], "v7.3.0-direct")
         self.assertEqual(res["studio_meta"]["api_action"], "pass_first_try")
         self.assertEqual(res["studio_meta"]["total"], 40)
-        self.assertEqual(self.api.call_count, 3)
-        # Verify Step 1 carries Hard Anchor Table into Step 2 and Review sees flattened card
-        self.assertIn("硬锚点排雷表", self.api.call_args_list[1].args[0])
-        review_prompt = self.api.call_args_list[2].args[0]
+        self.assertEqual(self.api.call_count, 2)
+        self.assertIn("自行决定初始处境", self.api.call_args_list[0].args[0])
+        review_prompt = self.api.call_args_list[1].args[0]
         self.assertIn("模拟知乎信息流折叠卡片", review_prompt)
         self.assertIn("退婚那天，未婚夫当众把聘书摔进炭盆。", review_prompt)
         self.web.assert_not_called()
 
     def test_v8_localized_defect_triggers_surgical_revision_not_reroll(self):
         res = self._run(
-            SPINE_V8,
             GOOD_STORY,
             v8_gate(9, 8, 5, 8, 8, hard_defects=["三婶称谓笔误"], directives=["统一三婶称谓"]),
             REVISED_STORY,
@@ -194,34 +185,29 @@ class V8FiveVetoGateAndSmartRoutingTest(unittest.TestCase):
         )
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["story"], REVISED_STORY)
-        self.assertEqual(res["studio_meta"]["api_action"], "surgical_revision")
+        self.assertEqual(res["studio_meta"]["api_action"], "polish")
         self.assertTrue(res["studio_meta"]["polished"])
-        self.assertEqual(self.api.call_count, 5)
+        self.assertEqual(self.api.call_count, 4)
 
-    def test_v8_broken_foundation_triggers_step1_reroll_with_abstract_lesson_only(self):
+    def test_v8_quality_defects_get_one_targeted_revision(self):
         res = self._run(
-            SPINE_V8,
             GOOD_STORY,
             v8_gate(8, 5, 4, 6, 7, hard_defects=["小祖宗微信备注逻辑自相矛盾", "时间线穿帮"]),
-            SPINE_V8,
             REVISED_STORY,
             v8_gate(9, 9, 8, 8, 8),
         )
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["story"], REVISED_STORY)
-        self.assertEqual(res["studio_meta"]["api_action"], "reroll_from_step1")
-        self.assertEqual(self.api.call_count, 6)
-        reroll_arch_prompt = self.api.call_args_list[3].args[0]
-        self.assertIn("上轮退稿抽象教训", reroll_arch_prompt)
-        # Never leak the rejected gimmick ("小祖宗") into the Step 1 reroll prompt!
-        self.assertNotIn("小祖宗", reroll_arch_prompt)
+        self.assertEqual(res["studio_meta"]["api_action"], "polish")
+        self.assertEqual(self.api.call_count, 4)
+        revision = self.api.call_args_list[2].args[0]
+        self.assertIn("时间线穿帮", revision)
+        self.assertIn(GOOD_STORY, revision)
 
     def test_v8_failed_gate_strictly_holds_and_never_publishes(self):
         res = self._run(
-            SPINE_V8,
             GOOD_STORY,
             v8_gate(8, 5, 4, 6, 7, hard_defects=["硬逻辑穿帮A", "硬逻辑穿帮B"]),
-            SPINE_V8,
             REVISED_STORY,
             v8_gate(7, 6, 5, 6, 7, hard_defects=["依然穿帮"]),
         )
@@ -316,18 +302,14 @@ class AuditP0P1HardeningTest(unittest.TestCase):
             enter(patch.multiple(settings, STORY_DIVERSITY_LEDGER_ENABLE=False,
                                  RECENT_NAMES_AVOID_ENABLE=False, STORY_QUALITY_GATE_ENABLE=True,
                                  STORY_QUALITY_GATE_MODE="polish_and_shadow",
-                                 STORY_STUDIO_MAX_POLISH_ROUNDS=1, STORY_API_ALLOW_REROLL=True,
+                                 STORY_STUDIO_MAX_POLISH_ROUNDS=1,
                                  STORY_API_EXEMPLAR_MODE="off",
                                  STORY_QUALITY_V8_ENABLE=True, API_DAILY_BUDGET_GUARD_ENABLE=False))
             enter(patch("llm_client.resolve_kb_llm_config", return_value=AUX))
             api_mock = enter(patch("llm_client.call_llm_non_streaming"))
-            # 1) Draft fails v8 (broken foundation) -> Reroll passes 41pt with 1 soft issue -> Rev2 review fails!
+            # A revision without a valid review must not displace an accepted first draft.
             soft_story = "我叫季小满。\n\n" + GOOD_STORY
             api_mock.side_effect = [
-                (SPINE_V8, 0.1, None),
-                (GOOD_STORY, 0.1, None),
-                (v8_gate(8, 5, 4, 6, 7, hard_defects=["硬伤A", "硬伤B"]), 0.1, None),
-                (SPINE_V8, 0.1, None),
                 (soft_story, 0.1, None),
                 (v8_gate(9, 8, 8, 8, 8), 0.1, None),  # 41pt PASS!
                 (REVISED_STORY, 0.1, None),

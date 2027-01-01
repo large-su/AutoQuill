@@ -19,7 +19,7 @@ from workflows.workflow_generation import GenerationMixin
 
 LINE = "我把账本甩在他脸上，顺手把门反锁，他脸上的假笑当场裂开。"
 STORY = "结婚三周年当晚，我往丈夫手机发了张陌生男人的腹肌照。\n\n" + "\n\n".join(
-    f"{i}\n\n" + "\n\n".join([LINE] * 32) for i in range(1, 6)
+    f"{i}\n\n" + "\n\n".join([LINE] * 48) for i in range(1, 6)
 )
 SPINE = (
     "=== 选定故事骨架 ===\n"
@@ -91,11 +91,12 @@ class WebModeZeroApiIsolationTest(unittest.TestCase):
 
             result = studio.run_story_studio("有没有让人拍案叫绝的反转故事？")
 
-        self.assertTrue(result["ok"])
+        self.assertTrue(result["ok"], result["failure_reason"])
+        self.assertEqual(result["disposition"], "PASS")
         self.assertEqual(result["model_chain"]["channel"], "web")
-        self.assertEqual(result["studio_meta"]["web_sends"], 2)
-        self.assertEqual(result["studio_meta"]["rubric_version"], "v7.1.0-soul-engine-2")
-        self.assertEqual(result["studio_meta"]["execution_mode"], "web_soul_form_two_step")
+        self.assertEqual(result["studio_meta"]["web_sends"], 1)
+        self.assertEqual(result["studio_meta"]["rubric_version"], "v7.3.0-direct")
+        self.assertEqual(result["studio_meta"]["execution_mode"], "web_direct")
         self.assertTrue(result["studio_meta"]["local_verified"])
         iso.assert_not_called()
         api_non_stream.assert_not_called()
@@ -223,20 +224,12 @@ class RandomizedPairIntervalTest(unittest.TestCase):
 
 class YanxuanCraftAndVoiceSanitizerTest(unittest.TestCase):
     def test_studio_prompts_embody_yanxuan_drama_and_kill_ai_bloat(self):
-        arch = studio.build_architect_prompt("有没有让人解气的打脸爽文？")
-        self.assertIn("连环局势翻转", arch)
-        self.assertIn("快进日常", arch)
-        self.assertIn("不强行改成生活流", arch)
-        self.assertNotIn("高潮与生活烟火余味", arch)
+        draft = studio.build_story_messages("有没有让人解气的打脸爽文？", [SPINE])[-1]["content"]
+        self.assertIn("人物的言行自己作判断", studio.build_story_messages("题", [SPINE])[0]["content"])
+        self.assertIn("选择的后果推动后面的故事", draft)
+        self.assertIn("默认锁定第一人称", draft)
 
-        draft = studio.build_draft_prompt("有没有让人解气的打脸爽文？", SPINE)
-        self.assertIn("严杀 AI 味与无效细节注水", draft)
-        self.assertIn("手在抖", draft)
-        self.assertIn("机械碎句水文", draft)
-        self.assertIn("痛快收束与余味", draft)
-        self.assertIn("第一人称", draft)
-
-        draft_third = studio.build_draft_prompt("请用第三人称写一个宫斗反转故事", SPINE)
+        draft_third = studio.build_story_messages("请用第三人称写一个宫斗反转故事", [SPINE])[-1]["content"]
         self.assertIn("按题目采用第三人称", draft_third)
 
         rev = studio.build_review_prompt("题目", STORY)
@@ -245,8 +238,8 @@ class YanxuanCraftAndVoiceSanitizerTest(unittest.TestCase):
 
         pol = studio.build_polish_prompt("题目", STORY, [])
         self.assertNotIn("生活温度", pol)
-        self.assertIn("局部修订", pol)
-        self.assertIn("编号小节", pol)
+        self.assertIn("定向修订", pol)
+        self.assertIn("完整故事正文", pol)
 
     def test_legacy_mechanical_author_profile_is_sanitized_without_losing_craft(self):
         legacy_profile = {
@@ -287,10 +280,9 @@ class YanxuanCraftAndVoiceSanitizerTest(unittest.TestCase):
             self.assertIn("主舞台与人物身份", prompt)
 
     def test_parse_spine_accepts_both_v64_and_legacy_fields(self):
-        parsed = studio.parse_spine_markdown(SPINE)
-        self.assertEqual(parsed["读者核心情绪"], "狠爽反杀")
-        self.assertIn("3节当众揭穿", parsed["分节局势翻转（3到4次反转）"])
-        self.assertEqual(parsed["痛快收束与余味"], "签字净身出户")
+        messages = studio.build_story_messages("题目", [SPINE])
+        self.assertIn(SPINE, messages[1]["content"])
+        self.assertIn("完整故事正文", messages[-1]["content"])
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""v7.1.0 Soul Engine 2.1 回归测试：题目硬承诺锁死、五件套蓝图、防撞微调、遗像戏谑拦截与重生防漏检。"""
+"""Title promises, author choices and theme checks."""
 
 from pathlib import Path
 import tempfile
@@ -11,68 +11,26 @@ from core import detectors, story_studio as studio
 from tests.test_v69_shortbeat_and_nonregression import _make_v69_clean_story
 
 
-class SoulEngineV21RoutingAndPromisesTest(unittest.TestCase):
-    def test_real_dec29_problem_titles_route_accurately_and_lock_promises(self):
-        # 1. 此前漏路由成护工家庭剧的「甜哭」题
-        p_cry = studio.build_web_soul_step1_prompt("有没有能把你甜哭的短篇小说?")
-        self.assertIn("赛道：荷尔蒙拉满·双向偏爱高甜", p_cry)
-        self.assertIn("【硬承诺·能把人甜哭】", p_cry)
-        self.assertIn("纯甜/甜宠", studio._genre_craft_cue("有没有能把你甜哭的短篇小说?"))
-        # 严防甜宠重复撞「偷练台词」微桥段
-        self.assertNotIn("偷练哄老婆话术", p_cry)
+class TitleDrivenWritingTest(unittest.TestCase):
+    def test_same_request_for_every_genre_and_reference_count(self):
+        for title in ("有没有好看的联姻甜宠小说，无虐？", "古代女子在什么情况下会幡然醒悟？",
+                      "能讲一个细思极恐的悬疑故事吗？", "有没有沙雕搞笑文？", "有没有追妻火葬场的重生文？"):
+            for refs in ([], ["甲"], ["甲", "乙"]):
+                messages = studio.build_story_messages(title, refs)
+                self.assertEqual([m["role"] for m in messages], ["system"] + ["user"] * (1+len(refs)))
+                task = messages[-1]["content"]
+                self.assertIn(title, task)
+                self.assertIn("自行决定初始处境", task)
+                self.assertNotIn("五件套", task)
+                self.assertNotIn("两案速比", task)
+                self.assertEqual("原作者" in task, bool(refs))
 
-        # 2. 双豪门联姻全程无虐
-        p_marry = studio.build_web_soul_step1_prompt("有没有全程无虐，双豪门联姻的甜宠小说推荐？")
-        self.assertIn("【硬承诺·双豪门联姻甜宠】", p_marry)
-        self.assertIn("【硬承诺·全程无虐】", p_marry)
-        self.assertIn("严禁用「清单、条款、合同、账本、章程」当核心道具", p_marry)
-
-        # 3. 病娇/强制爱走 2026 反套路高浓病娇赛道
-        p_yan = studio.build_web_soul_step1_prompt("有没有病娇，强制爱这种类型的文？")
-        self.assertIn("赛道：2026 反套路高浓病娇/强制爱", p_yan)
-        self.assertIn("【硬承诺·真病娇/强制爱的高浓张力】", p_yan)
-        self.assertIn("2026 反套路病娇/强制爱", studio._genre_craft_cue("有没有病娇，强制爱这种类型的文？"))
-
-        # 4. 超甜重生文锁死重生 + 高甜
-        p_rebirth = studio.build_web_soul_step1_prompt("超级超级甜的重生文有没有？")
-        self.assertIn("赛道：荷尔蒙拉满·双向偏爱高甜", p_rebirth)
-        self.assertIn("【硬承诺·重生】", p_rebirth)
-
-        # 5. 爆笑沙雕禁谈判桌与破坏文物胡闹
-        p_com = studio.build_web_soul_step1_prompt("有没有爆笑沙雕文推荐？")
-        self.assertIn("赛道：真爆笑·清奇脑回路与连环乌龙喜剧", p_com)
-        self.assertIn("给文物装轮子", p_com)
-        self.assertIn("茶馆相亲掏小本子", p_com)
-
-        # 6. 古言爽文防撞装病替嫁（零粉红大象）与续弦称谓常识
-        p_anc = studio.build_web_soul_step1_prompt("有没有很吸引人的古言爽文？")
-        self.assertIn("赛道：大格局清醒古言爽文", p_anc)
-        self.assertIn("严禁装病替嫁旧桥段", p_anc)
-        self.assertIn("续弦即原配已逝", p_anc)
-        self.assertNotIn("冲喜", p_anc)
-
-    def test_step1_and_step2_embed_five_piece_blueprint_and_ai_filler_blacklist(self):
-        p1 = studio.build_web_soul_step1_prompt("有没有全程无虐，双豪门联姻的甜宠小说推荐？")
-        for needle in (
-            "【两案速比】",
-            "【终选五件套灵魂蓝图】",
-            "【有体温的核心道具/判词 180° 翻转】",
-            "【零内耗主角 + 反差软肋 + 精准对照组】",
-            "【三大必写高能名场面 + 截屏金句】",
-            "【第 5 节道具闭环余震】",
-        ):
-            self.assertIn(needle, p1, needle)
-
-        p2 = studio.build_web_form_step2_prompt("有没有全程无虐，双豪门联姻的甜宠小说推荐？")
-        for needle in (
-            "我心里咯噔一下",
-            "我脑子里嗡了一下",
-            "他沉默三秒",
-            "单段不超过 36 字",
-            "24%–38%",
-            "180° 含义翻转闭环",
-        ):
-            self.assertIn(needle, p2, needle)
+    def test_required_first_line_and_pov_survive_draft_and_revision(self):
+        title = "以「我死了……」开头，用第三人称写一个悬疑故事"
+        for prompt in (studio.build_story_messages(title)[-1]["content"],
+                       studio.build_polish_prompt(title, "原稿", ["改称谓"])):
+            self.assertIn("首句必须原样以「我死了……」起笔", prompt)
+            self.assertIn("按题目采用第三人称", prompt)
 
 
 class DetectorAndTropeGuardrailsV710Test(unittest.TestCase):

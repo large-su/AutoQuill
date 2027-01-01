@@ -19,12 +19,12 @@ CLEAN_STORY = (
     "半夜醒来，我摸黑去抓老公的手机，却在床脚摸到一张写着陌生名字的旧船票。\n\n"
     "他背对着我翻了个身，沙哑地问：「怎么还不睡？」\n\n"
     "我把旧船票塞回被窝，强忍着笑意说：「没事，找拖鞋呢。」\n\n"
-    + "\n\n".join(f"{i}\n\n" + "\n\n".join([CLEAN_LINE] * 26) for i in range(1, 6))
+    + "\n\n".join(f"{i}\n\n" + "\n\n".join([CLEAN_LINE] * 44) for i in range(1, 6))
 )
 NUMERIC_OPENING_STORY = (
     "作为第七号陪审员，我看着眼前十一张写着有罪的纸条，会议室里十一双眼睛齐刷刷盯着我。"
     "凑够八票之前，我翻开第三十七页笔录，指着上午十点二十和下午两点四十相差四个小时的破绽。\n\n"
-    + "\n\n".join(f"{i}\n\n" + "\n\n".join([CLEAN_LINE] * 26) for i in range(1, 6))
+    + "\n\n".join(f"{i}\n\n" + "\n\n".join([CLEAN_LINE] * 44) for i in range(1, 6))
 )
 SPINE_V65 = (
     "=== 选定故事骨架 ===\n"
@@ -114,7 +114,6 @@ class PureWebFiveSendLoopAndHygieneTest(unittest.TestCase):
         # v6.10.0 Soul+Form 两步法默认预算：单篇网页发送硬上限 3（Step 1 逼神 + Step 2 保形 + 最多 1 次同会话兜底修订）
         self.assertEqual(settings.STORY_STUDIO_MAX_WEB_SENDS, 3)
         self.assertEqual(settings.WEB_STORY_MAX_SENDS, 3)
-        self.assertTrue(settings.WEB_STORY_SOUL_TWO_STEP_ENABLE)
         self.assertFalse(settings.STORY_STUDIO_HYBRID_API_AUX)
         self.assertFalse(settings.WEB_FAILOVER_TO_API)
 
@@ -138,7 +137,6 @@ class PureWebFiveSendLoopAndHygieneTest(unittest.TestCase):
                 STORY_STUDIO_MAX_POLISH_ROUNDS=1,
                 STORY_STUDIO_MAX_WEB_SENDS=3,
                 WEB_STORY_MAX_SENDS=3,
-                WEB_STORY_SOUL_TWO_STEP_ENABLE=True,
             ))
             api_mock = enter(patch("llm_client.call_llm_non_streaming",
                                    side_effect=AssertionError("纯网页模式绝不能调用 API")))
@@ -146,25 +144,24 @@ class PureWebFiveSendLoopAndHygieneTest(unittest.TestCase):
             writer = web_mock.return_value
             writer.provider_name = "Yuanbao"
             writer.observed_model_selection = {"model": "DeepSeek"}
-            writer.generate.side_effect = ["【主编终选】方案B，高烈度切入。", NUMERIC_OPENING_STORY, CLEAN_STORY]
+            writer.generate.side_effect = [NUMERIC_OPENING_STORY, CLEAN_STORY]
             iso = enter(patch("web_drivers.generate_isolated",
                               side_effect=AssertionError("轻量化单会话模式不开第二审稿页")))
 
             result = studio.run_story_studio("有没有高反转又拍案叫绝的悬疑故事？")
 
-        self.assertTrue(result["ok"])
+        self.assertTrue(result["ok"], result["failure_reason"])
         self.assertEqual(result["story"], CLEAN_STORY)
-        self.assertTrue(result["studio_meta"]["polished"])
+        self.assertEqual(result["disposition"], "PASS")
         self.assertTrue(result["studio_meta"]["local_verified"])
-        self.assertEqual(result["studio_meta"]["web_sends"], 3)
-        self.assertEqual(result["studio_meta"]["execution_mode"], "web_soul_form_two_step")
-        self.assertEqual(result["studio_meta"]["rubric_version"], "v7.1.0-soul-engine-2")
+        self.assertEqual(result["studio_meta"]["web_sends"], 2)
+        self.assertEqual(result["studio_meta"]["execution_mode"], "web_direct")
+        self.assertEqual(result["studio_meta"]["rubric_version"], "v7.3.0-direct")
         self.assertEqual([c.kwargs["reuse_session"] for c in writer.generate.call_args_list],
-                         [False, True, True])
+                         [False, True])
         iso.assert_not_called()
         api_mock.assert_not_called()
-        # 确认第 3 次同会话精修提示收到了文学去量化整改反馈
-        polish_prompt = writer.generate.call_args_list[2].args[0]
+        polish_prompt = writer.generate.call_args_list[1].args[0]
         self.assertIn("文学去量化整改", polish_prompt)
         self.assertIn("第七号", polish_prompt)
 
@@ -198,17 +195,9 @@ class PureWebFiveSendLoopAndHygieneTest(unittest.TestCase):
             self.assertNotIn(bad, voice)
 
     def test_v65_prompts_ban_audit_cliches_and_numeric_openings(self):
-        arch = studio.build_architect_prompt("有哪些诡异邪性的民间灵异故事？")
-        self.assertIn("前100字引子钩子", arch)
-        self.assertIn("文学去量化", arch)
-        self.assertIn("伪造签字", arch)
-        self.assertIn("拍在桌上", arch)
-
-        draft = studio.build_draft_prompt("有哪些诡异邪性的民间灵异故事？", SPINE_V65)
-        self.assertIn("文学去量化红线", draft)
-        self.assertIn("十一双眼睛", draft)
-        self.assertIn("题材底色与趣味点", draft)
-        self.assertIn("前100字引子钩子", draft)
+        draft = studio.build_story_messages("有哪些诡异邪性的民间灵异故事？", [SPINE_V65])[-1]["content"]
+        self.assertIn("开头避免堆砌数字", draft)
+        self.assertIn("完整故事正文", draft)
 
         rev = studio.build_review_prompt("题", CLEAN_STORY)
         self.assertIn("伪造签名", rev)

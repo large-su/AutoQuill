@@ -808,7 +808,7 @@ class AutoInstallDownloadTest(unittest.TestCase):
 
     def _plan(self):
         return SimpleNamespace(
-            version="9.9.9", current="9.9.8", error="",
+            version="9.9.9", current="9.9.8", operation="update", error="",
             installer_url="http://example/setup.exe", installer_size=3,
             dest=str(self.tmp / "setup.exe"), sha256="", sha_sources=(),
             release_info={}, notes="", page_url="")

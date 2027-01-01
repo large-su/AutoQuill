@@ -22,6 +22,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter
+from pydantic import BaseModel, StrictBool
 
 from core import update_stage as stage
 from core import updater
@@ -57,6 +58,25 @@ def _current_release():
     return got
 
 
+class _ReleaseUnavailable(RuntimeError):
+    """发布接口暂不可用。明确撤下的版本及不完整的发布信息不能走内置目录。"""
+
+
+def _github_releases(suffix, timeout=10):
+    import requests
+    try:
+        response = requests.get(
+            "https://api.github.com/repos/%s/releases%s" % (updater.REPO, suffix),
+            timeout=timeout, headers={"User-Agent": "AutoQuill",
+                                      "Accept": "application/vnd.github+json"})
+        if response.status_code in (403, 429) or response.status_code >= 500:
+            raise _ReleaseUnavailable("GitHub 版本查询暂不可用，请稍后重试")
+        response.raise_for_status()
+        return response.json()
+    except (requests.Timeout, requests.ConnectionError, requests.exceptions.JSONDecodeError) as exc:
+        raise _ReleaseUnavailable("暂时无法读取 GitHub 发布信息") from exc
+
+
 def _fetch_release_payload(timeout=10):
     """直接取最新 release 的**完整 JSON**（资产、digest、更新说明都在里面）。
 
@@ -66,14 +86,7 @@ def _fetch_release_payload(timeout=10):
     资产名由 build_release.py 固定生成）。
     """
     try:
-        import requests
-        r = requests.get(
-            "https://api.github.com/repos/%s/releases/latest" % updater.REPO,
-            timeout=timeout,
-            headers={"User-Agent": "AutoQuill",
-                     "Accept": "application/vnd.github+json"})
-        r.raise_for_status()
-        return r.json()
+        return _github_releases("/latest", timeout)
     except Exception as exc:                # noqa: BLE001
         log.warning("更新：取 release 详情失败（退回按命名规则拼直链）：%s", exc)
         return None
@@ -82,13 +95,16 @@ def _fetch_release_payload(timeout=10):
 def _download_worker(plan, auto_install=False):
     """下载并校验；用户已确认完整升级时，后台接续安装与重启。"""
     try:
-        stage.update(stage=stage.STAGE_DOWNLOADING, version=plan.version,
+        # 新操作从空白状态开始，不能继承上次安装的宿主 PID、版本或校验值。
+        state = dict(stage=stage.STAGE_DOWNLOADING, version=plan.version,
                      current=plan.current, installer=plan.dest,
                      size=plan.installer_size, bytes=0, error="",
                      sha_sources=list(plan.sha_sources), notes=plan.notes,
                      page_url=plan.page_url,
                      install_dir=updater.resolve_install_dir() or "",
-                     auto_install=bool(auto_install), operation="update")
+                     auto_install=bool(auto_install), operation=plan.operation)
+        if not stage.save(state):
+            raise RuntimeError("无法保存下载状态，请检查磁盘空间和权限")
 
         def on_progress(read, total):
             with _dl_lock:
@@ -123,15 +139,18 @@ def _download_worker(plan, auto_install=False):
                 pass
             raise RuntimeError(checked.get("error") or "校验失败")
 
-        stage.update(stage=stage.STAGE_STAGED, sha256=checked["sha256"],
+        state.update(stage=stage.STAGE_STAGED, sha256=checked["sha256"],
                      sha_sources=sources, error="",
                      size=plan.installer_size or got.get("bytes") or 0,
                      bytes=got.get("bytes") or 0)
+        if not stage.save(state):
+            raise RuntimeError("无法保存校验结果，已取消安装")
         log.info("更新：%s 已下载并通过校验", plan.version)
         if auto_install:
-            with _dl_lock:
-                _dl["running"] = False
-            applied = api_update_apply()
+            if plan.operation == "rollback":
+                applied = _apply_staged(rollback_version=plan.version)
+            else:
+                applied = api_update_apply()
             if not applied.get("ok"):
                 raise RuntimeError(applied.get("message") or "无法开始自动安装")
     except Exception as exc:                # noqa: BLE001
@@ -170,18 +189,27 @@ def api_update_status():
     * 若上次停在 applying（换装没走完就重启了），这里会判成失败并给出原因——
       不能让用户"点了更新却什么都没发生"（2026-09-29 事故后加的交代）。
     """
-    state = stage.load()
     from core.version import VERSION
     install_dir = updater.current_install_dir()
+    with _dl_lock:
+        state = stage.load()
+        # 回退确认只适用于本次下载。重启后不能接着安装，也不能让按钮一直停在下载中。
+        if (state["operation"] == "rollback" and not _dl["running"]
+                and state["stage"] in (stage.STAGE_DOWNLOADING, stage.STAGE_STAGED)
+                and state["version"] != VERSION and install_dir and state["install_dir"]
+                and Path(state["install_dir"]).resolve() == Path(install_dir).resolve()):
+            state = stage.mark_failed("上次回退中断，请重新选择历史版本并确认回退")
     host_alive = _process_alive(state.get("host_pid"))
     # A manual bootstrap can finish an old broken update. Verify the running
     # installed copy before reporting an obsolete failure from the old updater.
     if (install_dir and state.get("install_dir")
             and Path(install_dir).resolve() == Path(state["install_dir"]).resolve()
-            and not host_alive and state.get("operation") == "update"
+            and not host_alive
             and state.get("stage") in (stage.STAGE_STAGED, stage.STAGE_APPLYING, stage.STAGE_FAILED)
             and state.get("version")
-            and (state["version"] == VERSION or updater.is_newer(VERSION, state["version"]))):
+            and ((state.get("operation") == "update"
+                  and (state["version"] == VERSION or updater.is_newer(VERSION, state["version"])))
+                 or (state.get("operation") == "rollback" and state["version"] == VERSION))):
         state = stage.update(stage=stage.STAGE_DONE, phase="verified_existing",
                              installed_version=VERSION, error="")
     from datetime import datetime
@@ -209,16 +237,70 @@ def api_update_status():
     return info
 
 
-@router.post("/api/update/download")
-def api_update_download(auto_install: bool = False):
-    """下载最新版；auto_install 表示用户已确认下载、安装和重启。"""
-    if auto_install and not updater.resolve_install_dir():
-        return {"ok": False, "message": "当前运行方式不支持自动安装，请从发布页下载安装包"}
+@router.get("/api/update/rollback/versions")
+def api_rollback_versions():
+    """仅在用户主动查看时请求历史版本，不参与启动检查。"""
+    from core.version import VERSION
+    if not updater.current_install_dir():
+        return {"ok": False, "message": "版本回退仅支持 Windows 安装版"}
+    try:
+        versions = updater.rollback_versions(_github_releases("?per_page=100"), VERSION)
+    except _ReleaseUnavailable as exc:
+        versions = updater.catalog_versions(VERSION)
+        if not versions:
+            return {"ok": False, "message": str(exc)}
+        return {"ok": True, "current": VERSION, "versions": versions, "source": "catalog"}
+    except Exception as exc:
+        return {"ok": False, "message": "无法获取历史版本：" + _friendly(exc)}
+    return {"ok": True, "current": VERSION, "versions": versions, "source": "github"}
+
+
+class RollbackRequest(BaseModel):
+    version: str
+    confirmed: StrictBool = False
+
+
+def _download_conflict():
     if _apply_lock.locked() or stage.load().get("stage") == stage.STAGE_APPLYING:
         return {"ok": False, "message": "正在安装或重启，请等待完成"}
     with _dl_lock:
         if _dl["running"]:
             return {"ok": False, "message": "正在下载中，请稍候"}
+
+
+@router.post("/api/update/rollback")
+def api_rollback(request: RollbackRequest):
+    """只接受用户确认的精确版本，发布接口限流时只允许使用内置的已核验安装包。"""
+    from core.version import VERSION
+    if not request.confirmed:
+        return {"ok": False, "message": "请先确认回退版本并重启"}
+    if not updater.current_install_dir():
+        return {"ok": False, "message": "版本回退仅支持 Windows 安装版"}
+    if not updater.is_rollback_target(request.version, VERSION):
+        return {"ok": False, "message": "请选择可回退的历史正式版"}
+    if conflict := _download_conflict():
+        return conflict
+    try:
+        try:
+            payload = _github_releases("/tags/v" + request.version)
+        except _ReleaseUnavailable:
+            plan = updater.build_catalog_rollback_plan(request.version, VERSION)
+        else:
+            plan = updater.build_plan(payload, VERSION, rollback_version=request.version)
+    except Exception as exc:
+        return {"ok": False, "message": "无法核对所选版本：" + _friendly(exc)}
+    if plan.error:
+        return {"ok": False, "message": "已取消回退：" + plan.error}
+    return _start_download(plan, auto_install=True)
+
+
+@router.post("/api/update/download")
+def api_update_download(auto_install: bool = False):
+    """下载最新版；auto_install 表示用户已确认下载、安装和重启。"""
+    if auto_install and not updater.resolve_install_dir():
+        return {"ok": False, "message": "当前运行方式不支持自动安装，请从发布页下载安装包"}
+    if conflict := _download_conflict():
+        return conflict
     checked = _current_release()
     if checked.get("error"):
         return {"ok": False, "message": checked["error"]}
@@ -229,23 +311,42 @@ def api_update_download(auto_install: bool = False):
     # 优先用完整 release JSON（含资产直链/digest/更新说明）；取不到再按
     # 命名规则拼直链（资产名由 build_release.py 固定生成，确定性很强）
     payload = _fetch_release_payload() or _release_payload_for(checked["latest"])
-    plan = updater.build_plan(payload, checked.get("current") or "")
+    from core.version import VERSION
+    plan = updater.build_plan(payload, VERSION)
     if not plan.version:
         return {"ok": False, "message": "解析发布信息失败"}
     if plan.error:
         # 拿不到校验和：明确拒绝（宁可不更新，也不装来路不明的东西）
         return {"ok": False, "message": "已取消更新：%s" % plan.error}
-    plan.release_info = updater.parse_release(payload)
+    if plan.version != checked["latest"] or not updater.is_newer(plan.version, VERSION):
+        return {"ok": False, "message": "发布版本与检查结果不符，请重新检查更新"}
     plan.notes = plan.notes or checked.get("notes") or ""
     plan.page_url = plan.page_url or checked.get("url") or ""
 
-    with _dl_lock:
-        if _dl["running"]:
-            return {"ok": False, "message": "正在下载中，请稍候"}
-        stage.clear_download_artifacts(keep_installer=True)
-        _dl.update(running=True, bytes=0, total=plan.installer_size,
-                   error="", version=plan.version)
-    threading.Thread(target=_download_worker, args=(plan, bool(auto_install)), daemon=True).start()
+    return _start_download(plan, auto_install)
+
+
+def _start_download(plan, auto_install):
+    # 查询 GitHub 期间可能已开始另一次安装或重启，启动线程前再次互斥检查。
+    if not _apply_lock.acquire(blocking=False):
+        return {"ok": False, "message": "正在安装或重启，请等待完成"}
+    try:
+        if stage.load().get("stage") == stage.STAGE_APPLYING:
+            return {"ok": False, "message": "正在安装或重启，请等待完成"}
+        with _dl_lock:
+            if _dl["running"]:
+                return {"ok": False, "message": "正在下载中，请稍候"}
+            stage.clear_download_artifacts(keep_installer=True)
+            _dl.update(running=True, bytes=0, total=plan.installer_size,
+                       error="", version=plan.version)
+    finally:
+        _apply_lock.release()
+    try:
+        threading.Thread(target=_download_worker, args=(plan, bool(auto_install)), daemon=True).start()
+    except RuntimeError as exc:
+        with _dl_lock:
+            _dl["running"] = False
+        return {"ok": False, "message": "无法启动下载：" + _friendly(exc)}
     return {"ok": True, "version": plan.version,
             "size": plan.installer_size,
             "message": "开始下载 %s（%.1f MB）" % (plan.version,
@@ -254,6 +355,10 @@ def api_update_download(auto_install: bool = False):
 
 @router.post("/api/update/apply")
 def api_update_apply(dry_run: bool = False):
+    return _apply_staged(dry_run=dry_run)
+
+
+def _apply_staged(dry_run=False, *, rollback_version=None):
     """拉起隐藏的换装宿主，并**真正请求本程序退出**，由宿主装完重启。
 
     ★ 这一步绝不访问网络：安装所需的一切（安装包路径、校验和、安装目录）在
@@ -269,7 +374,7 @@ def api_update_apply(dry_run: bool = False):
         if not _apply_lock.acquire(blocking=False):
             return {"ok": False, "message": "正在准备更新，请稍候"}
         try:
-            return _apply_impl(dry_run=dry_run)
+            return _apply_impl(dry_run=dry_run, rollback_version=rollback_version)
         finally:
             _apply_lock.release()
     except Exception as exc:                # noqa: BLE001
@@ -280,10 +385,22 @@ def api_update_apply(dry_run: bool = False):
                            % exc}
 
 
-def _apply_impl(dry_run=False):
+def _apply_impl(dry_run=False, *, rollback_version=None):
+    from core.version import VERSION
     state = stage.load()
+    with _dl_lock:
+        if _dl["running"] and _dl["version"] != state["version"]:
+            return {"ok": False, "message": "正在下载其他版本，请稍候"}
     if state.get("stage") != stage.STAGE_STAGED:
         return {"ok": False, "message": "还没有可安装的版本（先下载并通过校验）"}
+    if rollback_version is not None:
+        if (state["operation"] != "rollback" or not state["auto_install"]
+                or state["version"] != rollback_version or state["current"] != VERSION
+                or not updater.is_rollback_target(rollback_version, VERSION)
+                or not updater.current_install_dir()):
+            return {"ok": False, "message": "回退目标与已确认版本不符，请重新选择"}
+    elif state["operation"] != "update" or not updater.is_newer(state["version"], VERSION):
+        return {"ok": False, "message": "普通更新只安装新版本，请重新检查更新"}
     installer = Path(state.get("installer") or "")
     if not installer.exists():
         stage.mark_failed("安装包不见了：%s" % installer)
@@ -309,7 +426,7 @@ def _apply_impl(dry_run=False):
         runtime_url="http://127.0.0.1:%d/api/update/status" % WEB_PORT)
     # Persist before spawning: the worker may finish a dry run before this API returns.
     state.update(stage=stage.STAGE_APPLYING, error="", host_pid=0,
-                 attempt_id=uuid.uuid4().hex, phase="starting", operation="update")
+                 attempt_id=uuid.uuid4().hex, phase="starting")
     if not stage.save(state):
         return {"ok": False, "message": "无法保存更新状态，程序保持运行，请检查磁盘空间和权限"}
     ok, detail = _spawn_detached_host(cmd, stage.log_file(), dry_run=dry_run)
@@ -482,6 +599,9 @@ def _restart_impl():
     """只重启（更新完但没自动起来时的兜底，或用户手动要求重启）。"""
     if not getattr(sys, "frozen", False):
         return {"ok": False, "message": "源码态不支持自动重启"}
+    with _dl_lock:
+        if _dl["running"]:
+            return {"ok": False, "message": "正在下载，请等待完成"}
     exe = Path(sys.executable)
     try:
         from core.version import VERSION
@@ -513,11 +633,13 @@ def _restart_impl():
 @router.post("/api/update/cleanup")
 def api_update_cleanup():
     """手动清理暂存的安装包（用户改主意不更新了）。"""
-    state = stage.load()
-    if state.get("stage") in (stage.STAGE_APPLYING, stage.STAGE_DOWNLOADING):
-        return {"ok": False, "message": "正在更新，请等待完成"}
-    removed = stage.clear_download_artifacts(keep_installer=False)
-    if state.get("stage") in (stage.STAGE_STAGED, stage.STAGE_FAILED):
-        stage.update(stage=stage.STAGE_IDLE, error="", bytes=0)
+    with _dl_lock:
+        state = stage.load()
+        if (_dl["running"] or _apply_lock.locked()
+                or state.get("stage") in (stage.STAGE_APPLYING, stage.STAGE_DOWNLOADING)):
+            return {"ok": False, "message": "正在更新，请等待完成"}
+        removed = stage.clear_download_artifacts(keep_installer=False)
+        if state.get("stage") in (stage.STAGE_STAGED, stage.STAGE_FAILED):
+            stage.update(stage=stage.STAGE_IDLE, error="", bytes=0)
     return {"ok": True, "removed": removed,
             "message": "已清理 %d 个文件" % len(removed)}

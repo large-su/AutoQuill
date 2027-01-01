@@ -42,7 +42,7 @@ _KEYS = (
     'STORY_STUDIO_MAX_POLISH_ROUNDS',
     'STORY_STUDIO_DEADLINE_SECONDS',
     'STORY_STUDIO_MAX_WEB_SENDS',
-    'WEB_STORY_SOUL_TWO_STEP_ENABLE',
+    'STORY_API_EXEMPLAR_MODE',
     'STORY_QUALITY_GATE_ENABLE',
     'STORY_QUALITY_GATE_MODE',
     'STORY_QUALITY_MIN_TOTAL',
@@ -270,14 +270,14 @@ def _compact_studio_meta(meta):
     if not isinstance(meta, dict):
         return None
     out = {}
-    for key in ("rubric_version", "gate_mode", "exemplar_source", "api_action"):
+    for key in ("rubric_version", "gate_mode", "exemplar_source", "api_action", "execution_mode"):
         value = meta.get(key)
         if isinstance(value, str) and value:
             out[key] = value[:80]
     for key in ("polished", "review_available", "would_hold_strict"):
         if isinstance(meta.get(key), bool):
             out[key] = meta[key]
-    for key in ("web_sends",):
+    for key in ("web_sends", "reference_count"):
         value = meta.get(key)
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             out[key] = value

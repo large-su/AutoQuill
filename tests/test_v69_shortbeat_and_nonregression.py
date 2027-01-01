@@ -43,71 +43,20 @@ def _make_v69_clean_story():
         "楼道灯忽明忽暗，他摊开掌心，里头躺着一枚朴素的银戒。",
     ]
     sections = []
-    for sec in range(1, 6):
-        sec_lines = [f"{beats[(sec * 3 + i) % len(beats)]}" for i in range(30)]
+    for sec in range(1, 9):
+        sec_lines = [f"{beats[(sec * 3 + i) % len(beats)]}" for i in range(36)]
         sections.append(f"{sec}\n\n" + "\n\n".join(sec_lines))
     return lead + "\n\n" + "\n\n".join(sections)
 
 
 class ShortBeatAndNonRegressionV69Test(unittest.TestCase):
-    def test_single_pass_prompt_embeds_yanxuan_soul_and_dequant_nonregression(self):
-        prompt = studio.build_web_single_pass_prompt(
-            "有没有甜到爆的睡前小短文？",
-            author_profile={"author": "通用", "signature": {"tone": "随题"}},
-            recent_names=("许禾", "江屿"),
-        )
-        for needle in (
-            "反常规引擎",
-            "100–150 字",
-            "每句独立成段（共 6–8 个短段）",
-            "10–18 字",
-            "立人设名场面",
-            "自带弹幕的冷幽默",
-            "长短错落",
-            "15–20 字",
-            "18–25 字",
-            "我叫 XX",
-            "文学去量化红线",
-            "开篇前 220 字严格零具象数字",
-            "第一条/第二条/第三条",
-            "咬牙花了一笔钱",
-            "分成 5 节",
-            "4000–5200 字",
-            "题材真味锚点（纯甜/甜宠）",
-            "【出稿前最后核对】",
-            "周砚",
-            "沈砚",
-            "许禾",
-        ):
-            self.assertIn(needle, prompt, needle)
-        self.assertNotIn("<reference_opening_sample>", prompt)
-
-    def test_genre_fidelity_separates_sweet_bl_comedy_gentle_ancient_and_suspense(self):
-        self.assertIn("甜向双男主", studio._genre_craft_cue("有没有好看的甜的双男主小说？"))
-        self.assertIn("纯甜/甜宠", studio._genre_craft_cue("有没有甜到爆的睡前小短文？"))
-        self.assertIn("沙雕/反差喜剧", studio._genre_craft_cue("有没有什么主角沙雕还有点大病的搞笑文啊？"))
-        self.assertIn("细水长流古言", studio._genre_craft_cue("有没有平平淡淡细水长流的古言小说？"))
-        self.assertIn("现实心理悬疑", studio._genre_craft_cue("有没有超级有意思的悬疑小说？"))
-
-    def test_reference_craft_cue_clamps_extreme_rhythm_and_includes_opening_and_p90(self):
-        ultra_choppy_ref = "\n\n".join(["「别走。」", "他拉住我。", "我甩开手。"] * 25)
-        cue = studio._reference_craft_cue(ultra_choppy_ref)
-        self.assertIn("起手方式偏「对话起手」", cue)
-        self.assertIn("首句约 10 字", cue)
-        self.assertIn("段均约 18 字", cue)
-        self.assertIn("句均约 15 字", cue)
-        self.assertIn("铺垫中句可到 26 字", cue)
-        self.assertIn("对话约占", cue)
-        self.assertNotIn("他拉住我", cue)
-
-        ultra_bloated_ref = "\n\n".join(
-            ["那位清冷禁欲永远把领口扣到最顶端的死对头正穿着我们的红黑队服稳稳坐在首席工程师的位子上。"] * 25
-        )
-        cue_long = studio._reference_craft_cue(ultra_bloated_ref)
-        self.assertIn("首句约 18 字", cue_long)
-        self.assertIn("段均约 25 字", cue_long)
-        self.assertIn("句均约 20 字", cue_long)
-        self.assertIn("铺垫中句可到 34 字", cue_long)
+    def test_full_prose_is_read_without_a_fixed_story_formula(self):
+        reference = "原作首句。\n\n" + "选择在他手里。" * 2200 + "那把钥匙始终留在船上。"
+        messages = studio.build_story_messages("想读一篇悬疑故事", [reference])
+        self.assertIn(reference, messages[1]["content"])
+        self.assertIn("原作者到了这种关头", messages[-1]["content"])
+        self.assertNotIn("对白比", messages[-1]["content"])
+        self.assertNotIn("三大必写", messages[-1]["content"])
 
     def test_optional_reference_excerpt_is_off_by_default_and_bounded_when_enabled(self):
         ref = (
@@ -116,11 +65,11 @@ class ShortBeatAndNonRegressionV69Test(unittest.TestCase):
             "我说不能，但可以给你表演一个当场去世。\n\n"
             + "后面还有很长一段具体剧情和人物对话不应该完整泄露进提示词。" * 20
         )
-        p_off = studio.build_web_single_pass_prompt("有没有搞笑文？", ref_answer=ref)
+        p_off = studio.build_relay_prompt("有没有搞笑文？", ref_answer=ref)
         self.assertNotIn("<reference_opening_sample>", p_off)
         self.assertNotIn("会喘气不包邮", p_off)
 
-        p_on = studio.build_web_single_pass_prompt(
+        p_on = studio.build_relay_prompt(
             "有没有搞笑文？", ref_answer=ref, include_ref_excerpt=True
         )
         self.assertIn("<reference_opening_sample>", p_on)
@@ -145,10 +94,10 @@ class ShortBeatAndNonRegressionV69Test(unittest.TestCase):
         self.assertIn("对白利落", rendered)
 
         # Studio 单发模式遇到旧版 2026-08 单作者签名，直接让位给赛道工艺，不注入旧作者微调
-        prompt_legacy = studio.build_web_single_pass_prompt(
+        prompt_legacy = studio.build_relay_prompt(
             "有没有甜到爆的睡前小短文？", author_profile=weiyu_legacy
         )
-        self.assertNotIn("可选声口微调", prompt_legacy)
+        self.assertNotIn("作者声口参考", prompt_legacy)
 
         # 新提炼或干净自定义签名仍可正常作为声口微调注入
         fresh_custom = {
@@ -157,7 +106,7 @@ class ShortBeatAndNonRegressionV69Test(unittest.TestCase):
             "signature": {"voice_signature": "轻快京片子吐槽风，收尾干脆"},
         }
         self.assertFalse(studio.is_legacy_author_profile(fresh_custom))
-        prompt_fresh = studio.build_web_single_pass_prompt(
+        prompt_fresh = studio.build_relay_prompt(
             "有没有甜到爆的睡前小短文？", author_profile=fresh_custom
         )
         self.assertIn("轻快京片子吐槽风", prompt_fresh)
@@ -202,11 +151,11 @@ class ShortBeatAndNonRegressionV69Test(unittest.TestCase):
         self.assertGreaterEqual(len(paras), 2, paras)
         self.assertEqual(format_zhihu_story(out), out)
 
-    def test_studio_default_length_policy_is_golden_5_section_window(self):
+    def test_studio_default_length_policy_uses_shared_target(self):
         policy = resolve_studio_length_policy("有没有让人欲罢不能的甜宠故事？")
-        self.assertEqual(policy["target"], (4000, 5200))
-        self.assertEqual(policy["target_chapters"], 5)
-        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (3000, 2600, 15000))
+        self.assertEqual(policy["target"], (7000, 9200))
+        self.assertEqual(policy["target_chapters"], 8)
+        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (6000, 3500, 11500))
 
 
 class ReferenceCorpusAndRelayToggleV69Test(unittest.TestCase):
@@ -353,8 +302,6 @@ class AvoidedThemeThreeLayerDefenseV691Test(unittest.TestCase):
         self.assertEqual(topic_selector.classify_question_topics(["娱乐圈", "小说"], "娱乐圈甜文")["tier"], "story")
 
     def test_layer2_prompts_have_zero_pink_elephants_and_fix_sweet_routing(self):
-        # 修复「有什么甜文小说推荐？」漏匹配纯甜锚点
-        self.assertIn("纯甜/甜宠", studio._genre_craft_cue("有什么甜文小说推荐？"))
         for title in (
             "有什么甜文小说推荐？",
             "有好看的短篇小说推荐吗？",
@@ -362,8 +309,8 @@ class AvoidedThemeThreeLayerDefenseV691Test(unittest.TestCase):
             "有没有超级有意思的悬疑小说？",
             "有没有好看的甜的双男主小说？",
         ):
-            p = studio.build_web_single_pass_prompt(title)
-            self.assertIn("人间烟火与生命敬畏边界", p, title)
+            p = studio.build_relay_prompt(title)
+            self.assertIn("避开丧葬白事、灵异鬼怪", p, title)
             for pink in ("殡仪馆", "遗体化妆", "凶宅", "鬼屋", "红嫁衣棺材", "冲喜", "人皮", "头皮发麻", "生死钩子"):
                 self.assertNotIn(pink, p, (title, pink))
 
@@ -398,7 +345,7 @@ class AvoidedThemeThreeLayerDefenseV691Test(unittest.TestCase):
         chk = studio.deterministic_studio_check(bad_story, "有什么甜文小说推荐？")
         self.assertTrue(any(h.startswith("题材越界") for h in chk["hard_issues"]), chk["hard_issues"])
         rev_prompt = studio.build_web_same_session_revision_prompt("有什么甜文小说推荐？", chk["hard_issues"])
-        self.assertIn("最高优先题材重写", rev_prompt)
+        self.assertIn("题材越界", rev_prompt)
 
 
 if __name__ == "__main__":

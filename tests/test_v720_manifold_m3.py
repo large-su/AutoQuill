@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
-"""v7.2.0 M3 Multi-Turn Assistant-Voice Manifold Engine, 3-Tier Exemplar Selector & Audit Hardening tests."""
+"""Complete original references, direct drafting, billing and originality gates."""
 
 from contextlib import ExitStack
 from datetime import datetime
 import json
 from pathlib import Path
-import random
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
@@ -42,20 +41,20 @@ AVOIDED_EXEMPLAR = (
     )
 )
 
-MANIFOLD_LINE = "我推开工作室木门，把刚修好的调音扳手放回桌面，窗外刚好飘起细雪。"
-GOOD_MANIFOLD_STORY = (
+DIRECT_LINE = "我推开工作室木门，把刚修好的调音扳手放回桌面，窗外刚好飘起细雪。"
+GOOD_DIRECT_STORY = (
     "答应帮闺蜜搅黄一场相亲时，我压根没想过对面坐着的是老熟人。\n\n"
     "他低头试着柠檬水的温度，抬眼喊出我名字那一刻，空气彻底静了。\n\n"
     "当年那句没说完的告别，绕了这么久，还是落回了同一张桌上。\n\n"
     + "\n\n".join(
-        f"{i}\n\n" + "\n\n".join([MANIFOLD_LINE] * 26)
+        f"{i}\n\n" + "\n\n".join([DIRECT_LINE] * 26)
         for i in range(1, 9)
     )
 )
-SHORT_MANIFOLD_STORY = (
+SHORT_DIRECT_STORY = (
     "答应帮闺蜜搅黄一场相亲时，我压根没想过对面坐着的是老熟人。\n\n"
     + "\n\n".join(
-        f"{i}\n\n" + "\n\n".join([MANIFOLD_LINE] * 20)
+        f"{i}\n\n" + "\n\n".join([DIRECT_LINE] * 20)
         for i in range(1, 7)
     )
 )
@@ -103,30 +102,28 @@ class ThreeTierExemplarSelectorTest(unittest.TestCase):
 
     def test_tier1_era_alignment_and_avoided_theme_exclusion(self):
         self._seed_corpus()
-        mod_pick = rc.select_exemplar_for_manifold(
+        mod_pick = rc.select_story_references(
             "现代职场大女主怎么清醒反杀公公偏心？",
             topic_tags=("现代", "职场", "大女主"),
             mode="corpus_first",
             db_path=self.db_path,
             state_path=self.state_path,
-            rng=random.Random(1),
         )
-        self.assertIsNotNone(mod_pick)
-        self.assertEqual(mod_pick["source"], "local_yanxuan")
-        self.assertEqual(mod_pick["source_key"], "yanxuan:title:现代敏感标题")
-        self.assertEqual(mod_pick["era"], "modern")
+        self.assertTrue(mod_pick)
+        self.assertEqual(mod_pick[0]["source"], "local_yanxuan")
+        self.assertEqual(mod_pick[0]["source_key"], "yanxuan:title:现代敏感标题")
+        self.assertEqual(mod_pick[0]["era"], "modern")
 
-        anc_pick = rc.select_exemplar_for_manifold(
+        anc_pick = rc.select_story_references(
             "古代女子在侯府里清醒的契机是什么？",
             topic_tags=("古言", "宅斗"),
             mode="corpus_first",
             db_path=self.db_path,
             state_path=self.state_path,
-            rng=random.Random(1),
         )
-        self.assertIsNotNone(anc_pick)
-        self.assertEqual(anc_pick["source_key"], "yanxuan:anc:1")
-        self.assertEqual(anc_pick["era"], "ancient")
+        self.assertTrue(anc_pick)
+        self.assertEqual(anc_pick[0]["source_key"], "yanxuan:anc:1")
+        self.assertEqual(anc_pick[0]["era"], "ancient")
 
         # Late avoided theme hidden in middle/tail is also excluded after assembly
         late_bad = MOD_EXEMPLAR[:6000] + "\n\n后来我在火葬场专门给死人化妆寄存骨灰。\n\n" + MOD_EXEMPLAR[-2000:]
@@ -134,14 +131,10 @@ class ThreeTierExemplarSelectorTest(unittest.TestCase):
             "yanxuan_member", "藏尾白事", late_bad,
             source_key="yanxuan:latebad:1", likes=200000, db_path=self.db_path,
         )
-        for _ in range(5):
-            any_pick = rc.select_exemplar_for_manifold(
-                "好看的故事", mode="corpus_first",
-                db_path=self.db_path, state_path=self.state_path,
-            )
-            self.assertNotIn(any_pick["source_key"], ("yanxuan:bad:1", "yanxuan:latebad:1"))
+        for item in rc.select_story_references("好看的故事", db_path=self.db_path, state_path=self.state_path):
+            self.assertNotIn(item["source_key"], ("yanxuan:bad:1", "yanxuan:latebad:1"))
 
-    def test_tier1_cooldown_uses_opaque_hashes_and_hard_caps_single_line_exemplar(self):
+    def test_tier1_cooldown_uses_opaque_hashes_and_preserves_single_line_exemplar(self):
         self._seed_corpus()
         rc.record_reference_story(
             "yanxuan_member", "现代都市另一篇", MOD_EXEMPLAR.replace("咖啡", "热茶"),
@@ -162,21 +155,19 @@ class ThreeTierExemplarSelectorTest(unittest.TestCase):
         self.assertEqual(set(rows[0].keys()), {"date", "key_hash"})
         self.assertTrue(rows[0]["key_hash"].startswith("ex:"))
 
-        picked = rc.select_exemplar_for_manifold(
+        picked = rc.select_story_references(
             "现代职场大女主怎么反击？",
             mode="corpus_first", cooldown=15,
             db_path=self.db_path, state_path=self.state_path,
-            rng=random.Random(1),
         )
-        self.assertEqual(picked["source_key"], "yanxuan:mod:2")
+        self.assertEqual(picked[0]["source_key"], "yanxuan:mod:2")
 
-        # Hard character cap even for a 30,000-char single-line exemplar
         huge_single_line = "她推开办公室的门看着满城细雪。" * 2000
-        sliced = rc.build_manifold_turn1_text(huge_single_line, target_total=8200)
-        self.assertLessEqual(len(sliced), 9700)
+        full = rc.select_story_references("现代故事", mode="ref_only", ref_answer=huge_single_line)
+        self.assertEqual(full[0]["full_content"], huge_single_line)
 
     def test_tier2_ref_answer_fallback_and_tier3_none(self):
-        ref_pick = rc.select_exemplar_for_manifold(
+        ref_pick = rc.select_story_references(
             "好看的现代故事",
             ref_answer=MOD_EXEMPLAR,
             mode="corpus_first",
@@ -184,15 +175,15 @@ class ThreeTierExemplarSelectorTest(unittest.TestCase):
             state_path=self.state_path,
         )
         self.assertFalse(self.db_path.exists())
-        self.assertIsNotNone(ref_pick)
-        self.assertEqual(ref_pick["source"], "zhihu_ref_answer")
-        self.assertEqual(ref_pick["source_key"], "ref_answer")
+        self.assertTrue(ref_pick)
+        self.assertEqual(ref_pick[0]["source"], "zhihu_ref_answer")
+        self.assertEqual(ref_pick[0]["source_key"], "ref_answer")
 
-        self.assertIsNone(rc.select_exemplar_for_manifold(
+        self.assertFalse(rc.select_story_references(
             "好看的故事", ref_answer=MOD_EXEMPLAR, mode="off",
             db_path=self.db_path, state_path=self.state_path,
         ))
-        self.assertIsNone(rc.select_exemplar_for_manifold(
+        self.assertFalse(rc.select_story_references(
             "好看的故事", ref_answer="太短", mode="corpus_first",
             db_path=self.db_path, state_path=self.state_path,
         ))
@@ -368,7 +359,7 @@ class TrailingMarkersAndMultiTurnClientTest(unittest.TestCase):
             self.assertFalse(ok_after)
 
 
-class ManifoldM3StudioFlowTest(unittest.TestCase):
+class DirectStudioFlowTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
@@ -391,9 +382,8 @@ class ManifoldM3StudioFlowTest(unittest.TestCase):
         enter(patch.multiple(settings, STORY_DIVERSITY_LEDGER_ENABLE=False,
                              RECENT_NAMES_AVOID_ENABLE=False, STORY_QUALITY_GATE_ENABLE=True,
                              STORY_QUALITY_GATE_MODE="polish_and_shadow",
-                             STORY_STUDIO_MAX_POLISH_ROUNDS=1, STORY_API_ALLOW_REROLL=True,
+                             STORY_STUDIO_MAX_POLISH_ROUNDS=1,
                              STORY_API_EXEMPLAR_MODE="corpus_first",
-                             STORY_API_MANIFOLD_MIN_CHARS=6000,
                              STORY_QUALITY_V8_ENABLE=True, API_DAILY_BUDGET_GUARD_ENABLE=False))
         enter(patch("llm_client.resolve_kb_llm_config", return_value=AUX))
         self.api = enter(patch("llm_client.call_llm_non_streaming"))
@@ -402,10 +392,10 @@ class ManifoldM3StudioFlowTest(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_m3_single_pass_draft_plus_review_passes_in_2_api_calls(self):
-        self.assertGreaterEqual(len(GOOD_MANIFOLD_STORY), 6000)
+    def test_direct_single_pass_draft_plus_review_passes_in_2_api_calls(self):
+        self.assertGreaterEqual(len(GOOD_DIRECT_STORY), 6000)
         self.api.side_effect = [
-            (GOOD_MANIFOLD_STORY, 0.3, None),
+            (GOOD_DIRECT_STORY, 0.3, None),
             (v8_gate(9, 9, 8, 8, 8), 0.1, None),
         ]
         res = studio.run_story_studio(
@@ -414,8 +404,8 @@ class ManifoldM3StudioFlowTest(unittest.TestCase):
         )
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["disposition"], "PASS")
-        self.assertEqual(res["studio_meta"]["rubric_version"], "v7.2.0-manifold-m3")
-        self.assertEqual(res["studio_meta"]["execution_mode"], "api_manifold_m3")
+        self.assertEqual(res["studio_meta"]["rubric_version"], "v7.3.0-direct")
+        self.assertEqual(res["studio_meta"]["execution_mode"], "api_direct")
         self.assertEqual(res["studio_meta"]["exemplar_source"], "local_yanxuan")
         self.assertEqual(res["studio_meta"]["api_action"], "pass_first_try")
         self.assertEqual(self.api.call_count, 2)
@@ -423,41 +413,53 @@ class ManifoldM3StudioFlowTest(unittest.TestCase):
         self.assertEqual(draft_call.kwargs["max_tokens"], 32768)
         self.assertTrue(draft_call.kwargs["reject_truncated"])
         msgs = draft_call.kwargs["messages"]
-        self.assertEqual([m["role"] for m in msgs], ["user", "assistant", "user"])
-        self.assertIn("全程第一人称「我」叙述", msgs[2]["content"])
+        self.assertEqual([m["role"] for m in msgs], ["system", "user", "user", "user"])
+        self.assertIn("第一人称「我」", msgs[-1]["content"])
+        self.assertIn("热豆浆", msgs[2]["content"])
+        self.assertIn("咖啡", msgs[1]["content"])
+        self.assertNotIn("【阅读材料", self.api.call_args_list[1].args[0])
+        self.assertEqual(draft_call.kwargs["extra_body"]["reasoning_effort"], "high")
+        self.assertEqual(draft_call.kwargs["extra_body"]["thinking"]["type"], "enabled")
+        self.assertEqual(res["studio_meta"]["reference_count"], 2)
         self.web.assert_not_called()
         state_file = self.root / "data" / "state" / "exemplar_recent.json"
         self.assertTrue(state_file.is_file())
         compact = evolution._compact_studio_meta(res["studio_meta"])
         self.assertEqual(compact["total"], 42)
+        self.assertEqual(compact["reference_count"], 2)
+        self.assertNotIn("热豆浆", str(compact))
         self.assertEqual(compact["exemplar_source"], "local_yanxuan")
         self.assertEqual(compact["scores"]["feed_card_ctr"], 9)
 
-    def test_m3_exemplar_plagiarism_hard_blocked_and_rerolled_with_fresh_exemplar(self):
-        self.api.side_effect = [
-            (MOD_EXEMPLAR, 0.2, None),
-            (v8_gate(9, 9, 8, 8, 8), 0.1, None),
-            (GOOD_MANIFOLD_STORY, 0.2, None),
-            (v8_gate(9, 9, 8, 8, 8), 0.1, None),
-        ]
-        res = studio.run_story_studio(
-            "现代职场大女主清醒故事",
-            topic_tags=("现代", "大女主"),
-        )
-        self.assertTrue(res["ok"], res)
-        self.assertEqual(res["studio_meta"]["api_action"], "manifold_reroll")
-        self.assertEqual(self.api.call_count, 4)
-        ex1_text = self.api.call_args_list[0].kwargs["messages"][1]["content"]
-        ex2_text = self.api.call_args_list[2].kwargs["messages"][1]["content"]
-        self.assertNotEqual(ex1_text, ex2_text)
+    def test_copy_of_either_reference_is_held_before_review(self):
+        for copy in (MOD_EXEMPLAR, MOD_EXEMPLAR.replace("咖啡", "热豆浆").replace("高架桥", "江桥")):
+            with self.subTest(ending=copy[-30:]):
+                self.api.reset_mock()
+                self.api.return_value = (copy, 0.2, None)
+                res = studio.run_story_studio("现代甜宠短篇", topic_tags=("现代", "甜宠"))
+                self.assertFalse(res["ok"])
+                self.assertIn("重合", res["failure_reason"])
+                self.assertEqual(self.api.call_count, 1)
+                self.assertFalse((self.root / "data/state/exemplar_recent.json").exists())
 
-    def test_m3_short_story_below_floor_triggers_expansion_revision(self):
-        self.assertLess(len(SHORT_MANIFOLD_STORY), 6000)
-        self.assertGreaterEqual(len(SHORT_MANIFOLD_STORY), 3500)
+    def test_copy_from_second_reference_during_revision_cannot_pass(self):
         self.api.side_effect = [
-            (SHORT_MANIFOLD_STORY, 0.2, None),
+            (SHORT_DIRECT_STORY, 0.2, None),
+            (v8_gate(), 0.1, None),
+            (MOD_EXEMPLAR.replace("咖啡", "热豆浆").replace("高架桥", "江桥"), 0.2, None),
+        ]
+        res = studio.run_story_studio("现代甜宠短篇")
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["studio_meta"]["polished"])
+        self.assertEqual(self.api.call_count, 3)
+
+    def test_direct_short_story_below_floor_triggers_expansion_revision(self):
+        self.assertLess(len(SHORT_DIRECT_STORY), 6000)
+        self.assertGreaterEqual(len(SHORT_DIRECT_STORY), 3500)
+        self.api.side_effect = [
+            (SHORT_DIRECT_STORY, 0.2, None),
             (v8_gate(9, 9, 8, 8, 8), 0.1, None),
-            (GOOD_MANIFOLD_STORY, 0.2, None),
+            (GOOD_DIRECT_STORY, 0.2, None),
             (v8_gate(9, 9, 8, 8, 8), 0.1, None),
         ]
         res = studio.run_story_studio(
@@ -465,7 +467,7 @@ class ManifoldM3StudioFlowTest(unittest.TestCase):
             topic_tags=("现代", "甜宠"),
         )
         self.assertTrue(res["ok"], res)
-        self.assertEqual(res["studio_meta"]["api_action"], "surgical_revision")
+        self.assertEqual(res["studio_meta"]["api_action"], "polish")
         rev_prompt = self.api.call_args_list[2].args[0]
         self.assertIn("7000–9200", rev_prompt)
         self.assertGreaterEqual(len(res["story"]), 6000)
@@ -474,7 +476,7 @@ class ManifoldM3StudioFlowTest(unittest.TestCase):
         # Even with global STORY_QUALITY_GATE_MODE='polish_and_shadow' (preserving Web compatibility),
         # API V8 mode MUST hold unreviewed drafts as REVIEW_UNAVAILABLE and NOT record cooldown!
         self.api.side_effect = [
-            (GOOD_MANIFOLD_STORY, 0.2, None),
+            (GOOD_DIRECT_STORY, 0.2, None),
             ("not json", 0.1, None),
             ("still not json", 0.1, None),
         ]
@@ -486,8 +488,8 @@ class ManifoldM3StudioFlowTest(unittest.TestCase):
     def test_p1_01_02_03_10_formatted_originality_final_length_explicit_prompts_and_v8_schema(self):
         # P1-01: Curly quotes normalized to corner quotes expose a >=35c exact match against exemplar
         ex_quote_line = "他说：「这盏灯留给你，冬天修东西的时候别再把手冻伤了，以后记得按时吃饭。」"
-        raw_sneaky = GOOD_MANIFOLD_STORY[:3000] + "\n\n他说：“这盏灯留给你，冬天修东西的时候别再把手冻伤了，以后记得按时吃饭。”\n\n" + GOOD_MANIFOLD_STORY[3000:]
-        chk = studio.deterministic_studio_check(raw_sneaky, "现代故事", exemplar_text=ex_quote_line * 3, manifold_mode=True)
+        raw_sneaky = GOOD_DIRECT_STORY[:3000] + "\n\n他说：“这盏灯留给你，冬天修东西的时候别再把手冻伤了，以后记得按时吃饭。”\n\n" + GOOD_DIRECT_STORY[3000:]
+        chk = studio.deterministic_studio_check(raw_sneaky, "现代故事", reference_texts=("另一篇", ex_quote_line * 3))
         self.assertTrue(any("重合度过高" in h for h in chk["hard_issues"]), chk)
 
         # P1-02: Trailing marker stripped leaves final story below floor -> MUST flag!
@@ -496,10 +498,10 @@ class ManifoldM3StudioFlowTest(unittest.TestCase):
         self.assertTrue(any("2400～3600" in h for h in chk_exp["hard_issues"]), chk_exp)
 
         # P1-03: Explicit-length question must NOT get 7-9 sections / 7000-9200 instructions in Turn 2 or polish
-        t2_short = studio.build_manifold_turn2_prompt("不超过800字")
+        t2_short = studio.build_story_messages("不超过800字")[-1]["content"]
         self.assertNotIn("7–9 节", t2_short)
         self.assertNotIn("140–230 字", t2_short)
-        pol_short = studio.build_polish_prompt("不超过800字", "短稿", [], manifold_mode=True)
+        pol_short = studio.build_polish_prompt("不超过800字", "短稿", [])
         self.assertNotIn("7–9 节", pol_short)
         self.assertNotIn("7000–9200", pol_short)
 
@@ -511,21 +513,20 @@ class ManifoldM3StudioFlowTest(unittest.TestCase):
                 "hard_defects": ["人物逻辑硬伤"],
             }
         }, ensure_ascii=False)
-        self.assertIsNone(studio._parse_review(misplaced, GOOD_MANIFOLD_STORY, require_v8=True))
+        self.assertIsNone(studio._parse_review(misplaced, GOOD_DIRECT_STORY, require_v8=True))
         missing_hd = json.dumps({
             "scores": {
                 "feed_card_ctr": 9, "title_promise": 9, "logic_realism": 9,
                 "soul_collect": 9, "freshness_voice": 9,
             }
         }, ensure_ascii=False)
-        self.assertIsNone(studio._parse_review(missing_hd, GOOD_MANIFOLD_STORY, require_v8=True))
+        self.assertIsNone(studio._parse_review(missing_hd, GOOD_DIRECT_STORY, require_v8=True))
 
         # P1-04 & length policy separation (6,000-char Yanxuan floor restored per P1-B)
-        self.assertEqual(resolve_studio_length_policy("现代故事")["floor"], 3000)
-        self.assertEqual(resolve_studio_length_policy("现代故事", manifold_mode=True)["floor"], 6000)
-        third_person = GOOD_MANIFOLD_STORY.replace("我", "她")
+        self.assertEqual(resolve_studio_length_policy("现代故事")["floor"], 6000)
+        third_person = GOOD_DIRECT_STORY.replace("我", "她")
         chk_3p = studio.deterministic_studio_check(
-            third_person, "有没有能把你甜哭的故事?", manifold_mode=True,
+            third_person, "有没有能把你甜哭的故事?",
         )
         self.assertTrue(any("第一人称" in s for s in chk_3p["soft_issues"]))
 

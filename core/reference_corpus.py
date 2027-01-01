@@ -24,7 +24,6 @@ import json
 import logging
 import os
 from pathlib import Path
-import random
 import re
 import sqlite3
 import statistics
@@ -563,7 +562,7 @@ def corpus_stats(*, db_path: Path | str | None = None) -> dict:
 
 
 # ============================================================
-# v7.2.0 M3 多轮同作者流形范文匹配引擎（纯本地零 LLM、三层平滑降级）
+# 网页和 API 统一匹配完整原作。
 # ============================================================
 
 _EXEMPLAR_ANCIENT_RE = re.compile(
@@ -670,6 +669,129 @@ def record_exemplar_used(source_key: str, *, state_path: Path | str | None = Non
             Path(tmp.name).unlink(missing_ok=True)
 
 
+def select_story_references(
+    title: str,
+    *,
+    topic_tags: tuple[str, ...] | list[str] = (),
+    ref_answer: str = "",
+    mode: str | None = None,
+    cooldown: int | None = None,
+    db_path: Path | str | None = None,
+    state_path: Path | str | None = None,
+) -> list[dict]:
+    """Select up to two complete, suitable story references.
+
+    The corpus is opened read-only.  Local Yanxuan works take precedence: when
+    one or two suitable works exist, only those works are returned.  The current
+    question's Zhihu answer is used only when no local work is suitable.  The
+    returned ``full_content`` is the complete cleaned body; this selector never
+    emits a clipped sample or writes story text to logs/state.
+    """
+    from config import story as settings
+
+    eff_mode = str(
+        mode if mode is not None else getattr(settings, "STORY_API_EXEMPLAR_MODE", "corpus_first")
+    ).strip().lower()
+    if eff_mode == "off":
+        return []
+    if eff_mode not in {"corpus_first", "ref_only"}:
+        eff_mode = "corpus_first"
+
+    recent_limit = int(
+        cooldown if cooldown is not None else getattr(settings, "STORY_API_EXEMPLAR_COOLDOWN", 15)
+    )
+    recent_hashes = set(_read_recent_exemplar_hashes(recent_limit, state_path=state_path))
+    query = f"{title or ''} {' '.join(str(t) for t in (topic_tags or ()) if t)}".strip()
+    query_buckets = _infer_exemplar_buckets(query)
+    ancient_hits = len(_EXEMPLAR_EXPLICIT_ANCIENT_RE.findall(query))
+    modern_hits = len(_EXEMPLAR_EXPLICIT_MODERN_RE.findall(query))
+    wanted_era = "ancient" if ancient_hits > modern_hits and ancient_hits else (
+        "modern" if modern_hits > ancient_hits and modern_hits else ""
+    )
+
+    if eff_mode == "corpus_first":
+        path = Path(db_path) if db_path else corpus_db_path()
+        if path.is_file():
+            rows = []
+            try:
+                # URI mode=ro is intentional: selection must not create or mutate
+                # the user's corpus, including when the configured path is absent.
+                con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3.0)
+                con.row_factory = sqlite3.Row
+                try:
+                    rows = con.execute(
+                        "SELECT source_key, title, likes, "
+                        "genre_hint, content FROM reference_stories "
+                        "WHERE kind = 'yanxuan_member' AND content IS NOT NULL "
+                        "ORDER BY COALESCE(likes, 0) DESC, id DESC LIMIT 500"
+                    ).fetchall()
+                finally:
+                    con.close()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("reference_corpus 范文检索跳过：%s", exc)
+
+            scored = []
+            for row in rows:
+                key = str(row["source_key"] or "").strip()
+                if not key:
+                    continue
+                raw = str(row["content"] or "").strip()
+                clean = "\n\n".join(_clean_exemplar_lines(raw)).strip()
+                if len(re.sub(r"\s+", "", clean)) < 1200:
+                    continue
+                ex_title = str(row["title"] or "").strip()
+                genre = str(row["genre_hint"] or "").strip()
+                if "历史留档" in genre or check_avoided_theme(f"{ex_title}\n{clean}").get("flagged"):
+                    continue
+                era = _classify_exemplar_era(ex_title, genre, clean)
+                if wanted_era and era not in (wanted_era, "unknown"):
+                    continue
+                ex_buckets = _infer_exemplar_buckets(f"{ex_title} {genre} {clean[:1200]}")
+                tag_words = [x for x in re.split(r"[/·、,，\s|｜]+", genre) if len(x) >= 2]
+                title_hits = sum(1 for x in tag_words if x and x in query)
+                overlap = len(query_buckets & ex_buckets)
+                if query_buckets and not (overlap or title_hits or (wanted_era and era == wanted_era)):
+                    continue
+                # Prefer a full short story over a much longer novella. Never clip a work.
+                rank = (
+                    bool(overlap or title_hits),
+                    int(era == wanted_era and bool(wanted_era)),
+                    int(4000 <= len(clean) <= 15000),
+                    overlap + title_hits,
+                    _safe_int(row["likes"]) or 0,
+                )
+                scored.append((rank, {
+                    "source": "local_yanxuan", "source_key": key, "title": ex_title,
+                    "genre": genre, "likes": rank[-1], "era": era, "full_content": clean,
+                }))
+
+            if scored:
+                scored.sort(key=lambda item: item[0], reverse=True)
+                matched = [item for score, item in scored if score[0]]
+                pool = matched or [item for _, item in scored]
+                fresh = [item for item in pool if _opaque_exemplar_id(item["source_key"]) not in recent_hashes]
+                ranked = fresh or pool
+                first = ranked[0]
+                # For an open-ended question, keep both examples in the same period.
+                pair = [first]
+                for item in ranked[1:]:
+                    if first["era"] != "unknown" and item["era"] not in ("unknown", first["era"]):
+                        continue
+                    if item["full_content"] != first["full_content"]:
+                        pair.append(item)
+                        break
+                return pair
+
+    ref = "\n\n".join(_clean_exemplar_lines(str(ref_answer or "")))
+    if len(re.sub(r"\s+", "", ref)) >= 1200 and not check_avoided_theme(ref).get("flagged"):
+        return [{
+            "source": "zhihu_ref_answer", "source_key": "ref_answer", "title": str(title or ""),
+            "genre": "", "likes": None, "era": _classify_exemplar_era(title, "", ref),
+            "full_content": ref,
+        }]
+    return []
+
+
 def _classify_exemplar_era(title: str, genre: str, body: str) -> str:
     sample = f"{title or ''} {genre or ''} {(body or '')[:1500]}"
     anc = len(_EXEMPLAR_ANCIENT_RE.findall(sample))
@@ -696,263 +818,9 @@ def _clean_exemplar_lines(full_text: str) -> list[str]:
         ln = raw.strip()
         if not ln:
             continue
-        if ln.startswith(("《", "作者：", "作者:", "来源：", "来源:", "====", "备案号:", "备案号：", "署名：")):
+        if ln.startswith(("作者：", "作者:", "来源：", "来源:", "====", "备案号:", "备案号：", "署名：")):
             continue
-        if _EXEMPLAR_TRAIL_RE.match(ln):
+        if (not clean and re.fullmatch(r"《[^》]+》", ln)) or _EXEMPLAR_TRAIL_RE.match(ln):
             continue
         clean.append(ln)
-    for idx in range(len(clean) // 2, len(clean)):
-        if re.match(r"^[【\[（(]*番外", clean[idx]):
-            return clean[:idx]
     return clean
-
-
-def _clip_segment(text: str, limit: int, *, from_end: bool = False) -> str:
-    if len(text) <= limit:
-        return text
-    if from_end:
-        chunk = text[-limit:]
-        pos = max(chunk.find("。"), chunk.find("！"), chunk.find("？"), chunk.find("\n"))
-        return chunk[pos + 1:].strip() if 0 <= pos <= limit // 3 else chunk.strip()
-    chunk = text[:limit]
-    pos = max(chunk.rfind("。"), chunk.rfind("！"), chunk.rfind("？"), chunk.rfind("\n"))
-    return chunk[:pos + 1].strip() if pos >= limit // 2 else chunk.strip()
-
-
-def build_manifold_turn1_text(full_text: str, target_total: int = 8200) -> str:
-    """Build <=9,700-char clean real prose for M3 Turn 1 assistant voice conditioning."""
-    lines = _clean_exemplar_lines(full_text)
-    if not lines:
-        return ""
-    hard_cap = target_total + 1500
-    joined = "\n\n".join(lines)
-    if len(joined) <= hard_cap:
-        return joined
-
-    head_c = int(target_total * 0.58)
-    mid_c = int(target_total * 0.24)
-    tail_c = int(target_total * 0.18)
-
-    # Single-line or ultra-long-paragraph fallback: slice cleanly on character/sentence boundaries
-    if len(lines) < 6 or len(lines[0]) > head_c:
-        h_s = _clip_segment(joined, head_c, from_end=False)
-        mid_start = max(len(h_s) + 100, len(joined) // 2 - mid_c // 2)
-        m_s = _clip_segment(joined[mid_start:mid_start + mid_c + 200], mid_c, from_end=False)
-        t_s = _clip_segment(joined, tail_c, from_end=True)
-        out = f"{h_s}\n\n【……中段过渡略……】\n\n{m_s}\n\n【……后段过渡略……】\n\n{t_s}"
-        return out[:hard_cap]
-
-    head_parts, h_len, head_end = [], 0, 0
-    for i, ln in enumerate(lines):
-        if head_parts and h_len + len(ln) > head_c + 300:
-            break
-        head_parts.append(_clip_segment(ln, head_c - h_len + 200) if len(ln) > head_c else ln)
-        h_len += len(head_parts[-1])
-        head_end = i + 1
-        if h_len >= head_c:
-            break
-
-    mid_start = max(head_end + 2, int(len(lines) * 0.50))
-    for j in range(mid_start, min(len(lines) - 5, mid_start + 15)):
-        if re.match(r"^\d{1,2}$", lines[j]):
-            mid_start = j
-            break
-    mid_parts, m_len, mid_end = [], 0, mid_start
-    for i in range(mid_start, len(lines)):
-        if mid_parts and m_len + len(lines[i]) > mid_c + 250:
-            break
-        mid_parts.append(_clip_segment(lines[i], mid_c) if len(lines[i]) > mid_c else lines[i])
-        m_len += len(mid_parts[-1])
-        mid_end = i + 1
-        if m_len >= mid_c:
-            break
-
-    tail_parts, t_len = [], 0
-    for i in range(len(lines) - 1, max(mid_end, 0) - 1, -1):
-        if tail_parts and t_len + len(lines[i]) > tail_c + 250:
-            break
-        tail_parts.append(_clip_segment(lines[i], tail_c, from_end=True) if len(lines[i]) > tail_c else lines[i])
-        t_len += len(tail_parts[-1])
-        if t_len >= tail_c:
-            break
-    tail_parts.reverse()
-
-    out = (
-        "\n\n".join(head_parts)
-        + "\n\n【……中段过渡略……】\n\n"
-        + "\n\n".join(mid_parts)
-        + "\n\n【……后段过渡略……】\n\n"
-        + "\n\n".join(tail_parts)
-    )
-    return out[:hard_cap]
-
-
-def _synthesize_turn1_question(genre: str, era: str, *, is_ref_fallback: bool = False) -> str:
-    if is_ref_fallback:
-        return "能否分享一个节奏紧凑、情绪张力很强、让人一口气看完的原创知乎短篇故事？"
-    g = str(genre or "")
-    if re.search(r"搞笑|沙雕|喜剧|轻喜|穿书|系统", g):
-        return "有没有反套路、一本正经却笑点密布的高赞轻喜短篇故事？"
-    if re.search(r"甜|宠|治愈|救赎|HE|破镜重圆|竹马", g):
-        return "有没有那种细节戳心、后劲极强的深情高赞短篇故事？"
-    if re.search(r"病娇|强制爱|偏执|疯批|攻略", g):
-        return "有没有人物张力拉满、情绪推拉极具反差感的高赞短篇故事？"
-    if re.search(r"悬疑|反转|脑洞|诡计", g):
-        return "有没有前段悬念紧绷、中后段反转惊艳的高赞现实悬疑故事？"
-    if era == "ancient" or re.search(r"古言|宫斗|宅斗|权谋", g):
-        return "古代世家或深宫里的女子，是如何凭清醒与手腕改写自己命运的？"
-    if re.search(r"大女主|清醒|反击|爽文|职场|逆袭", g):
-        return "在势利与偏见环伺的环境里，清醒又有手腕的主角是怎么漂亮反杀的？"
-    return "能否写一篇节奏利落、人物鲜活、读完后劲十足的高赞知乎短篇故事？"
-
-
-def select_exemplar_for_manifold(
-    title: str,
-    *,
-    topic_tags: tuple[str, ...] | list[str] = (),
-    ref_answer: str = "",
-    exclude_keys: set[str] | tuple[str, ...] | list[str] = (),
-    mode: str | None = None,
-    cooldown: int | None = None,
-    db_path: Path | str | None = None,
-    state_path: Path | str | None = None,
-    rng: random.Random | None = None,
-) -> dict | None:
-    """Zero-LLM 3-tier exemplar selector for M3 Multi-Turn Assistant-Voice Conditioning.
-
-    Tier 1 (`corpus_first`): Local SQLite Yanxuan corpus (`yanxuan_member`) matched by
-        tag/keyword + strict 1,500-char era alignment + 2026/likes boost + recent cooldown.
-    Tier 2 (`corpus_first` fallback or `ref_only`): Clean slice of `ref_answer` (>= 1,200c).
-    Tier 3 (`off` or no source available): Returns None so Studio gracefully falls back.
-    """
-    from config import story as settings
-    eff_mode = str(mode if mode is not None else getattr(settings, "STORY_API_EXEMPLAR_MODE", "corpus_first")).strip().lower()
-    if eff_mode == "off":
-        return None
-    eff_cooldown = int(cooldown if cooldown is not None else getattr(settings, "STORY_API_EXEMPLAR_COOLDOWN", 15))
-    excluded = {str(k).strip() for k in (exclude_keys or ()) if str(k or "").strip()}
-    excluded_hashes = {_opaque_exemplar_id(k) for k in excluded if k != "ref_answer"}
-    recent_hashes = set(_read_recent_exemplar_hashes(eff_cooldown, state_path=state_path))
-    picker = rng or random.Random()
-
-    q_text = f"{title or ''} {' '.join(str(t) for t in (topic_tags or ()) if t)}"
-    q_buckets = _infer_exemplar_buckets(q_text)
-    anc_hits = len(_EXEMPLAR_EXPLICIT_ANCIENT_RE.findall(q_text))
-    mod_hits = len(_EXEMPLAR_EXPLICIT_MODERN_RE.findall(q_text))
-    want_ancient = anc_hits > 0 and anc_hits >= mod_hits
-    want_modern = mod_hits > 0 and mod_hits > anc_hits
-
-    # Tier 1: Local SQLite Yanxuan member corpus (strictly read-only, never creates empty DB)
-    if eff_mode == "corpus_first":
-        path = Path(db_path) if db_path else corpus_db_path()
-        if path.is_file():
-            try:
-                con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3.0)
-                con.row_factory = sqlite3.Row
-                try:
-                    cols = {r[1] for r in con.execute("PRAGMA table_info(reference_stories)").fetchall()}
-                    has_pub = "published_at" in cols
-                    sel_pub = ", published_at" if has_pub else ", '' AS published_at"
-                    rows = con.execute(
-                        f"SELECT source_key, title, genre_hint, likes, chars, content{sel_pub} "
-                        "FROM reference_stories "
-                        "WHERE kind = 'yanxuan_member' AND content IS NOT NULL AND length(content) >= 4000 "
-                        "ORDER BY COALESCE(likes, 0) DESC, id DESC LIMIT 300"
-                    ).fetchall()
-                finally:
-                    con.close()
-            except Exception as exc:
-                log.debug("reference_corpus 范文检索跳过：%s", exc)
-                rows = []
-
-            if rows:
-                high_like_count = sum(1 for r in rows if int(r["likes"] or 0) >= 8000)
-                min_likes_cut = 8000 if high_like_count >= 12 else 0
-                scored = []
-                for r in rows:
-                    skey = str(r["source_key"] or "").strip()
-                    if not skey or skey in excluded or _opaque_exemplar_id(skey) in excluded_hashes:
-                        continue
-                    likes_i = int(r["likes"] or 0)
-                    if likes_i < min_likes_cut:
-                        continue
-                    ex_title = str(r["title"] or "").strip()
-                    ex_genre = str(r["genre_hint"] or "").strip()
-                    content = str(r["content"] or "")
-                    if "历史留档" in ex_genre:
-                        continue
-                    if check_avoided_theme(f"{ex_title}\n{content[:1500]}").get("flagged"):
-                        continue
-                    era = _classify_exemplar_era(ex_title, ex_genre, content)
-                    if want_ancient and era != "ancient":
-                        continue
-                    if want_modern and era != "modern":
-                        continue
-                    e_text = f"{ex_title} {ex_genre} {content[:350]}"
-                    sweet_adj = 0.0
-                    if "甜哭" in q_text:
-                        sweet_adj = (
-                            2.5
-                            if re.search(r"甜|宠|竹马|治愈|救赎|HE|团宠|没人接|星光|幸福|被爱", e_text)
-                            else -3.0
-                        )
-                    e_buckets = _infer_exemplar_buckets(e_text)
-                    overlap = len(q_buckets & e_buckets)
-                    raw_tags = [t for t in re.split(r"[/·、,\s|｜]+", ex_genre) if len(t) >= 2]
-                    raw_hit = sum(1 for t in raw_tags if t in q_text)
-                    is_2026 = str(r["published_at"] or "") >= "2026-01-01"
-                    score = (
-                        overlap * 3.5
-                        + raw_hit * 2.0
-                        + sweet_adj
-                        + (1.8 if is_2026 else 0.0)
-                        + min(likes_i / 45000.0, 2.8)
-                    )
-                    scored.append((score, overlap, likes_i, era, skey, ex_title, ex_genre, content))
-
-                if scored:
-                    scored.sort(key=lambda x: x[0], reverse=True)
-                    matched = [x for x in scored if x[1] >= 1]
-                    pool = matched if len(matched) >= 2 else scored
-                    # Search the full eligible ranked pool before relaxing cooldown
-                    fresh = [x for x in pool if _opaque_exemplar_id(x[4]) not in recent_hashes]
-                    candidates = list(fresh[:5] if fresh else pool[:8])
-                    picker.shuffle(candidates)
-                    for picked in candidates:
-                        turn1_text = build_manifold_turn1_text(picked[7], target_total=8200)
-                        if len(turn1_text) < 1200:
-                            continue
-                        if check_avoided_theme(f"{picked[5]}\n{turn1_text}").get("flagged"):
-                            continue
-                        return {
-                            "source": "local_yanxuan",
-                            "source_key": picked[4],
-                            "title": picked[5],
-                            "genre": picked[6],
-                            "likes": picked[2],
-                            "era": picked[3],
-                            "turn1_question": _synthesize_turn1_question(picked[6], picked[3]),
-                            "turn1_text": turn1_text,
-                            "full_content": picked[7],
-                        }
-
-    # Tier 2: Fallback to clean slice of the current question's Zhihu reference answer
-    if eff_mode in ("corpus_first", "ref_only") and "ref_answer" not in excluded:
-        ref = str(ref_answer or "").strip()
-        if len(re.sub(r"\s+", "", ref)) >= 1200:
-            turn1_text = build_manifold_turn1_text(ref, target_total=8200)
-            if len(turn1_text) >= 1000 and not check_avoided_theme(turn1_text).get("flagged"):
-                era = _classify_exemplar_era(title, "", ref)
-                return {
-                    "source": "zhihu_ref_answer",
-                    "source_key": "ref_answer",
-                    "title": "",
-                    "genre": "",
-                    "likes": 0,
-                    "era": era,
-                    "turn1_question": _synthesize_turn1_question("", era, is_ref_fallback=True),
-                    "turn1_text": turn1_text,
-                    "full_content": ref,
-                }
-
-    return None
