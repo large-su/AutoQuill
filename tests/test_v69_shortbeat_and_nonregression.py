@@ -155,7 +155,7 @@ class ShortBeatAndNonRegressionV69Test(unittest.TestCase):
         policy = resolve_studio_length_policy("有没有让人欲罢不能的甜宠故事？")
         self.assertEqual(policy["target"], (7000, 9200))
         self.assertEqual(policy["target_chapters"], 8)
-        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (6000, 3500, 11500))
+        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (3000, 3000, 11500))
 
 
 class ReferenceCorpusAndRelayToggleV69Test(unittest.TestCase):

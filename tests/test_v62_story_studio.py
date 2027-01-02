@@ -83,7 +83,7 @@ class ConfigAndLength(unittest.TestCase):
         self.assertEqual(policy["target"], (7000, 9200))
         self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"],
                           policy["min_chapters"], policy["target_chapters"]),
-                         (6000, 3500, 11500, 5, 8))
+                         (3000, 3000, 11500, 5, 8))
         self.assertTrue(resolve_studio_length_policy("最多1200字")["short_form"])
         self.assertIsNone(resolve_studio_length_policy("至少8000字")["ceiling"])
         for title, size, valid in (("4000-5000字", 4000, True), ("4000-5000字", 5001, False),
@@ -93,6 +93,29 @@ class ConfigAndLength(unittest.TestCase):
             self.assertEqual(not checks["hard_issues"], valid)
             if valid:
                 self.assertFalse(studio.structural_issues(checks["soft_issues"]))
+
+    def test_regular_floor_counts_body_after_formatting_without_padding(self):
+        for size in (2999, 3000, 3400, 5000):
+            with self.subTest(size=size):
+                parts = [f"{i}\n\n" + "我走回了家。" * 99 + "我敲了敲门。" for i in range(1, 6)]
+                story = "\n\n".join(parts)
+                if size < 3000:
+                    story = story[:-2] + "。"
+                elif size > 3000:
+                    story += "\n\n" + "我回家。" * ((size - 3000) // 4)
+                checks = studio.deterministic_studio_check(story, "温情故事")
+                self.assertEqual(checks["stats"]["body_chars"], size)
+                self.assertEqual(bool(checks["hard_issues"]), size < 3000, checks)
+                self.assertFalse(studio.structural_issues(checks["soft_issues"]))
+
+    def test_regular_minimum_does_not_let_cutoff_endings_through(self):
+        story = "\n\n".join(f"{i}\n\n" + LINE * 30 for i in range(1, 6))
+        for tail in ("我转身，", "「这", "6"):
+            with self.subTest(tail=tail):
+                checks = studio.deterministic_studio_check(story + "\n\n" + tail, "温情故事")
+                self.assertTrue(any("截断" in item for item in checks["hard_issues"]), checks)
+        checks = studio.deterministic_studio_check(story + "\n\n「我回来了。」", "温情故事")
+        self.assertFalse(checks["hard_issues"], checks)
 
 
 class CraftAndPrivacy(unittest.TestCase):
@@ -368,6 +391,20 @@ class StudioExecution(unittest.TestCase):
         settings.STORY_STUDIO_MAX_WEB_SENDS = 0
         self.assertFalse(studio.run_story_studio("题目")["ok"])
         self.writer.generate.assert_called_once()
+
+    def test_web_compact_story_needs_no_expansion_but_cutoff_still_blocks(self):
+        config.LLM_MODE = "web"
+        settings.STORY_STUDIO_MAX_WEB_SENDS = 1
+        compact = "\n\n".join(f"{i}\n\n" + "\n\n".join([LINE] * 40) for i in range(1, 6))
+        self.assertTrue(3000 < len(compact) < 6000)
+        self.writer.generate.side_effect = [compact, compact + "\n\n「这"]
+        result = studio.run_story_studio("题目")
+        self.assertTrue(result["ok"], result["failure_reason"])
+        self.assertEqual(result["studio_meta"]["web_sends"], 1)
+        cutoff = studio.run_story_studio("题目")
+        self.assertFalse(cutoff["ok"])
+        self.assertIn("截断", cutoff["failure_reason"])
+        self.api.assert_not_called()
 
     def test_web_hybrid_aux_only_draft_and_polish_use_writer(self):
         # v6.6 严格双路由隔离：网页路由即使历史 hybrid 开关为 True 也绝不调用 API

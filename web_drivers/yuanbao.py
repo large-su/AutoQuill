@@ -1,7 +1,7 @@
 import re
 import time
 
-from web_drivers.account_status import account_entrypoints
+from web_drivers.account_status import account_entrypoints, require_ready, wait_for_account
 from web_drivers.browser_pool import WebResponseInterrupted
 from web_drivers.text_chat import ConfiguredTextChatDriver
 
@@ -9,6 +9,7 @@ from web_drivers.text_chat import ConfiguredTextChatDriver
 class YuanbaoDriver(ConfiguredTextChatDriver):
     provider_name = "Yuanbao"
     empty_reply_timeout = 90
+    idle_reply_grace = 12
     input_selectors = ("div.ql-editor[contenteditable='true']",)
     new_chat_selectors = (".yb-new-chat-entry__item[aria-label='新建对话']", "[aria-label='新建对话']")
     send_selectors = ("#yuanbao-send-btn[aria-label='发送']",)
@@ -19,6 +20,10 @@ class YuanbaoDriver(ConfiguredTextChatDriver):
     # Official chat bundle creates this div with aria-label "停止回答" while
     # streaming (and "发送" at rest); it is not a generic text guess.
     stop_selectors = ("#yuanbao-send-btn[aria-label='停止回答']",)
+
+    def _after_navigation(self, page):
+        state = wait_for_account(self.provider_name, self._get_browser().context, page)
+        require_ready(self.provider_name, state)
 
     def _done_visible(self):
         # The same official control changes its label back to 发送 at rest.

@@ -23,6 +23,27 @@ class AccountStatusTests(unittest.TestCase):
         with patch.object(pool, "safe_evaluate", return_value=facts):
             return accounts.inspect_account(name, self.context, self.page)["status"]
 
+    def test_login_check_does_not_replace_the_last_actual_reply(self):
+        from web_drivers.yuanbao import YuanbaoDriver
+        from core.task_context import WebReplyStalled
+        driver = YuanbaoDriver({})
+        login = accounts.remember_status("Yuanbao", "ready")
+        self.assertIn("未测试回复", login["message"])
+        with patch.object(driver, "_generate_once", side_effect=WebReplyStalled("不可回显的内容")):
+            with self.assertRaises(WebReplyStalled):
+                driver.generate("私有题目")
+        after = accounts.remember_status("Yuanbao", "ready")
+        self.assertEqual(after["status"], "ready")
+        self.assertEqual(after["last_reply"], "思考后无正文")
+        self.assertNotIn("不可回显", str(after))
+        self.assertNotIn("last_reply", accounts.remember_status("Doubao", "ready"))
+        with patch.object(driver, "_generate_once", return_value="私有正文"):
+            self.assertEqual(driver.generate("私有题目"), "私有正文")
+        last = accounts.get_account_status("Yuanbao")
+        self.assertEqual(last["last_reply"], "已收到回复")
+        self.assertGreater(last["last_reply_at"], 0)
+        self.assertNotIn("私有", str(last))
+
     def test_guest_composer_and_tracking_cookie_are_not_login(self):
         self.context.cookies.return_value = [{"name": "tracking", "value": "private", "domain": ".doubao.com"}]
         self.assertEqual(self.inspect({"composer": True}), "unknown")

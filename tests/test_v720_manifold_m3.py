@@ -54,7 +54,7 @@ GOOD_DIRECT_STORY = (
 SHORT_DIRECT_STORY = (
     "答应帮闺蜜搅黄一场相亲时，我压根没想过对面坐着的是老熟人。\n\n"
     + "\n\n".join(
-        f"{i}\n\n" + "\n\n".join([DIRECT_LINE] * 20)
+        f"{i}\n\n" + "\n\n".join([DIRECT_LINE] * 14)
         for i in range(1, 7)
     )
 )
@@ -454,8 +454,7 @@ class DirectStudioFlowTest(unittest.TestCase):
         self.assertEqual(self.api.call_count, 3)
 
     def test_direct_short_story_below_floor_triggers_expansion_revision(self):
-        self.assertLess(len(SHORT_DIRECT_STORY), 6000)
-        self.assertGreaterEqual(len(SHORT_DIRECT_STORY), 3500)
+        self.assertLess(len(SHORT_DIRECT_STORY), 3000)
         self.api.side_effect = [
             (SHORT_DIRECT_STORY, 0.2, None),
             (v8_gate(9, 9, 8, 8, 8), 0.1, None),
@@ -522,8 +521,8 @@ class DirectStudioFlowTest(unittest.TestCase):
         }, ensure_ascii=False)
         self.assertIsNone(studio._parse_review(missing_hd, GOOD_DIRECT_STORY, require_v8=True))
 
-        # P1-04 & length policy separation (6,000-char Yanxuan floor restored per P1-B)
-        self.assertEqual(resolve_studio_length_policy("现代故事")["floor"], 6000)
+        # The regular acceptance floor is independent of the writing target.
+        self.assertEqual(resolve_studio_length_policy("现代故事")["floor"], 3000)
         third_person = GOOD_DIRECT_STORY.replace("我", "她")
         chk_3p = studio.deterministic_studio_check(
             third_person, "有没有能把你甜哭的故事?",

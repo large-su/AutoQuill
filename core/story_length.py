@@ -70,7 +70,7 @@ def resolve_studio_length_policy(title):
                     target=bounds, floor=low, hard_floor=low, ceiling=high,
                     min_chapters=0, target_chapters=None)
     return dict(explicit=False, short_form=False, target=(7000, 9200),
-                floor=6000, hard_floor=3500, ceiling=11500,
+                floor=3000, hard_floor=3000, ceiling=11500,
                 min_chapters=5, target_chapters=8)
 
 
@@ -96,10 +96,10 @@ def is_explicit_short_form(question):
     return bool(re.search(r'(?<!\d)\d{1,3}\s*字(?!\d)', text))
 
 
-def body_chars(story):
+def body_chars(story, *, skip_all_headings=False):
     from core.story_text import is_chapter_heading_line
     body = '\n'.join(line for line in story.splitlines()
-                     if not (line.lstrip().startswith('#')
+                     if not ((skip_all_headings or line.lstrip().startswith('#'))
                              and is_chapter_heading_line(line)))
     return len(re.sub(r'\s+', '', body))
 

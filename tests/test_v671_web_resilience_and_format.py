@@ -377,7 +377,7 @@ class BrowserHygieneAndEdgeUATest(unittest.TestCase):
 class LengthSectionsAndCommaFormatV671Test(unittest.TestCase):
     def test_long_9960_regular_story_passes_length_policy(self):
         policy = resolve_studio_length_policy("有没有反转超爽的悬疑故事？")
-        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (6000, 3500, 11500))
+        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (3000, 3000, 11500))
 
         # 9960-char 8-section story passes!
         long_story = (
@@ -543,13 +543,12 @@ class CodexAuditP1RegressionsV671Test(unittest.TestCase):
             "半夜手机一震，陌生人发来我家里客厅此刻的监控画面。\n\n"
             + "\n\n".join(
                 f"{i}\n\n" + "\n\n".join(
-                    ["我盯着屏幕角落那只茶杯，反手把门锁扣死，等着楼道里那阵脚步停在门口。"] * 27
+                    ["我盯着屏幕角落那只茶杯，反手把门锁扣死，等着楼道里那阵脚步停在门口。"] * 15
                 )
                 for i in range(1, 6)
             )
         )
-        self.assertGreater(len(short_draft), 3500)
-        self.assertLess(len(short_draft), 6000)
+        self.assertLess(len(short_draft), 3000)
         with ExitStack() as stack:
             enter = stack.enter_context
             enter(patch.multiple(config, LLM_MODE="web", LLM_API_KEY="sk-unused"))
@@ -632,7 +631,7 @@ class CodexAuditP1RegressionsV671Test(unittest.TestCase):
             calls, "有没有反转悬疑故事？", "", cand, run_remote_review=False,
         )
         self.assertIs(rescued, cand)
-        self.assertTrue(any("篇幅" in s for s in rescued.structural))
+        self.assertTrue(any("篇幅不足3000字" in s for s in rescued.hard))
 
         # Repro B: API verified bugs preserved even when quote crosses inserted section boundary
         paras = [

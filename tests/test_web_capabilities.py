@@ -43,7 +43,7 @@ class WebCapabilitiesTest(unittest.TestCase):
         }
 
     def test_selection_requires_ready_catalog_and_bound_option(self):
-        with self.assertRaisesRegex(ValueError, "先检查状态"):
+        with self.assertRaisesRegex(ValueError, "刷新模型选项"):
             capabilities.save_provider_selection("TestSite", "story-pro", {})
         capabilities.remember_catalog("TestSite", self.catalog())
         saved = capabilities.save_provider_selection("TestSite", "story-pro",
@@ -80,7 +80,7 @@ class WebCapabilitiesTest(unittest.TestCase):
             failed = capabilities.refresh_capabilities("TestSite", object())
         self.assertEqual(failed["status"], "error")
         self.assertNotEqual(failed["status"], "ready")
-        with self.assertRaisesRegex(ValueError, "先检查状态"):
+        with self.assertRaisesRegex(ValueError, "刷新模型选项"):
             capabilities.save_provider_selection("TestSite", "story-pro", {})
 
     def test_selections_are_independent_per_site(self):

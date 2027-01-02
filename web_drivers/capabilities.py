@@ -41,7 +41,7 @@ def get_provider_settings(name):
             "status": "not_checked", "checked_at": None, "models": [],
             "current": {"model": "", "options": {}},
             "changes": {"added": [], "removed": []},
-            "message": "请检查状态，刷新网页内可用模型和选项",
+            "message": "点击“刷新模型选项”查看该网站的可用模型和回答模式",
         }
         selection = _read(_selection_file()).get(name) or {"model": "", "options": {}}
         return copy.deepcopy({"provider": name, "selection": selection,
@@ -51,10 +51,10 @@ def get_provider_settings(name):
 
 def validate_selection(catalog, model, options):
     if catalog.get("status") != "ready":
-        raise ValueError("请先检查状态，刷新网页内可用模型")
+        raise ValueError("请先点击“刷新模型选项”，确认网页内可用模型")
     match = next((m for m in catalog.get("models", []) if m["id"] == model), None)
     if not match:
-        raise ValueError("所选模型已不可用，请检查状态后重新选择")
+        raise ValueError("所选模型已不可用，请刷新模型选项后重新选择")
     if match.get("selectable") is False:
         raise ValueError(match.get("unsupported_reason") or "该模型不支持当前文字工作流")
     if not isinstance(options, dict):

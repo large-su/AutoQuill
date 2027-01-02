@@ -124,7 +124,7 @@ class StudioZhihuSpecIntegrationTest(unittest.TestCase):
     def test_studio_length_policy_and_prompts_embed_zhihu_spec(self):
         policy = resolve_studio_length_policy("有没有让人欲罢不能的悬疑故事？")
         self.assertEqual(policy["target"], (7000, 9200))
-        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (6000, 3500, 11500))
+        self.assertEqual((policy["floor"], policy["hard_floor"], policy["ceiling"]), (3000, 3000, 11500))
         self.assertEqual((policy["min_chapters"], policy["target_chapters"]), (5, 8))
 
         prompt = studio.build_relay_prompt("有没有高反转的悬疑故事？")

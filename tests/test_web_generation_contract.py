@@ -25,6 +25,45 @@ class _Driver(WebLLMDriver):
 
 
 class GenerationContractTests(unittest.TestCase):
+    def test_yuanbao_finished_thinking_but_no_reply_is_not_continued_thinking(self):
+        driver = YuanbaoDriver({"max_wait": 480, "poll_interval": 2})
+        sample = {"thinking_chars": 15820, "generating": True}
+        driver._generation_probe = lambda: dict(sample)
+        with mock.patch("web_drivers.base.time.time", return_value=1000) as clock:
+            self.assertEqual(driver.poll_generation()["state"], "thinking")
+            sample.update(generating=False, done=True)
+            clock.return_value += 30
+            self.assertEqual(driver.poll_generation()["state"], "waiting")
+            clock.return_value += 11
+            self.assertEqual(driver.poll_generation()["state"], "waiting")
+            clock.return_value += 1
+            result = driver.poll_generation()
+            self.assertEqual(result["timeout_kind"], "stalled")
+            self.assertIn("15820", result["error"])
+            self.assertIn("已停止", result["error"])
+
+    def test_yuanbao_waits_for_late_body_and_never_treats_idle_send_as_a_reply(self):
+        driver = YuanbaoDriver({"max_wait": 480, "poll_interval": 2})
+        sample = {"done": True}
+        driver._generation_probe = lambda: dict(sample)
+        with mock.patch("web_drivers.base.time.time", return_value=1000) as clock:
+            driver.poll_generation()
+            clock.return_value += 76
+            self.assertEqual(driver.poll_generation()["timeout_kind"], "no_first_response")
+            driver.reset_generation_poll()
+            sample.update(thinking_chars=800)
+            driver.poll_generation()
+            clock.return_value += 10
+            sample.update(thinking_chars=1450)
+            driver.poll_generation()
+            clock.return_value += 8
+            self.assertNotEqual(driver.poll_generation()["state"], "failed")
+            sample.update(text="后来，她真的来了。")
+            for _ in range(3):
+                clock.return_value += 2
+                last = driver.poll_generation()
+            self.assertEqual(last["state"], "completed")
+
     def test_yuanbao_stalled_thinking_leaves_time_for_recovery(self):
         from core.task_context import WebReplyStalled
         driver = YuanbaoDriver({"poll_interval": 2, "max_wait": 600})

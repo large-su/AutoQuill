@@ -179,10 +179,10 @@ class PromptRelayTests(unittest.TestCase):
 
     def test_section_rescue_requires_original_floor_and_regular_title(self):
         task_id = self.prepare()
-        short = "\n".join([PARAGRAPH] * 120)[:5999]
+        short = "\n".join([PARAGRAPH] * 120)[:2999]
         result = relay.check_relay_story(task_id, short)["check_result"]
         self.assertFalse(result["rescued_sections"])
-        self.assertTrue(any("篇幅" in issue for issue in result["structural_issues"]))
+        self.assertTrue(any("篇幅不足3000字" in issue for issue in result["hard_issues"]))
         long = "\n\n".join([PARAGRAPH] * 135)
         result = relay.check_relay_story(task_id, long)["check_result"]
         self.assertTrue(result["rescued_sections"])

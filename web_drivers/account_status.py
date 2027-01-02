@@ -18,7 +18,7 @@ _SITES = {
     "Aizex": ("aizex.net",),
 }
 _MESSAGES = {
-    "ready": "已登录，聊天界面可用",
+    "ready": "已登录，未测试回复",
     "logged_out": "尚未登录，请打开网页登录",
     "restricted": "平台提示账号受限，请到官网查看说明或申诉，或手动选择其他模型",
     "rate_limited": "平台提示访问过于频繁，已自动暂停发送以保护账号，请稍后再试",
@@ -90,8 +90,25 @@ def remember_status(name, status, message=None):
     result = {"provider": name, "status": status,
               "message": message or _MESSAGES[status], "checked_at": time.time()}
     with _lock:
+        # Navigation can temporarily show a guest page. An account check is
+        # never a new generation result, even when the check succeeds.
+        previous = _states.get(name, {})
+        if "last_reply" in previous:
+            result.update(last_reply=previous["last_reply"], last_reply_at=previous["last_reply_at"])
         _states[name] = result
     return dict(result)
+
+
+def remember_reply(name, outcome):
+    """Only retain the last public outcome of this run, never the prompt or reply."""
+    if name not in _SITES:
+        return
+    label = {"ok": "已收到回复", "empty": "思考后无正文", "interrupted": "回复中断",
+             "timeout": "等待超时", "no_first_response": "未收到响应"}[outcome]
+    with _lock:
+        status = _states.get(name) or {"provider": name, "status": "unknown",
+                                       "message": "尚未检查", "checked_at": None}
+        _states[name] = dict(status, last_reply=label, last_reply_at=time.time())
 
 
 def get_account_status(name):
@@ -207,6 +224,19 @@ def _record_visit(name, login, status):
         pass
 
 
+def wait_for_account(name, context, page, *, timeout=8, login=False, strict=False):
+    """元宝加载时可能先显示访客界面，再恢复账号。只在导航阶段等待，发送前仍须确认。"""
+    result = None
+    for _ in page_polls(page, seconds=timeout, interval_ms=250 if strict else 500):
+        result = inspect_account(name, context, page, require_token=strict)
+        status = result["status"]
+        if status in ("ready", "restricted", "rate_limited"):
+            break
+        if not login and (status == "challenge" or (status == "logged_out" and name != "Yuanbao")):
+            break
+    return result or remember_status(name, "unknown")
+
+
 def _inspect_in_context(name, context, timeout=8, *, login_browser=None, discover=False):
     """独立登录窗口和任务浏览器使用相同的站点识别、状态轮询与临时页收尾。"""
     from playwright.sync_api import TimeoutError as NavigationTimeout
@@ -229,23 +259,15 @@ def _inspect_in_context(name, context, timeout=8, *, login_browser=None, discove
                 pass  # 导航超时后仍可能有完整可用的聊天页面。
 
         strict = name == "DeepSeek" and not (login or discover)
-        for _ in page_polls(page, seconds=timeout, interval_ms=250 if strict else 500):
-            result = inspect_account(name, context, page, require_token=strict)
-            status = result["status"]
-            if status == "ready":
-                if login:
-                    login_browser.save_storage_state()
-                if discover:
-                    from web_drivers.capabilities import refresh_capabilities
-                    result["capabilities"] = refresh_capabilities(name, page)
-                    with _lock:
-                        _states[name] = dict(result)
-                break
-            if status in ("restricted", "rate_limited") or (
-                    not login and status in ("logged_out", "challenge")):
-                break
-        if result is None:
-            result = remember_status(name, "unknown")
+        result = wait_for_account(name, context, page, timeout=timeout, login=login, strict=strict)
+        if result["status"] == "ready":
+            if login:
+                login_browser.save_storage_state()
+            if discover:
+                from web_drivers.capabilities import refresh_capabilities
+                result["capabilities"] = refresh_capabilities(name, page)
+                with _lock:
+                    _states[name] = dict(result)
     except pool.WorkflowCancelled:
         raise
     except tuple(_ACCOUNT_ERRORS.values()) as exc:
@@ -294,6 +316,9 @@ def check_account(name, refresh=True):
 
 
 def login_account(name, timeout=300):
+    # A new sign-in can change the account.
+    with _lock:
+        _states.pop(name, None)
     result = _visit(name, login=True, timeout=timeout, discover=True)
     return result["status"] == "ready", result["message"]
 

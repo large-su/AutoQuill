@@ -244,7 +244,8 @@ class ConfiguredStudioAttemptsTest(unittest.TestCase):
         return result
 
     def test_third_attempt_repairs_same_short_draft_and_gets_new_review(self):
-        short = "我把行车单推回去，她却把车钥匙攥在了手里。\n\n" * 195
+        # 有分节但不足五节，不能用「完全漏编号」的本地修复代替修订。
+        short = "1\n\n" + "我把行车单推回去，她却把车钥匙攥在了手里。\n\n" * 195
         r = self.run_planned(3, short[:3100], v8_gate(tp=6), short, v8_gate(8, 7, 8, 9, 9),
                              GOOD_STORY, v8_gate())
         self.assertTrue(r["ok"], r["failure_reason"])
@@ -257,11 +258,23 @@ class ConfiguredStudioAttemptsTest(unittest.TestCase):
         self.assertEqual(r["studio_meta"]["attempts"], 3)
 
     def test_one_attempt_means_no_rewrite_and_all_blockers_are_visible(self):
-        r = self.run_planned(1, "我看着他把车开出了停车场。\n\n" * 300, v8_gate(tp=7))
+        # 超过上限且题意不足，两项都应可见。
+        r = self.run_planned(1, "我看着他把车开出了停车场。\n\n" * 800, v8_gate(tp=7))
         self.assertEqual(self.stages, ["plan", "draft", "review"])
         self.assertFalse(r["ok"])
         self.assertIn("题意兑现", r["failure_reason"])
         self.assertIn("篇幅", r["failure_reason"])
+
+    def test_compact_story_still_needs_title_promise_but_no_length_rewrite(self):
+        story = "\n\n".join(f"{i}\n\n" + (LINE + "\n\n") * 21 for i in range(1, 6))
+        self.assertTrue(3000 <= len(LINE) * 21 * 5 < 3500)
+        passed = self.run_planned(3, story, v8_gate())
+        self.assertTrue(passed["ok"], passed["failure_reason"])
+        self.assertEqual(self.stages, ["plan", "draft", "review"])
+        held = self.run_planned(1, story, v8_gate(tp=7))
+        self.assertFalse(held["ok"])
+        self.assertIn("题意兑现", held["failure_reason"])
+        self.assertNotIn("篇幅", held["failure_reason"])
 
     def test_weaker_revision_does_not_consume_the_remaining_chance(self):
         first = GOOD_STORY[:5300]

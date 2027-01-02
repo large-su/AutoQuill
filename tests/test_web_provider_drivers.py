@@ -15,6 +15,42 @@ from web_drivers.chatglm import ChatGLMDriver
 
 
 class WebProviderDriverTests(unittest.TestCase):
+    def test_yuanbao_restores_login_after_guest_placeholder_in_both_paths(self):
+        from web_drivers import account_status as accounts
+        page = mock.Mock()
+        page.is_closed.return_value = False
+        ctx = mock.Mock()
+        ctx.new_page.return_value = page
+        driver = YuanbaoDriver(WEB_DRIVERS["Yuanbao"])
+        driver._browser = SimpleNamespace(context=ctx)
+        driver._page = page
+        for check in (True, False):
+            with self.subTest(check=check), mock.patch.object(accounts, "_record_visit"), \
+                    mock.patch.object(accounts, "inspect_account", side_effect=[
+                        {"status": x} for x in ("unknown", "logged_out", "logged_out", "ready")
+                    ]) as inspect:
+                if check:
+                    self.assertEqual(accounts._inspect_in_context("Yuanbao", ctx)["status"], "ready")
+                else:
+                    driver._after_navigation(page)
+                self.assertEqual(inspect.call_count, 4)
+
+    def test_yuanbao_guest_or_restriction_never_authorizes_sending(self):
+        from web_drivers import account_status as accounts
+        from web_drivers.browser_pool import WebAccountRestricted
+        for code, expected, calls in (("logged_out", WebLoginRequired, 3),
+                                      ("restricted", WebAccountRestricted, 1)):
+            page = mock.Mock()
+            page.is_closed.return_value = False
+            driver = YuanbaoDriver(WEB_DRIVERS["Yuanbao"])
+            driver._browser = SimpleNamespace(context=object())
+            driver._page = page
+            with mock.patch.object(accounts, "page_polls", return_value=range(3)), \
+                    mock.patch.object(accounts, "inspect_account", return_value={"status": code}) as probe:
+                with self.assertRaises(expected):
+                    driver._after_navigation(page)
+                self.assertEqual(probe.call_count, calls)
+
     def test_all_new_providers_are_configured_and_registered(self):
         for name, module, cls in (
             ("Kimi", "web_drivers.kimi", "KimiDriver"),

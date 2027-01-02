@@ -23,7 +23,7 @@ from core.llm_route import current_route, require_api_route, require_web_route
 from core.originality import (local_signals, mandated_opening_issue,
                               mandated_opening_text, opening_copy_signals)
 from core.recent_names import recent_character_names
-from core.story_length import (budget_instruction, explicit_range_issue,
+from core.story_length import (body_chars, budget_instruction, explicit_range_issue,
                                resolve_studio_length_policy)
 from core.task_context import WebReplyStalled, WebResponseInterrupted
 from core.story_text import (_quoted_mask, count_chapter_headings,
@@ -517,16 +517,21 @@ def deterministic_studio_check(story, title, ref_answer="", *, raw_length=None,
     if _BAD_OPENING.match(opening) and not (required and opening.startswith(required)):
         hard.append("删除格言、荐书说明或标签，直接从现场起笔")
     if not policy["explicit"]:
-        # 取原稿与终稿（去收尾标记后）的较小值：既不让排版垫高字数，也不让去标记后跌破下限
-        eff_final_len = len(final_for_bounds)
-        length = min(len(text), eff_final_len)
+        # 空行和章节号不能补足正文下限。上限仍沿用原稿与排版后总长。
+        length = min(body_chars(text, skip_all_headings=True),
+                     body_chars(final_for_bounds, skip_all_headings=True))
         if raw_length is not None:
             length = min(length, raw_length)
-        max_len = max(len(text), eff_final_len)
+        stats["body_chars"] = length
         if length < policy["hard_floor"]:
-            hard.append(f"常规故事不足{policy['hard_floor']}字，补全主角选择与结局")
-        if length < policy["floor"] or max_len > policy["ceiling"]:
-            soft.append(f"常规故事篇幅偏离{policy['floor']}～{policy['ceiling']}字")
+            hard.append(f"常规故事篇幅不足{policy['hard_floor']}字，补全主角选择与结局")
+        if max(len(text), len(final_for_bounds)) > policy["ceiling"]:
+            soft.append(f"常规故事篇幅偏离要求，超过{policy['ceiling']}字")
+        last = final_for_bounds.rstrip().rsplit("\n", 1)[-1]
+        if (is_chapter_heading_line(last) or last.endswith(("，", "、", "：", ",", ":"))
+                or (not last.endswith(("。", "！", "？", "…", "!", "?"))
+                    and re.search(r"(?:「[^」]*|“[^”]*)$", last))):
+            hard.append("正文末尾疑似截断，补全末段与结局")
         if chapters < policy["min_chapters"]:
             soft.append(f"章节不足{policy['min_chapters']}节，按事件发展分节")
         if chapters >= 3 and zh_audit["lead_chars"] > 320:
@@ -629,7 +634,7 @@ def _contract(title):
     else:
         low, high = policy["target"]
         length = (
-            f"目标 {low}–{high} 字（硬底线不少于 {policy['floor']} 字、不超过 {policy['ceiling']} 字，写透每场实戏，绝不缩水成大纲）；"
+            f"以 8000 字左右为目标（{low}–{high} 字，不超过 {policy['ceiling']} 字），写透每场实戏，绝不缩水成大纲；"
             "正文第 1 节前先写 140–230 字零数字高反差引言（严禁写出「导语：」「引子：」「正文：」等结构标签字样）；"
             "随后按剧情场景用纯数字 1、2、3… 独占一行自然分 7–9 节（不写 01、不加顿号/点/小标题），每节写足 800–1,000 字实戏。"
         )
@@ -1410,7 +1415,8 @@ def rescue_missing_sections(title, story, raw_length):
     """原稿达到常规下限且完全没有章节时才允许本地补号。"""
     from core.zhihu_format import auto_insert_section_numbers
     policy = resolve_studio_length_policy(title)
-    if policy["explicit"] or raw_length < policy["floor"] or count_chapter_headings(story):
+    if (policy["explicit"] or raw_length < policy["floor"] or count_chapter_headings(story)
+            or body_chars(story, skip_all_headings=True) < policy["floor"]):
         return story
     return auto_insert_section_numbers(
         story,

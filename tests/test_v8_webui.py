@@ -159,6 +159,31 @@ class FrontendSafetyTest(unittest.TestCase):
     def tearDown(self):
         self.assertEqual(self.errors, [])
 
+    def test_account_check_keeps_reply_result_and_reopening_refreshes_without_sending(self):
+        self.replies["/api/web-drivers"] = {
+            "current": "Yuanbao", "drivers": [{"name": "Yuanbao", "label": "元宝"}]}
+        self.replies["/api/mode"] = {"mode": "random", "strategy": "random"}
+        self.replies["/api/config"] = {"STORY_GENERATE_MAX_ATTEMPTS": 3}
+        account = {"provider": "Yuanbao", "status": "ready", "checked_at": 1800000000}
+        self.replies["/api/setup/status"]["web_accounts"] = [account]
+        api = "/api/setup/web-account-check"
+        self.replies[api] = account
+        self.open()
+        page = self.page
+        page.click("#btnSetup")
+        card = '#webDriverAccounts [data-driver="Yuanbao"]'
+        self.wait_text(card, "已登录，未测试回复")
+        self.assertEqual(page.input_value("#tun_STORY_GENERATE_MAX_ATTEMPTS"), "3")
+        self.assertEqual(self.writes, [])
+        account.update(last_reply="思考后无正文", last_reply_at=1800000001)
+        page.click(card + " [data-check]")
+        self.wait_text(card, "思考后无正文")
+        page.click("#settingsClose")
+        account.update(last_reply="已收到回复", last_reply_at=1800000100)
+        page.click("#btnSetup")
+        self.wait_text(card, "已收到回复")
+        self.assertEqual(self.writes, [(api, {"name": "Yuanbao"})])
+
     def test_changing_ids_reset_both_confirmations_and_failed_requests(self):
         page = self.page
         api = "/api/dashboard/delete-zhihu"

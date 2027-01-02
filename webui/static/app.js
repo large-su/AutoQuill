@@ -319,7 +319,7 @@ const TUNABLE_HINTS = {
   MAX_TOPIC_RETRY: "首答不合格时最多重试次数（默认 5）",
   MIN_ANSWER_LENGTH: "首答最短字数，低于则重试（默认 500）",
   MATERIAL_MIN_LIKES: "素材最低点赞门槛（默认 200；纯净模式同样生效）",
-  STORY_GENERATE_MAX_ATTEMPTS: "含首稿，默认 2 次。后续按需要修订同一篇，网页还受发送上限约束。",
+  STORY_GENERATE_MAX_ATTEMPTS: "含首稿，合格可提前结束。设 3 次即首稿加最多 2 次修订。网页每篇最多发送 3 次，单独构思会占 1 次。",
   CLEAN_MAX_GEN_ATTEMPTS: "含首稿在内的纯净创作上限；默认 2，即首稿加一次必要修复",
   STORY_EDITOR_ENABLE: "默认关闭。开启后每稿会额外请求全文精审；复核失败或不可用会留稿并停止发布",
 };
@@ -643,7 +643,10 @@ function renderWebPreferences(pref) {
   if (added.length) parts.push("新增：" + added.join("、"));
   if (removed.length) parts.push("移除：" + removed.join("、"));
   if (updated.length) parts.push("参数更新：" + updated.join("、"));
-  parts.push(validatedItem ? "当前模型与参数已有经典模式验收记录（版本 " + (validatedItem.version || "未知") + "）。" : "当前模型与参数尚未完成经典模式验收。");
+  if (selectedAvailable) {
+    parts.push(pref.selection?.model ? "已保存。下次网页生成时会先核对模型和回答模式。" : "未单独设置，跟随网站当前选择。");
+  }
+  if (validatedItem) parts.push("曾通过完整创作测试（版本 " + (validatedItem.version || "未知") + "）。");
   hintText.textContent = parts.join(" ");
 }
 
@@ -689,7 +692,7 @@ function renderWebDriverAccounts() {
     const cached = accounts.find(item => item.provider === driver.name);
     return '<span class="web-account-item" data-driver="' + esc(driver.name) + '">'
       + '<span title="' + esc(driver.description) + '">' + esc(driver.label || driver.name) + '</span>'
-      + '<button class="btn ghost" data-check>检查状态</button>'
+      + '<button class="btn ghost" data-check>检查登录</button>'
       + '<button class="btn primary">登录</button>'
       + '<span class="web-account-state">' + esc(formatWebAccountStatus(cached)) + '</span></span>';
   }).join("");
@@ -711,7 +714,15 @@ function setWebAccountStatus(name, text) {
 
 function formatWebAccountStatus(d) {
   if (!d) return "未检查";
-  const labels = {ready: "已登录", logged_out: "未登录", restricted: "账号受限",
+  if (d.status === "ready") {
+    if (d.capabilities?.status === "error") return "已登录，模型选项刷新失败";
+    if (!d.last_reply || !d.last_reply_at) return "已登录，未测试回复";
+    const time = new Date(d.last_reply_at * 1000).toLocaleTimeString("zh-CN", {
+      month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false
+    });
+    return "已登录 · 上次请求 " + time + " " + d.last_reply;
+  }
+  const labels = {logged_out: "未登录", restricted: "账号受限", rate_limited: "请求受限",
     challenge: "需要验证", busy: "浏览器忙", unknown: "暂无法确认"};
   return (labels[d.status] || "暂无法确认") + (d.message ? "：" + d.message : "");
 }
@@ -720,6 +731,9 @@ async function checkWebAccount(name) {
   setWebAccountStatus(name, "检查中…");
   try {
     const result = await postJson("/api/setup/web-account-check", { name });
+    if (setupCache && result.provider === name) {
+      setupCache.web_accounts = [...(setupCache.web_accounts || []).filter(a => a.provider !== name), result];
+    }
     setWebAccountStatus(name, formatWebAccountStatus(result));
     if (name === webDriverCurrent) loadWebPreferences(name);
   } catch (e) {
@@ -1488,8 +1502,8 @@ function renderModeCardState(st) {
   mcWeb.querySelector(".mc-d").textContent = checkError
     ? "登录状态检测暂不可用，请稍后重试。"
     : (restricted ? "账号受到平台限制，请查看平台提示或申诉，也可切换其他网页版模型。" :
-      (uncertain ? "登录状态暂无法确认，请点击对应模型的‘检查状态’。" :
-      (st.web_llm_logged_in ? "✓ 已登录该网页版大模型，可直接使用。" :
+      (uncertain ? "登录状态暂无法确认，请点击对应模型的‘检查登录’。" :
+      (st.web_llm_logged_in ? "✓ 已登录。检查登录不会发送消息，回复情况以实际生成为准。" :
       "免费。登录网页版大模型后由浏览器自动操作。")));
   if (restricted) {
     const b = $("btnWebLogin");
@@ -1631,8 +1645,10 @@ function setZhihuLoginState(text, kind) {
 async function refreshZhihuLoginState() {
   setZhihuLoginState("检测中…", "");
   try {
-    // 使用 fast=1 只读知乎登录状态，绝不在打开设置时同步拉起无头 Edge 探测大模型
+    // 只读登录和上次生成记录，打开设置不会拉起 Edge 或试发消息。
     const st = await getJson("/api/setup/status?fast=1");
+    setupCache = st;
+    renderWebDriverAccounts();
     if (!st.zhihu_logged_in) {
       setZhihuLoginState("未登录（点右侧「重新登录知乎」）", "err");
     } else if (st.zhihu_login_stale) {

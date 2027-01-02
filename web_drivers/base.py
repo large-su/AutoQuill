@@ -111,6 +111,7 @@ class WebLLMDriver:
 
     # Sites with a measurable reasoning stream can bound a frozen, empty reply.
     empty_reply_timeout = 0
+    idle_reply_grace = 0  # Some sites reuse the idle Send button as their done indicator.
 
     def __init__(self, config):
         self.config = config or {}
@@ -443,7 +444,7 @@ class WebLLMDriver:
         tracker["stop_seen"] = tracker["stop_seen"] or active
         tracker["response_seen"] = (
             tracker.get("response_seen", False)
-            or bool(text or thinking or active or done)
+            or bool(text or thinking or active or (done and not self.idle_reply_grace))
         )
         progressed = (text != tracker["previous"]
                       or thinking != tracker["previous_thinking"])
@@ -453,6 +454,7 @@ class WebLLMDriver:
             tracker["stable"] = 0
         else:
             tracker["stable"] += 1
+        idle_after_thought = False
         if self.empty_reply_timeout:
             # A re-render may briefly hide the reasoning and then restore it.
             # Only a new high-water mark buys more time. Once any reply body
@@ -462,6 +464,12 @@ class WebLLMDriver:
                 tracker["last_thought_at"] = now
             if text:
                 tracker["body_seen"] = True
+            idle_after_thought = bool(self.idle_reply_grace and done and not active
+                                      and "last_thought_at" in tracker and not tracker.get("body_seen"))
+            if not idle_after_thought or progressed:
+                tracker.pop("idle_since", None)
+            if idle_after_thought:
+                tracker.setdefault("idle_since", now)
         facts.update(text=text, thinking_chars=thinking, generating=active, done=done)
         completed = self._generation_completed(facts, tracker)
         elapsed = now - tracker["started_at"]
@@ -480,12 +488,17 @@ class WebLLMDriver:
         elif elapsed >= limit:
             state = "failed"
             timeout_kind = "deadline"
+        elif idle_after_thought and now - tracker["idle_since"] >= self.idle_reply_grace:
+            state = "failed"
+            timeout_kind = "stalled"
         elif (self.empty_reply_timeout and not tracker.get("body_seen") and "last_thought_at" in tracker
               and now - tracker["last_thought_at"] >= self.empty_reply_timeout):
             state = "failed"
             timeout_kind = "stalled"
         elif text:
             state = "generating"
+        elif idle_after_thought:
+            state = "waiting"
         elif thinking or active:
             state = "thinking"
         else:
@@ -497,9 +510,12 @@ class WebLLMDriver:
                     f"{getattr(self, 'provider_name', type(self).__name__)} "
                     f"发送后 {int(elapsed)}s 内无响应（正文 0 字、思考 0 字符），已提前停止等待"
                 )
+            elif timeout_kind == "stalled" and idle_after_thought:
+                err_msg = (f"{self.provider_name} 已停止输出，思考 {tracker['peak_thinking']} 字符，"
+                           "仍无正文，未采用空回复")
             elif timeout_kind == "stalled":
                 err_msg = (f"{self.provider_name} 连续 {self.empty_reply_timeout} 秒"
-                           "无正文，思考也未增长，已停止等待")
+                           f"无正文，思考停在 {tracker['peak_thinking']} 字符，已停止等待")
             else:
                 err_msg = f"生成超时（{int(limit)}s）"
         snapshot = {
@@ -650,14 +666,29 @@ class WebLLMDriver:
         v6.6 去风控纪律：默认禁止响应中断后的隐式自动重发（WEB_ALLOW_AUTOMATIC_RESEND=False），
         由上层预算明确决定是否需要操作。
         """
+        from core.task_context import WebGenerationTimeout, WebReplyStalled
+        from web_drivers.account_status import remember_reply
         from web_drivers.browser_pool import WebResponseInterrupted
+        name = getattr(self, "provider_name", "")
         max_attempts = 2 if self._auto_resend_enabled() else 1
         for attempt in range(max_attempts):
             try:
-                return self._generate_once(prompt, reuse_session=reuse_session)
+                reply = self._generate_once(prompt, reuse_session=reuse_session)
+                if reply:
+                    remember_reply(name, "ok")
+                return reply
+            except WebReplyStalled:
+                remember_reply(name, "empty")
+                raise
+            except WebGenerationTimeout:
+                timed_out = self.active_generation_status() or {}
+                no_response = timed_out.get("timeout_kind") == "no_first_response"
+                remember_reply(name, "no_first_response" if no_response else "timeout")
+                raise
             except WebResponseInterrupted:
                 self._mark_session_broken()
                 if attempt + 1 >= max_attempts:
+                    remember_reply(name, "interrupted")
                     raise
                 log.warning("%s 本轮响应中断，保留诊断内容并在原模型重试一次",
                             getattr(self, 'provider_name', type(self).__name__))

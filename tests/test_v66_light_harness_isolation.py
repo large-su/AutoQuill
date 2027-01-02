@@ -62,7 +62,7 @@ def _build_diverse_clean_story():
             "我靠着廊柱看尽他们慌乱。心里反倒踏实下来。下一步该怎么落子早已有数。",
             "人群散了。老宅的湿寒也散了。剩下的只有他们算计落空后的漫长煎熬。",
         ])
-        # 为常规字数门（3000~5200 字）提供充实且短拍利落的情节描写
+        # 正文在 3000 到 6000 字之间，用于检查完整短稿不会被强制扩写。
         elaboration = (
             "老巷往里走，青苔爬满木门。街坊们三三两两挤在门槛边。都在议论刚才正堂里的变故。\n\n"
             "从前总以为忍让能换安生。可今晚亲眼看着他们为张旧契互咬。我才算明白退步只会喂大贪心。\n\n"
@@ -488,12 +488,15 @@ class LightweightWebWorkflowQualityTest(unittest.TestCase):
             iso = enter(patch("web_drivers.generate_isolated", side_effect=AssertionError("零并发复核页")))
             result = studio.run_story_studio("有没有高反转的现实心理悬疑故事？")
 
-        self.assertFalse(result["ok"], result)
-        self.assertIn(result["disposition"], {"HOLD_QUALITY", "GENERATION_FAILED"})
-        self.assertEqual(result["studio_meta"]["web_sends"], 2)
+        from core.story_length import body_chars
+        self.assertTrue(3000 <= body_chars(CLEAN_STORY, skip_all_headings=True) < 6000)
+        self.assertTrue(result["ok"], result["failure_reason"])
+        self.assertEqual(result["disposition"], "PASS")
+        self.assertEqual(result["studio_meta"]["web_sends"], 1)
         self.assertFalse(result["studio_meta"]["polished"])
         self.assertEqual(result["studio_meta"]["execution_mode"], "web_direct")
-        self.assertIn("定向修订", writer.generate.call_args.args[0])
+        writer.generate.assert_called_once()
+        self.assertNotIn("定向修订", writer.generate.call_args.args[0])
         iso.assert_not_called()
 
     def test_web_studio_turn2_falls_back_to_standalone_polish_when_session_broken(self):
@@ -513,7 +516,8 @@ class LightweightWebWorkflowQualityTest(unittest.TestCase):
             writer.generate.side_effect = [draft_with_issue, CLEAN_STORY]
             result = studio.run_story_studio("有没有让人后背发凉的民俗灵异故事？")
 
-        self.assertFalse(result["ok"], result)
+        self.assertTrue(result["ok"], result["failure_reason"])
+        self.assertTrue(result["studio_meta"]["polished"])
         self.assertEqual(writer.generate.call_count, 2)
         second_prompt = writer.generate.call_args_list[1].args[0]
         # 会话不可复用时，绝不能发送“刚才这篇”，必须携带完整原稿做独立局部修订
