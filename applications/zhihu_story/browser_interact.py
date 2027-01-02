@@ -22,9 +22,13 @@
 import logging
 import re
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 from core.checkin import follow_state, vote_state
+from core.task_context import check_cancel
+from core.zhihu_links import normalize_answer_url
+from .browser_utils import INTERACTION_ABORTS, extract_answer_id, require_login
 
 log = logging.getLogger(__name__)
 
@@ -64,7 +68,7 @@ TASK_KEY_PATTERNS = (
 )
 
 # 打卡页上「已完成」的按钮文案（其余（去发布/去评论…）= 未完成）
-DONE_TEXTS = ('已完成', '已完成')
+DONE_TEXTS = ('已完成',)
 
 
 def checkin_task_key(title):
@@ -159,16 +163,6 @@ def parse_comment_time(text, now=None):
     return None
 
 
-def normalize_answer_url(href):
-    '''回答链接 → 绝对 URL（评论卡片里的 href 可能是 // 或 / 开头）。'''
-    h = str(href or '').strip()
-    if h.startswith('//'):
-        return 'https:' + h
-    if h.startswith('/'):
-        return 'https://www.zhihu.com' + h
-    return h
-
-
 def comment_key(answer_url, author, text):
     '''评论去重键：回答 + 作者 + 正文归一化后取短哈希。'''
     import hashlib
@@ -181,21 +175,20 @@ def comment_key(answer_url, author, text):
 def parse_manage_card(raw, now=None):
     '''评论管理页卡片 → 归一化 dict（纯逻辑，可单测）。'''
     card = raw or {}
-    lines = [normalize_button_text(x) for x in (card.get('lines') or [])]
-    lines = [x for x in lines if x]
-    time_text = ''
-    for x in lines:
-        if parse_comment_time(x, now=now) is not None and not x.startswith('《'):
-            time_text = x
-            break
-    text = normalize_button_text(card.get('text'))
-    if not text:                        # 兜底：正文 = 时间行之后、按钮行之前那段
-        skip = ('喜欢', '回复', '推荐', '评论了你的回答')
-        body = [x for x in lines if x not in skip and not x.startswith('《')
-                and x != time_text and x != normalize_button_text(card.get('author'))]
-        text = ' '.join(body[:1])
-    answer_url = normalize_answer_url(card.get('answer_href'))
+    lines = list(filter(None, map(normalize_button_text, card.get('lines') or [])))
     author = normalize_button_text(card.get('author'))
+    time_text, when = '', None
+    for line in lines:
+        if not line.startswith('《'):
+            when = parse_comment_time(line, now=now)
+            if when is not None:
+                time_text = line
+                break
+    text = normalize_button_text(card.get('text'))
+    if not text:
+        skip = ('喜欢', '回复', '推荐', '评论了你的回答', time_text, author)
+        text = next((x for x in lines if x not in skip and not x.startswith('《')), '')
+    answer_url = normalize_answer_url(card.get('answer_href'))
     return {
         'index': int(card.get('index') or 0),
         'author': author,
@@ -203,7 +196,7 @@ def parse_manage_card(raw, now=None):
         'answer_url': answer_url,
         'answer_title': normalize_button_text(card.get('answer_title')),
         'time_text': time_text,
-        'time': parse_comment_time(time_text, now=now),
+        'time': when,
         'text': text,
         'key': comment_key(answer_url, author, text),
     }
@@ -317,14 +310,25 @@ _CLICK_INTERACT_JS = _js('arg', '''
 # 评论管理页卡片内的「回复」：按评论正文定位卡片 → 点它的「回复」按钮
 #   —— 2026-09-27：评论就是从管理页挑的，在这里回复最稳（回答页只渲染前 N 条，
 #      评论一多就「找不到这条评论」）。
-_MANAGE_CARD_REPLY_JS = _js('target', '''
-  const want = flat(target);
+_MANAGE_CARD_FIELDS = '''
   const cards = Array.from(document.querySelectorAll('.CommentManage-CommentCard'));
-  let card = null;
-  for (let i = 0; i < cards.length; i++) {
-    if (flat(txt(cards[i])).indexOf(want) >= 0) { card = cards[i]; break; }
-  }
-  if (!card) return { ok: false, reason: 'no-card', cards: cards.length };
+  // 采集和回复必须取同一条回答链接，评论内可能引用了别的回答。
+  const answerOf = c => c.querySelector('a[href*="/answer/"]');
+  const contentOf = c => txt(c.querySelector('.CommentRichText .RichText')
+      || c.querySelector('.CommentRichText')).slice(0, 500);
+'''
+
+_MANAGE_CARD_REPLY_JS = _js('target', _MANAGE_CARD_FIELDS + '''
+  const want = flat(typeof target === 'string' ? target : target.text);
+  const matches = cards.filter(c => {
+    const text = flat(contentOf(c));
+    if (!want || (text ? text !== want : !flat(txt(c)).includes(want))) return false;
+    if (!target.answer) return true;
+    const link = answerOf(c);
+    return link && answerIdOf(link.href.split(/[?#]/)[0]) === String(target.answer);
+  });
+  if (matches.length !== 1) return {ok: false, reason: 'no-unique-card', cards: cards.length};
+  const card = matches[0];
   const btns = Array.from(card.querySelectorAll('button'));
   const btn = btns.find(b => flat(txt(b)) === '回复');
   if (!btn) return { ok: false, reason: 'no-reply-button' };
@@ -332,29 +336,50 @@ _MANAGE_CARD_REPLY_JS = _js('target', '''
   return { ok: true, card: txt(card).slice(0, 60) };
 ''')
 
-# 回复编辑器状态（管理页与回答页共用同一套 Draft 编辑器 + 「发布」按钮）
-_REPLY_EDITOR_STATE_JS = _js('', '''
-  const eds = Array.from(document.querySelectorAll('div.public-DraftEditor-content,[contenteditable=true],textarea'))
-      .filter(e => e.offsetParent);
-  const active = eds.find(e => document.activeElement === e || e.contains(document.activeElement));
-  const ed = active || eds[eds.length - 1] || null;
-  const pubs = Array.from(document.querySelectorAll('button'))
-      .filter(b => b.offsetParent && flat(txt(b)) === '发布');
-  const pub = pubs[pubs.length - 1] || null;
-  return { has_editor: !!ed, focused: !!active, text: ed ? txt(ed) : '',
-           publish_found: !!pub, publish_disabled: pub ? !!pub.disabled : null };
-''')
+# 管理页和回答页共用「输入内容 → 按钮 → 点击」的定位规则。
+# 回答页 fixed 工具栏的 offsetParent 可能为空，读取状态时不依赖可见性，
+# 点击时再用几何判据。多枚发布按钮只在最近的编辑器容器内消歧。
+def _editor_script(*, manage, submit):
+    selector = 'div.public-DraftEditor-content'
+    if manage:
+        selector += ',[contenteditable=true],textarea'
+    visible = 'b.offsetParent' if manage else ('shown(b)' if submit else 'true')
+    locate = '''
+      const eds = Array.from(document.querySelectorAll('EDITOR_SELECTOR')).filter(e => e.offsetParent);
+      const active = eds.find(e => document.activeElement === e || e.contains(document.activeElement));
+      const ed = active || eds[eds.length - 1] || null;
+      const text = ed ? (ed.value || txt(ed)) : '';
+      const pubs = Array.from(document.querySelectorAll('button'))
+          .filter(b => VISIBLE && flat(txt(b)) === '发布');
+      let candidates = pubs;
+      if (pubs.length > 1 && ed) {
+        for (let parent = ed.parentElement; parent; parent = parent.parentElement) {
+          const local = pubs.filter(b => parent.contains(b));
+          if (local.length) { candidates = local; break; }
+        }
+      }
+      const pub = candidates.length === 1 ? candidates[0] : null;
+    '''.replace('EDITOR_SELECTOR', selector).replace('VISIBLE', visible)
+    if not submit:
+        return _js('', locate + '''
+          return { has_editor: !!ed, focused: !!active, text,
+                   publish_found: !!pub, publish_disabled: pub ? !!pub.disabled : null,
+                   publish_candidates: pubs.length };
+        ''')
+    return _js('expected', locate + '''
+      if (!ed || !expected || flat(text) !== flat(expected) || (!active && eds.length > 1))
+        return { ok: false, reason: 'editor-changed' };
+      if (!pub) return { ok: false, reason: 'no-unique-publish-button' };
+      if (pub.disabled) return { ok: false, reason: 'publish-disabled' };
+      pub.click();
+      return { ok: true };
+    ''')
 
-# 点「发布」（只在按钮可用时点）
-_CLICK_MANAGE_PUBLISH_JS = _js('', '''
-  const pubs = Array.from(document.querySelectorAll('button'))
-      .filter(b => b.offsetParent && flat(txt(b)) === '发布');
-  const pub = pubs[pubs.length - 1];
-  if (!pub) return { ok: false, reason: 'no-publish-button' };
-  if (pub.disabled) return { ok: false, reason: 'publish-disabled' };
-  pub.click();
-  return { ok: true };
-''')
+
+_REPLY_EDITOR_STATE_JS = _editor_script(manage=True, submit=False)
+_CLICK_MANAGE_PUBLISH_JS = _editor_script(manage=True, submit=True)
+_EDITOR_STATE_JS = _editor_script(manage=False, submit=False)
+_CLICK_PUBLISH_JS = _editor_script(manage=False, submit=True)
 
 # 页面上的报错/风控文案：发布被服务端拒绝时唯一能读到的证据
 #   —— 2026-09-28：回复「点了发布但没落地」时必须能区分
@@ -377,20 +402,18 @@ _REPLY_ERROR_JS = _js('', '''
 ''')
 
 # 评论管理页：首屏卡片采集（作者 / 回答 / 正文 / 时间行）
-_MANAGE_COMMENTS_JS = _js('limit', '''
-  const cards = Array.from(document.querySelectorAll('.CommentManage-CommentCard'));
+_MANAGE_COMMENTS_JS = _js('limit', _MANAGE_CARD_FIELDS + '''
   const out = cards.slice(0, limit).map((c, i) => {
     const author = Array.from(c.querySelectorAll('a.UserLink-link[href*="/people/"]'))
         .filter(a => txt(a).length > 0)[0];
-    const ans = c.querySelector('a[href*="/answer/"]');
-    const content = c.querySelector('.CommentRichText .RichText') || c.querySelector('.CommentRichText');
+    const ans = answerOf(c);
     const lines = ((c.innerText || '')).split(String.fromCharCode(10)).map(s => clean(s)).filter(s => s.length > 0);
     return { index: i,
              author: author ? txt(author).slice(0, 30) : '',
              author_href: author ? (author.getAttribute('href') || '') : '',
              answer_href: ans ? (ans.getAttribute('href') || '') : '',
              answer_title: ans ? txt(ans).slice(0, 80) : '',
-             text: content ? txt(content).slice(0, 500) : '',
+             text: contentOf(c),
              lines: lines.slice(0, 12) };
   });
   return { ok: true, count: cards.length, cards: out };
@@ -446,6 +469,84 @@ _ANSWER_COMMENTS_JS = _js('', '''
 ''')
 
 
+def _wait_publish_button(browser, text, seconds, *, manage=False, restore=False):
+    """管理页和回答页的按钮选择器不同，共用正文匹配、超时和取消判据。"""
+    seconds = max(2, int(seconds))
+    deadline = time.monotonic() + seconds
+    script = _REPLY_EDITOR_STATE_JS if manage else _EDITOR_STATE_JS
+    state = {}
+    for _ in range(int(seconds / 0.8) + 1):
+        if time.monotonic() >= deadline:
+            break
+        check_cancel()
+        time.sleep(0.8)
+        require_login(browser.page)
+        state = browser._safe_evaluate(script) or {}
+        same = "text" not in state or flat_text(state.get("text")) == flat_text(text)
+        if same and state.get("publish_found") and not state.get("publish_disabled"):
+            return {"ok": True, "detail": "", "state": state}
+        if restore and same and not state.get("publish_found") and state.get("has_editor"):
+            restore = False
+            if browser._restore_comment_toolbar():
+                log.info("评论兜底：已重新聚焦编辑器，等待发布工具栏恢复")
+    return {"ok": False, "detail": "输入后「发布」按钮仍不可用（页面可能改版）", "state": state}
+
+
+def _type_reply(browser, text, seconds, *, pause=0.4, manage=False):
+    time.sleep(pause)
+    check_cancel()
+    try:
+        browser.page.keyboard.type(text)
+    except INTERACTION_ABORTS:
+        raise
+    except Exception as exc:
+        return {"ok": False, "detail": f"输入失败：{exc}", "state": {}}
+    return _wait_publish_button(browser, text, seconds, manage=manage)
+
+
+def _submit_comment(browser, ready, dry_run, *, manage=False, comment=False):
+    """返回失败或演练结果。仅点击已获确认时，调用方才能继续核对落地情况。"""
+    if not ready.get("ok") or dry_run:
+        browser._clear_editor()
+        if not ready.get("ok"):
+            return {"ok": False, "sent": False, "detail": ready.get("detail") or "输入失败"}
+        detail = "演练：已填入评论并确认可发布，未点击发布" if comment else "演练：已填入编辑器并确认可发布，未点击发送"
+        return {"ok": True, "sent": False, "detail": detail}
+    require_login(browser.page)
+    check_cancel()
+    script = _CLICK_MANAGE_PUBLISH_JS if manage else _CLICK_PUBLISH_JS
+    clicked = browser._safe_evaluate(script, (ready.get("state") or {}).get("text"))
+    if not isinstance(clicked, dict):
+        return {"ok": False, "sent": False, "uncertain": True, "detail": "发送操作未获回执，暂不重发"}
+    if not clicked.get("ok"):
+        return {"ok": False, "sent": False, "detail": clicked.get("reason") or "点发送失败"}
+    return None
+
+
+@contextmanager
+def _optional_ui(step):
+    """仅限可降级的页面探测与焦点操作，登录失效、取消和通道中断必须向上传递。"""
+    try:
+        yield
+    except INTERACTION_ABORTS:
+        raise
+    except Exception as exc:
+        log.debug('%s：%s', step, exc)
+
+
+def _page_body_text(page):
+    with _optional_ui('读取页面正文失败'):
+        return page.inner_text('body') or ''
+    return ''
+
+
+def _open_interaction_page(page, url, wait, timeout=45000):
+    check_cancel()
+    page.goto(url, wait_until='domcontentloaded', timeout=timeout)
+    time.sleep(wait)
+    require_login(page)
+
+
 class InteractMixin:
     '''互动 DOM 通道：打卡页解析 + 关注/赞同 + 评论采集。'''
 
@@ -453,27 +554,24 @@ class InteractMixin:
 
     def discover_campaign_url(self, timeout=40000):
         '''返回创作中心首页的候选活动入口，供调用方核对当期打卡页。'''
-        self.page.goto(CREATOR_HOME_URL, wait_until='domcontentloaded',
-                       timeout=timeout)
-        time.sleep(4)
+        _open_interaction_page(self.page, CREATOR_HOME_URL, 4, timeout)
         info = self._safe_evaluate(_CAMPAIGN_ENTRY_JS) or {}
-        url = normalize_answer_url((info or {}).get('url'))
+        url = normalize_answer_url(info.get('url'))
         if not url:
             return {'ok': False, 'url': '', 'detail': '创作中心首页未找到活动入口'}
-        return {'ok': True, 'url': url, 'text': (info or {}).get('text') or '',
-                'candidates': (info or {}).get('candidates') or []}
+        return {'ok': True, 'url': url, 'text': info.get('text') or '',
+                'candidates': info.get('candidates') or []}
 
     def read_checkin_tasks(self, url, timeout=45000, wait=8):
         '''打开打卡页 → 解析今日任务状态（返回原始 tasks + 归一化 tasks_by_key）。'''
-        self.page.goto(url, wait_until='domcontentloaded', timeout=timeout)
-        time.sleep(wait)
+        _open_interaction_page(self.page, url, wait, timeout)
         raw = self._safe_evaluate(_CHECKIN_TASKS_JS) or {}
-        tasks = parse_checkin_tasks((raw or {}).get('tasks'))
-        return {'ok': bool(tasks), 'url': (raw or {}).get('url') or url,
-                'title': (raw or {}).get('title') or '',
-                'tasks': tasks, 'groups': (raw or {}).get('groups') or [],
-                'body_head': (raw or {}).get('body_head') or '',
-                'raw_tasks': (raw or {}).get('tasks') or []}
+        tasks = parse_checkin_tasks(raw.get('tasks'))
+        return {'ok': bool(tasks), 'url': raw.get('url') or url,
+                'title': raw.get('title') or '',
+                'tasks': tasks, 'groups': raw.get('groups') or [],
+                'body_head': raw.get('body_head') or '',
+                'raw_tasks': raw.get('tasks') or []}
 
     # ---------------- 回答页关注 / 赞同 ----------------
 
@@ -485,6 +583,8 @@ class InteractMixin:
         '''点指定回答条目的「关注」/「赞同」按钮（kind: follow / vote）。'''
         if kind not in ('follow', 'vote'):
             raise ValueError('kind 必须是 follow 或 vote：%r' % (kind,))
+        require_login(self.page)
+        check_cancel()
         r = self._safe_evaluate(_CLICK_INTERACT_JS, {'index': int(index), 'kind': kind})
         return r or {'ok': False, 'reason': 'evaluate-failed'}
 
@@ -501,46 +601,39 @@ class InteractMixin:
         return self._set_interact('vote', want, index, tries, pause)
 
     def _set_interact(self, kind, want, index, tries, pause):
-        state_of = follow_state if kind == 'follow' else vote_state
-        want_state = ('followed' if want else 'none') if kind == 'follow' \
-            else ('voted' if want else 'none')
-        last = {'ok': False, 'changed': False, 'before': '', 'after': '',
-                'detail': '未执行'}
-        for attempt in range(max(1, int(tries))):
-            info = self.list_interact_targets()
-            items = (info or {}).get('items') or []
-            target = next((x for x in items if x.get('index') == int(index)), None)
-            if target is None:
-                return {'ok': False, 'changed': False, 'before': '', 'after': '',
-                        'detail': '页面上找不到第 %d 条回答' % int(index)}
-            key = 'follow_text' if kind == 'follow' else 'vote_text'
-            before_text = target.get(key) or ''
-            cur = state_of(before_text)
-            if cur == want_state:
-                return {'ok': True, 'changed': False, 'before': before_text,
-                        'after': before_text, 'detail': '已是目标状态，跳过'}
-            if cur == 'unknown':
-                return {'ok': False, 'changed': False, 'before': before_text,
-                        'after': before_text,
-                        'detail': '按钮状态无法识别：%r' % before_text}
+        state_of, desired = (follow_state, 'followed') if kind == 'follow' else (vote_state, 'voted')
+        if not want:
+            desired = 'none'
+
+        def button_text():
+            items = (self.list_interact_targets() or {}).get('items') or []
+            for item in items:
+                if item.get('index') == int(index):
+                    return item.get(kind + '_text') or ''
+            return None
+
+        def result(ok, before, after, detail):
+            return {'ok': ok, 'changed': ok and before != after, 'before': before,
+                    'after': after, 'detail': detail}
+
+        for _ in range(max(1, int(tries))):
+            before = button_text()
+            if before is None:
+                return result(False, '', '', '页面上找不到第 %d 条回答' % int(index))
+            current = state_of(before)
+            if current == desired:
+                return result(True, before, before, '已是目标状态，跳过')
+            if current == 'unknown':
+                return result(False, before, before, '按钮状态无法识别：%r' % before)
             clicked = self.click_interact(kind, index)
-            if not clicked.get('ok'):
-                last = {'ok': False, 'changed': False, 'before': before_text,
-                        'after': before_text,
-                        'detail': clicked.get('reason') or '点击失败'}
+            if clicked.get('ok'):
                 time.sleep(pause)
-                continue
-            time.sleep(pause)
-            after_info = self.list_interact_targets()
-            after_items = (after_info or {}).get('items') or []
-            after_target = next((x for x in after_items if x.get('index') == int(index)), None)
-            after_text = (after_target or {}).get(key) or ''
-            if state_of(after_text) == want_state:
-                return {'ok': True, 'changed': True, 'before': before_text,
-                        'after': after_text, 'detail': '已生效'}
-            last = {'ok': False, 'changed': False, 'before': before_text,
-                    'after': after_text,
-                    'detail': '点了但状态没变（%s → %s）' % (before_text, after_text)}
+                after = button_text() or ''
+                if state_of(after) == desired:
+                    return result(True, before, after, '已生效')
+                last = result(False, before, after, '点了但状态没变（%s → %s）' % (before, after))
+            else:
+                last = result(False, before, before, clicked.get('reason') or '点击失败')
             time.sleep(pause)
         return last
 
@@ -551,19 +644,22 @@ class InteractMixin:
         if 'creator/manage/comment' in (self.page.url or ''):
             return True
         try:
-            self.page.goto(COMMENT_MANAGE_URL, wait_until='domcontentloaded',
-                           timeout=45000)
-            time.sleep(wait)
+            _open_interaction_page(self.page, COMMENT_MANAGE_URL, wait)
             return True
-        except Exception as exc:            # noqa: BLE001
+        except INTERACTION_ABORTS:
+            raise
+        except Exception as exc:
             log.warning('打开评论管理页失败：%s', exc)
             return False
 
-    def open_manage_reply_editor(self, comment_text, pause=2.5, ensure_page=True):
+    def open_manage_reply_editor(self, comment_text, pause=2.5, ensure_page=True, answer_url=""):
         '''在管理页找到该评论所在卡片，点它的「回复」并确认编辑器出现。'''
         if ensure_page and not self._ensure_manage_page():
             return {'ok': False, 'editor': {}, 'detail': '打不开评论管理页'}
-        r = self._safe_evaluate(_MANAGE_CARD_REPLY_JS, comment_text) or {}
+        require_login(self.page)
+        check_cancel()
+        target = {"text": comment_text, "answer": extract_answer_id(answer_url)}
+        r = self._safe_evaluate(_MANAGE_CARD_REPLY_JS, target) or {}
         if not r.get('ok'):
             return {'ok': False, 'editor': {},
                     'detail': r.get('reason') or '找不到该评论的卡片'}
@@ -574,28 +670,14 @@ class InteractMixin:
         return {'ok': True, 'editor': state, 'detail': ''}
 
     def _type_into_reply_editor(self, text, ready_timeout=10):
-        '''往已打开的编辑器输入正文，等「发布」变为可用（发送就绪判据）。'''
-        time.sleep(0.4)
-        try:
-            self.page.keyboard.type(text)
-        except Exception as exc:            # noqa: BLE001
-            return {'ok': False, 'detail': '输入失败：%s' % exc, 'state': {}}
-        deadline = time.time() + max(2, int(ready_timeout))
-        state = {}
-        while time.time() < deadline:
-            time.sleep(0.8)
-            state = self._safe_evaluate(_REPLY_EDITOR_STATE_JS) or {}
-            if state.get('publish_found') and not state.get('publish_disabled'):
-                return {'ok': True, 'detail': '', 'state': state}
-        return {'ok': False, 'detail': '输入后「发布」按钮仍不可用（页面可能改版）',
-                'state': state}
+        return _type_reply(self, text, ready_timeout, manage=True)
 
     def manage_reply_visible(self, reply_text):
         '''当前页面（管理页）里有没有我们的回复正文（**只读当前 DOM，不导航**）。'''
         want = flat_text(reply_text or '')[:60]
         if not want:
             return False
-        body = flat_text(self._page_body_text() or '')
+        body = flat_text(_page_body_text(self.page))
         return want in body
 
     def wait_manage_reply_visible(self, reply_text, timeout=25, interval=2.0):
@@ -613,12 +695,10 @@ class InteractMixin:
 
     def _reply_error_text(self):
         '''当前页面上的报错文案（发布被拒时唯一可读的证据）。'''
-        try:
+        with _optional_ui('读取页面报错文案失败'):
             hits = self._safe_evaluate(_REPLY_ERROR_JS) or []
-        except Exception as exc:            # noqa: BLE001
-            log.debug('读取页面报错文案失败：%s', exc)
-            return ''
-        return ' / '.join([str(h) for h in hits[:2] if h])
+            return ' / '.join(str(h) for h in hits[:2] if h)
+        return ''
 
     def send_reply_from_manage(self, comment_text, reply_text, dry_run=False,
                                verify_wait=6, ensure_page=True, answer_url='',
@@ -641,24 +721,13 @@ class InteractMixin:
         text = str(reply_text or '').strip()
         if not text:
             return {'ok': False, 'sent': False, 'detail': '回复内容为空'}
-        opened = self.open_manage_reply_editor(comment_text, ensure_page=ensure_page)
+        opened = self.open_manage_reply_editor(comment_text, ensure_page=ensure_page, answer_url=answer_url)
         if not opened.get('ok'):
             return {'ok': False, 'sent': False,
                     'detail': opened.get('detail') or '打不开编辑器'}
-        typed = self._type_into_reply_editor(text)
-        if not typed.get('ok'):
-            self._clear_editor()
-            return {'ok': False, 'sent': False,
-                    'detail': typed.get('detail') or '输入失败'}
-        if dry_run:
-            self._clear_editor()
-            return {'ok': True, 'sent': False,
-                    'detail': '演练：已填入编辑器并确认可发布，未点击发送'}
-        clicked = self._safe_evaluate(_CLICK_MANAGE_PUBLISH_JS) or {}
-        if not clicked.get('ok'):
-            return {'ok': False, 'sent': False,
-                    'detail': clicked.get('reason') or '点发送失败'}
-        # ① 原地等回执 + 等我们的回复渲染出来
+        result = _submit_comment(self, self._type_into_reply_editor(text), dry_run, manage=True)
+        if result is not None:
+            return result
         if self.wait_manage_reply_visible(text, timeout=verify_timeout):
             return {'ok': True, 'sent': True,
                     'detail': '已发送（管理页已显示回复）'}
@@ -670,23 +739,13 @@ class InteractMixin:
                     'detail': '发送被拒：%s' % err}
         # ③ 二次核实：回答页（列表渲染慢/管理页不显示嵌套时）
         if answer_url:
-            try:
+            with _optional_ui('回答页二次核实失败'):
                 if self.verify_reply_landed(comment_text, text,
                                             answer_url=answer_url):
                     return {'ok': True, 'sent': True,
                             'detail': '已发送并确认（回答页评论区读到）'}
-            except Exception as exc:        # noqa: BLE001
-                log.debug('回答页二次核实失败：%s', exc)
         return {'ok': False, 'sent': True,
                 'detail': '已点发送，但未确认到落地（已在回答页二次核实，未重复发送）'}
-
-    def _page_body_text(self):
-        '''当前页面正文（读不到返回空串，绝不抛）。'''
-        try:
-            return self.page.inner_text('body') or ''
-        except Exception as exc:            # noqa: BLE001
-            log.debug('读取页面正文失败：%s', exc)
-            return ''
 
     # ---------------- 评论 ----------------
 
@@ -699,16 +758,18 @@ class InteractMixin:
         「已点发送，未在本页确认到」）。
         '''
         if go:
-            self.page.goto(COMMENT_MANAGE_URL, wait_until='domcontentloaded',
-                           timeout=45000)
-            time.sleep(wait)
+            _open_interaction_page(self.page, COMMENT_MANAGE_URL, wait)
+        else:
+            require_login(self.page)
         for _ in range(max(0, int(scrolls))):
+            check_cancel()
             self._safe_evaluate(
                 '() => { window.scrollTo(0, document.body.scrollHeight); return true; }')
             time.sleep(1.2)
+        require_login(self.page)
         raw = self._safe_evaluate(_MANAGE_COMMENTS_JS, int(limit)) or {}
-        cards = [parse_manage_card(c) for c in ((raw or {}).get('cards') or [])]
-        return {'ok': bool(cards), 'count': (raw or {}).get('count') or 0,
+        cards = [parse_manage_card(c) for c in (raw.get('cards') or [])]
+        return {'ok': bool(cards), 'count': raw.get('count') or 0,
                 'comments': cards}
 
     def read_answer_comments(self, newest_first=True):
@@ -747,6 +808,7 @@ class InteractMixin:
         info = {}
         seen = -1
         for _round in range(8):
+            check_cancel()
             info = self._safe_evaluate(_ANSWER_COMMENTS_JS) or {}
             n = len(info.get('comments') or [])
             if n <= seen:
@@ -798,13 +860,14 @@ def is_target_votable(item):
 #   4) 回复会嵌套在该评论下面（.CommentContent 数量 +1）——「已回复」的判据。
 # 定位一律按**评论正文匹配**，不用序号（新评论进来会让序号漂移）。
 # ============================================================
-_OPEN_REPLY_JS = _js('target', '''
+_FIND_COMMENT_HOLDER = '''
   const squash = s => clean(s).replace(/[ ]+/g, '');
   const want = squash(target);
   const items = Array.from(document.querySelectorAll('.CommentContent'));
-  let cc = items.find(x => squash(txt(x)) === want);
-  if (!cc) cc = items.find(x => squash(txt(x)).indexOf(want) >= 0);
-  if (!cc) return { ok: false, reason: 'no-comment' };
+  const exact = items.filter(x => squash(txt(x)) === want);
+  const matches = exact.length ? exact : items.filter(x => squash(txt(x)).includes(want));
+  if (!want || matches.length !== 1) return {ok: false, reason: 'no-unique-comment'};
+  const cc = matches[0];
   let cur = cc.parentElement;
   let holder = null;
   for (let k = 0; k < 5 && cur; k++) {
@@ -812,31 +875,14 @@ _OPEN_REPLY_JS = _js('target', '''
     cur = cur.parentElement;
   }
   if (!holder) return { ok: false, reason: 'no-holder' };
+'''
+
+_OPEN_REPLY_JS = _js('target', _FIND_COMMENT_HOLDER + '''
   const before = holder.querySelectorAll('.CommentContent').length;
   const btn = Array.from(holder.querySelectorAll('button')).find(b => txt(b) === '回复');
   if (!btn) return { ok: false, reason: 'no-reply-button' };
   btn.click();
   return { ok: true, nested_before: before, comment: txt(cc).slice(0, 60) };
-''')
-
-# 评论/回复共用的编辑器状态与「发布」按钮定位。
-# ★ 判据与回复链路保持一致（已被真机验证无数次）：编辑器取最后一个可见的
-#   Draft 编辑器；「发布」按钮取**最后一个**文案为「发布」的按钮。
-_EDITOR_STATE_JS = _js('', '''
-  const eds = Array.from(document.querySelectorAll('div.public-DraftEditor-content'))
-      .filter(e => e.offsetParent);
-  const active = eds.find(e => document.activeElement === e || e.contains(document.activeElement));
-  const ed = active || eds[eds.length - 1] || null;
-  // 「发布」按钮：直接量到文案为「发布」且可点的按钮。
-  // ★ 不加 offsetParent 过滤 —— 真机实测：评论框的按钮在部分环境下
-  //   offsetParent 为 null（fixed/惰性渲染），过滤掉就会误判「发布不可用」
-  //   而永远发不出去（回复链路当年也踩过同一类坑）。
-  const pubs = Array.from(document.querySelectorAll('button'))
-      .filter(b => flat(txt(b)) === '发布');
-  const pub = pubs[pubs.length - 1] || null;
-  return { has_editor: !!ed, focused: !!active, text: ed ? txt(ed) : '',
-           publish_found: !!pub, publish_disabled: pub ? !!pub.disabled : null,
-           publish_candidates: pubs.length };
 ''')
 
 # 给「这条回答」发新评论的入口（真机探针 2026-09-29 确认）：
@@ -869,30 +915,7 @@ _OPEN_ANSWER_COMMENT_JS = _js('', r'''
            shown: shown(hit), candidates: picks.length };
 ''')
 
-_CLICK_PUBLISH_JS = _js('', '''
-  const pubs = Array.from(document.querySelectorAll('button'))
-      .filter(b => shown(b) && flat(txt(b)) === '发布');
-  const pub = pubs[pubs.length - 1];
-  if (!pub) return { ok: false, reason: 'no-publish-button' };
-  if (pub.disabled) return { ok: false, reason: 'publish-disabled' };
-  pub.click();
-  return { ok: true };
-''')
-
-_THREAD_JS = _js('target', '''
-  const squash = s => clean(s).replace(/[ ]+/g, '');
-  const want = squash(target);
-  const items = Array.from(document.querySelectorAll('.CommentContent'));
-  let cc = items.find(x => squash(txt(x)) === want);
-  if (!cc) cc = items.find(x => squash(txt(x)).indexOf(want) >= 0);
-  if (!cc) return { ok: false, reason: 'no-comment' };
-  let cur = cc.parentElement;
-  let holder = null;
-  for (let k = 0; k < 5 && cur; k++) {
-    if (Array.from(cur.querySelectorAll('button')).some(b => txt(b) === '回复')) { holder = cur; break; }
-    cur = cur.parentElement;
-  }
-  if (!holder) return { ok: false, reason: 'no-holder' };
+_THREAD_JS = _js('target', _FIND_COMMENT_HOLDER + '''
   const all = Array.from(holder.querySelectorAll('.CommentContent'))
       .map(x => txt(x).slice(0, 200));
   return { ok: true, contents: all, nested: all.length - 1 };
@@ -908,16 +931,15 @@ class ReplyActionsMixin:
         回答页默认按热度只渲染前 N 条评论（真机实测：某回答 76 条评论只渲染 11 条），
         而我们要回复的评论往往就在「最新」那一批里——不切排序就会「找不到这条评论」。
         '''
-        try:
+        check_cancel()
+        with _optional_ui('切换评论排序到「%s」失败' % label):
             loc = self.page.get_by_text(label, exact=True)
             if loc.count() == 0:
                 return False
             loc.first.click(timeout=5000)
             time.sleep(2.5)
             return True
-        except Exception as exc:            # noqa: BLE001
-            log.debug('切换评论排序到「%s」失败：%s', label, exc)
-            return False
+        return False
 
     def verify_reply_landed(self, comment_text, reply_text, reload_wait=6,
                             max_rounds=2, answer_url=''):
@@ -931,30 +953,28 @@ class ReplyActionsMixin:
         回答页才是嵌套结构渲染最完整的地方）。注意本方法内部会 reload，
         只能用于「已经确认点过发布、且已等过回执」之后。
         '''
-        text = flat_text(reply_text or '')[:60]
-        if not text:
+        return self._verify_answer_text(reply_text, reload_wait, max_rounds, answer_url, expand=True)
+
+    def _verify_answer_text(self, text, reload_wait, max_rounds, answer_url="", *, expand=False):
+        """等站点落地后重新读取回答。回复要展开评论，新评论可以直接在正文中核对。"""
+        want = flat_text(text or "")[:60]
+        if not want:
             return False
         for rnd in range(max(1, int(max_rounds))):
-            try:
+            check_cancel()
+            with _optional_ui('发送后重新加载失败'):
                 if answer_url and rnd == 0:
-                    self.page.goto(answer_url, wait_until='domcontentloaded',
-                                   timeout=45000)
+                    self.page.goto(answer_url, wait_until="domcontentloaded", timeout=45000)
                 else:
-                    self.page.reload(wait_until='domcontentloaded', timeout=45000)
+                    self.page.reload(wait_until="domcontentloaded", timeout=45000)
                 time.sleep(reload_wait)
-            except Exception as exc:        # noqa: BLE001
-                log.debug('发送后重新加载失败：%s', exc)
-            body = ''
-            try:
-                self.read_answer_comments()
-                body = flat_text(self._page_body_text() or '')
-            except Exception as exc:        # noqa: BLE001
-                log.debug('发送后读评论区失败：%s', exc)
-            if text in body:
-                return True
+            require_login(self.page)
+            with _optional_ui('发送后读评论区失败'):
+                if expand:
+                    self.read_answer_comments()
+                if want in flat_text(_page_body_text(self.page)):
+                    return True
         return False
-
-
 
     def open_reply_editor(self, comment_text, pause=2.5):
         '''按评论正文定位并点开「回复」编辑器。返回 {ok, editor, detail}。'''
@@ -992,21 +1012,11 @@ class ReplyActionsMixin:
             return False
         nested = contents[1:]
         wanted = [str(t).strip() for t in (our_texts or []) if str(t).strip()]
-        if wanted:
-            for n in nested:
-                for w in wanted:
-                    if w and (w in n or n in w):
-                        return True
-            # 兜底（真机补）：嵌套结构读不到时，直接看页面正文里有没有我们的回复
-            try:
-                body = self.page.inner_text('body') or ''
-            except Exception:               # noqa: BLE001
-                body = ''
-            for w in wanted:
-                if w and w in body:
-                    return True
-            return False
-        return True
+        if not wanted or any(w in n or n in w for n in nested for w in wanted):
+            return True
+        # 真实页面有时只在正文展示嵌套内容。
+        body = _page_body_text(self.page)
+        return any(w in body for w in wanted)
 
     def open_answer_comment_editor(self, pause=2.5):
         '''点开「这条回答」的评论输入框（给别人的回答发**新评论**，不是回复）。
@@ -1034,33 +1044,23 @@ class ReplyActionsMixin:
         「发布」永远禁用）。所以这里三级兜底：
           ① JS focus()；② Playwright 真实鼠标点进编辑器；③ 再校验一次。
         '''
-        js_focus = """() => {
-          const vis = e => {
-            if (!e) return false;
-            const r = e.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) return false;
-            const cs = getComputedStyle(e);
-            return cs.visibility !== 'hidden' && cs.display !== 'none';
-          };
+        check_cancel()
+        js_focus = _js('', """
           const eds = Array.from(document.querySelectorAll(
               'div.public-DraftEditor-content, [contenteditable=true], textarea'))
-              .filter(vis);
+              .filter(shown);
           const ed = eds[eds.length - 1];
           if (!ed) return false;
           ed.focus();
           return document.activeElement === ed || ed.contains(document.activeElement);
-        }"""
+        """)
         if self._safe_evaluate(js_focus):
             return True
         # ② 真实鼠标点进去（js focus 无效时最可靠）
-        try:
-            self.page.locator(
-                'div.public-DraftEditor-content').last.click(timeout=5000)
-        except Exception as exc:            # noqa: BLE001
-            log.debug('点击评论编辑器失败：%s', exc)
-            return False
-        # ③ 校验
-        return bool(self._safe_evaluate(js_focus))
+        with _optional_ui('点击评论编辑器失败'):
+            self.page.locator('div.public-DraftEditor-content').last.click(timeout=5000)
+            return bool(self._safe_evaluate(js_focus))
+        return False
 
     def _type_into_comment_box(self, text):
         '''往评论框输入正文；返回 (ok, how, error)。
@@ -1069,17 +1069,19 @@ class ReplyActionsMixin:
           聚焦后再敲键——比「先 focus 再 keyboard.type」可靠（真机踩到过
           JS focus 报成功、实际按键仍打在 body 上，文字一个字都没进去）。
         '''
-        try:
+        check_cancel()
+        with _optional_ui('locator.type 失败，退回 keyboard.type'):
             loc = self.page.locator('div.public-DraftEditor-content').last
             loc.type(text, timeout=8000)
             return True, 'locator.type', ''
-        except Exception as exc:            # noqa: BLE001
-            log.debug('locator.type 失败，退回 keyboard.type：%s', exc)
         self._focus_comment_editor()
+        check_cancel()
         try:
             self.page.keyboard.type(text)
             return True, 'keyboard.type', ''
-        except Exception as exc:            # noqa: BLE001
+        except INTERACTION_ABORTS:
+            raise
+        except Exception as exc:
             return False, 'keyboard.type', str(exc)
 
     def _restore_comment_toolbar(self):
@@ -1089,14 +1091,13 @@ class ReplyActionsMixin:
         按钮已被卸载；单纯 focus() 无效，失焦再真实点击才会恢复工具栏。
         不重输正文、不按 Enter，只由调用方继续检查发送就绪状态。
         '''
-        try:
+        check_cancel()
+        with _optional_ui('恢复评论工具栏失败'):
             editor = self.page.locator('div.public-DraftEditor-content').last
             editor.blur(timeout=5000)
             editor.click(timeout=5000)
             return True
-        except Exception as exc:            # noqa: BLE001
-            log.debug('恢复评论工具栏失败：%s', exc)
-            return False
+        return False
 
     def send_answer_comment(self, text, dry_run=False, type_pause=0.4,
                            ready_timeout=10, verify_wait=8):
@@ -1118,56 +1119,17 @@ class ReplyActionsMixin:
         if not ok:
             return {'ok': False, 'sent': False, 'detail': '输入失败：%s' % err}
         log.info('评论兜底：已用 %s 输入正文', how)
-        deadline = time.time() + max(2, int(ready_timeout))
-        state = {}
-        restored_toolbar = False
-        while time.time() < deadline:
-            time.sleep(0.8)
-            state = self._safe_evaluate(_EDITOR_STATE_JS) or {}
-            if state.get('publish_found') and not state.get('publish_disabled'):
-                break
-            if (not state.get('publish_found') and state.get('has_editor')
-                    and flat_text(state.get('text')) == flat_text(text)
-                    and not restored_toolbar):
-                restored_toolbar = True       # 每次发送最多恢复一次，仍受就绪超时约束
-                if self._restore_comment_toolbar():
-                    log.info('评论兜底：已重新聚焦编辑器，等待发布工具栏恢复')
-        if state.get('publish_disabled') or not state.get('publish_found'):
-            self._clear_editor()
-            return {'ok': False, 'sent': False,
-                    'detail': '输入后「发布」按钮仍不可用（页面可能改版）'}
-        if dry_run:
-            self._clear_editor()
-            return {'ok': True, 'sent': False,
-                    'detail': '演练：已填入评论并确认可发布，未点击发布'}
-        clicked = self._safe_evaluate(_CLICK_PUBLISH_JS) or {}
-        if not clicked.get('ok'):
-            return {'ok': False, 'sent': False,
-                    'detail': clicked.get('reason') or '点发布失败'}
-        # 发送后核实：重新加载当前页，在评论区正文里找我们的评论
+        ready = _wait_publish_button(self, text, ready_timeout, restore=True)
+        result = _submit_comment(self, ready, dry_run, comment=True)
+        if result is not None:
+            return result
         if self.verify_answer_comment_landed(text, reload_wait=max(3, verify_wait)):
             return {'ok': True, 'sent': True, 'detail': '已发送并确认（重新加载后读到）'}
         return {'ok': True, 'sent': True,
                 'detail': '已点发布，未在本页确认到（请人工核对）'}
 
     def verify_answer_comment_landed(self, text, reload_wait=6, max_rounds=2):
-        '''核实评论是否落地：重新加载当前页 → 在正文里找我们的评论文本。'''
-        want = flat_text(text or '')[:60]
-        if not want:
-            return False
-        for _round in range(max(1, int(max_rounds))):
-            try:
-                self.page.reload(wait_until='domcontentloaded', timeout=45000)
-                time.sleep(reload_wait)
-            except Exception as exc:        # noqa: BLE001
-                log.debug('发送评论后重新加载失败：%s', exc)
-            try:
-                body = flat_text(self._page_body_text() or '')
-            except Exception:               # noqa: BLE001
-                body = ''
-            if want in body:
-                return True
-        return False
+        return self._verify_answer_text(text, reload_wait, max_rounds)
 
     def send_reply(self, comment_text, text, dry_run=False, type_pause=0.4,
                    ready_timeout=10, verify_wait=8):
@@ -1182,30 +1144,10 @@ class ReplyActionsMixin:
         opened = self.open_reply_editor(comment_text)
         if not opened.get('ok'):
             return {'ok': False, 'sent': False, 'detail': opened.get('detail') or '打不开编辑器'}
-        time.sleep(type_pause)
-        try:
-            self.page.keyboard.type(text)
-        except Exception as exc:            # noqa: BLE001
-            return {'ok': False, 'sent': False, 'detail': '输入失败：%s' % exc}
-        deadline = time.time() + max(2, int(ready_timeout))
-        state = {}
-        while time.time() < deadline:
-            time.sleep(0.8)
-            state = self._safe_evaluate(_EDITOR_STATE_JS) or {}
-            if state.get('publish_found') and not state.get('publish_disabled'):
-                break
-        if state.get('publish_disabled') or not state.get('publish_found'):
-            self._clear_editor()
-            return {'ok': False, 'sent': False,
-                    'detail': '输入后「发布」按钮仍不可用（页面可能改版）'}
-        if dry_run:
-            self._clear_editor()
-            return {'ok': True, 'sent': False,
-                    'detail': '演练：已填入编辑器并确认可发布，未点击发送'}
-        clicked = self._safe_evaluate(_CLICK_PUBLISH_JS) or {}
-        if not clicked.get('ok'):
-            return {'ok': False, 'sent': False,
-                    'detail': clicked.get('reason') or '点发送失败'}
+        ready = _type_reply(self, text, ready_timeout, pause=type_pause)
+        result = _submit_comment(self, ready, dry_run)
+        if result is not None:
+            return result
         time.sleep(max(2, int(verify_wait) * 0.5))
         # 快路径：当前 DOM 里嵌套回复数增加 / 正文出现我们的文本
         thread = self.read_comment_thread(comment_text)
@@ -1225,10 +1167,8 @@ class ReplyActionsMixin:
 
     def _clear_editor(self):
         '''清空编辑器（演练收尾/失败回滚用），不按 Enter、不发任何内容。'''
-        try:
+        check_cancel()
+        with _optional_ui('清空评论编辑器失败'):
             self.page.keyboard.press('Control+A')
             self.page.keyboard.press('Delete')
             time.sleep(0.5)
-        except Exception:                   # noqa: BLE001
-            pass
-

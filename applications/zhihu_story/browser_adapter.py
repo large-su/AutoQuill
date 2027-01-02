@@ -19,23 +19,19 @@
 # 架构位置：Layer 5 (Applications) — 知乎平台浏览器通道（DOM 主通道）
 # ============================================================
 
-import json
 import logging
-import os
-import re
+from core.zhihu_links import extract_question_id
 import time
 
 log = logging.getLogger(__name__)
-
-from core.paths import data as _data_path
-
-
 
 # —— P0 拆分：纯工具/常量移至 browser_utils.py；行为方法拆入三个 mixin，
 # 此处只保留组合类声明与跨切面基础件(_safe_evaluate/_button_with_text/
 # eval_js/click)。MRO：基自身基础件优先于 mixin。
 from .browser_utils import (   # 组合类定义期需要的名字
     _EVAL_TIMEOUT,
+    LOGIN_EXPIRED_MSG,
+    ZhihuLoginRequired,
     STORAGE_STATE_PATH,
     USER_DATA_DIR,
 )
@@ -113,8 +109,7 @@ class ZhihuBrowser(SessionMixin, DomReadMixin, WriteActionsMixin, InteractMixin,
     _WRITE_BUTTON_TEXTS = ("写回答", "编辑回答")
 
     def _extract_question_id(self, url=None):
-        m = re.search(r"/question/(\d+)", url or self.page.url)
-        return m.group(1) if m else None
+        return extract_question_id(url or self.page.url)
 
 
     def eval_js(self, js, *args):
@@ -186,28 +181,13 @@ def _browser_factory(headless):
 register_browser_factory(_browser_factory)
 
 
-# ---- 登录态失效识别（2026-09-19）----
-# 事故：知乎服务端把会话判失效后，cookie 里的 z_c0 仍在（is_logged_in 只看
-# cookie → 仍报「已登录」），但任何页面都会被重定向到 /signin。抓取端于是
-# 拿到 0 条，界面只显示模糊的「刷新失败」。这里给出「页面是否停在登录页」的
-# 直接证据，供看板/草稿箱抓取与删除链路复用。
-LOGIN_EXPIRED_MSG = (
-    "知乎登录态已失效（页面被重定向到登录页），请在控制台右上角「设置」里"
-    "重新登录知乎，然后再点刷新")
-
-
-class ZhihuLoginRequired(RuntimeError):
-    """知乎登录态失效：页面停在登录页，需要用户重新登录。"""
-
-
-# page_needs_login 已下沉 browser_utils（2026-09-23：写通道 publish_draft
-# 也要用同一口径识别登录失效，放叶子模块避免 adapter <-> write 循环引用）。
-# 这里由上面的兼容门面 re-export，历史调用方/测试的导入路径不变。
-
-
-# 登录引导等待 profile 空出来的上限（秒）：自动化任务通常 1~3 分钟结束，
-# 等不到就明确报「有任务在跑」，而不是硬闯（硬闯必然 exitCode=21 失败）。
+# 登录失效的异常和提示由 browser_utils 统一定义，此模块保留旧导入路径。
 _LOGIN_WAIT_SECONDS = 240
+
+
+def _open_zhihu_home(browser):
+    browser.page.goto(_ZHIHU_HOME, wait_until="domcontentloaded", timeout=_NAV_TIMEOUT)
+    time.sleep(2.5)  # 等待知乎将过期的会话重定向到登录页
 
 
 def verify_zhihu_login(headless=True, lock_timeout=8):
@@ -232,9 +212,7 @@ def verify_zhihu_login(headless=True, lock_timeout=8):
         return None, "检查暂缓：浏览器正被其它操作占用，请稍后重试"
     try:
         with ZhihuBrowser(headless=headless) as browser:
-            browser.page.goto(_ZHIHU_HOME,
-                              wait_until="domcontentloaded", timeout=_NAV_TIMEOUT)
-            time.sleep(2.5)
+            _open_zhihu_home(browser)
             if page_needs_login(browser.page):
                 return False, "已登出（知乎把会话登出，页面被重定向到登录页）"
             return True, "登录态有效（知乎首页正常打开）"
@@ -364,9 +342,7 @@ def login_zhihu_flow(timeout=300):
     with _browser_lock:
         browser = ZhihuBrowser(headless=False, lease_timeout=120)
         with browser:
-            browser.page.goto(_ZHIHU_HOME, wait_until="domcontentloaded",
-                              timeout=_NAV_TIMEOUT)
-            time.sleep(2.5)
+            _open_zhihu_home(browser)
             if not page_needs_login(browser.page):
                 browser.save_storage_state()
                 return True, "已登录，登录态已保存"
@@ -418,20 +394,21 @@ def main():
                         help="登录后保存登录态")
     args = parser.parse_args()
 
+    # 登录引导自带有界面的浏览器，在此提前申请同一 profile 会阻塞它自己。
+    if args.login and not args.check_login:
+        ok, msg = login_zhihu_flow()
+        print(msg)
+        if not ok:
+            sys.exit(1)
+        print(f"登录态已保存 → {STORAGE_STATE_PATH}")
+        return
+
     with ZhihuBrowser() as browser:
         if args.check_login:
             logged = browser.is_logged_in()
             print(f"登录态：{'已登录' if logged else '未登录'}")
             if logged and args.save_state:
                 browser.save_storage_state()
-            return
-
-        if args.login:
-            ok, msg = login_zhihu_flow()
-            print(msg)
-            if not ok:
-                sys.exit(1)
-            print(f"登录态已保存 → {browser.storage_state}")
             return
 
         if args.collect_author:
@@ -448,18 +425,18 @@ def main():
             existing = load_author_stories(args.author or "")
             seen_titles = {s["title"] for s in existing}
             new_count = 0
-            with open(STORY_LIB, "a", encoding="utf-8") as f:
-                for link in links:
-                    if link["title"] in seen_titles:
-                        continue
-                    data = browser.get_author_answer(link["href"], args.author)
-                    if not data:
-                        continue
-                    rec = build_story_record(data, args.author)
-                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                    seen_titles.add(rec["title"])
-                    new_count += 1
-                    print(f"  ✓ 新采集：{rec['title'][:30]}（{len(rec['answer'])}字）")
+            from applications.zhihu_story.collector import append_story
+            for link in links:
+                if link["title"] in seen_titles:
+                    continue
+                data = browser.get_author_answer(link["href"], args.author)
+                if not data:
+                    continue
+                rec = build_story_record(data, args.author)
+                append_story(rec, STORY_LIB)
+                seen_titles.add(rec["title"])
+                new_count += 1
+                print(f"  ✓ 新采集：{rec['title'][:30]}（{len(rec['answer'])}字）")
             print(f"完成：新增 {new_count} 篇")
             return
 

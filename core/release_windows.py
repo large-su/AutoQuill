@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import threading
+from bisect import bisect_right
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
 
 from core import paths
+from core.atomic_file import atomic_write_json
 
 ZH_TZ = timezone(timedelta(hours=8))
 _LOCK = threading.RLock()
@@ -21,7 +22,7 @@ def timestamp(value):
     try:
         dt = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
         return dt.replace(tzinfo=ZH_TZ) if dt.tzinfo is None else dt.astimezone(ZH_TZ)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -76,9 +77,7 @@ def sync_releases():
                      'releases': list(merged.values())}
             path = _path()
             path.parent.mkdir(parents=True, exist_ok=True)
-            temp = path.with_suffix('.tmp')
-            temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf8')
-            os.replace(temp, path)
+            atomic_write_json(path, value)
             return dict(ok=True, message='版本发布时间已同步', **status())
         except (OSError, ValueError, TypeError) as exc:
             return dict(ok=False, message='版本时间同步未完成，保留已有记录：' + str(exc), **status())
@@ -175,15 +174,16 @@ def infer(article, windows, public=True):
     if windows and windows[0].get('evaluation_date'):
         # The evaluation convention deliberately includes the entire release
         # day, even articles published before that day's final software release.
-        for window in reversed(windows):
-            if (timestamp(window['interval_start']) <= start
-                    and (not window['interval_end'] or start < timestamp(window['interval_end']))):
-                return dict(result, version=window.get('version'), start=window['interval_start'],
-                            end=window['interval_end'], source=window['release_time_source'],
-                            reason='daily_release_window', candidates=[window.get('version')],
-                            evaluation_date=window['evaluation_date'],
-                            included_versions=[r.get('version') for r in window['included_releases']])
-        return dict(result, reason='before_history')
+        # daily_intervals 按北京时间自然日升序排列，同日所有动作只对应一个节点。
+        pos = bisect_right(windows, start.date().isoformat(), key=lambda w: w['evaluation_date'])
+        if not pos:
+            return dict(result, reason='before_history')
+        window = windows[pos - 1]
+        return dict(result, version=window.get('version'), start=window['interval_start'],
+                    end=window['interval_end'], source=window['release_time_source'],
+                    reason='daily_release_window', candidates=[window.get('version')],
+                    evaluation_date=window['evaluation_date'],
+                    included_versions=[r.get('version') for r in window['included_releases']])
     precision = article.get('publish_date_precision') or ('minute' if len(str(raw)) > 10 else 'day')
     end = start + (timedelta(days=1) if precision == 'day' else
                    timedelta(minutes=1) if precision == 'minute' else timedelta(seconds=1))

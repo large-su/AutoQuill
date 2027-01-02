@@ -1,8 +1,8 @@
-from config import WEB_DRIVERS
 import re
-import time
 import uuid
-from web_drivers.text_chat import ConfiguredTextChatDriver, generic_logged_in, generic_login
+from web_drivers.base import page_polls
+from web_drivers.account_status import account_entrypoints
+from web_drivers.text_chat import ConfiguredTextChatDriver
 
 
 class QianwenDriver(ConfiguredTextChatDriver):
@@ -35,10 +35,7 @@ class QianwenDriver(ConfiguredTextChatDriver):
             chooser.value.set_files({"name": name, "mimeType": "text/plain",
                                      "buffer": text.encode('utf-8')})
             card = page.locator('[class*="fileBox-"]').filter(has_text=name)
-            until = time.monotonic() + 90
-            from web_drivers.browser_pool import _check_cancel
-            while time.monotonic() < until:
-                _check_cancel()
+            for _ in page_polls(page, seconds=90, interval_ms=500):
                 self._raise_if_logged_out(require_ready=False)
                 if card.count() == 1:
                     status = card.locator('[class*="statusLine-"]').inner_text().strip()
@@ -46,7 +43,6 @@ class QianwenDriver(ConfiguredTextChatDriver):
                         break
                     if any(word in status for word in ('失败', '不支持', '超出')):
                         raise RuntimeError("千问未能接收完整提示词附件：" + status)
-                page.wait_for_timeout(500)
             else:
                 raise RuntimeError("千问提示词附件上传未确认，已停止发送")
             text = (f"请完整读取附件 {name} 中的任务要求、素材和输出格式，并执行该任务。"
@@ -56,6 +52,4 @@ class QianwenDriver(ConfiguredTextChatDriver):
         return super().input(text)
 
 
-def web_llm_logged_in(use_shared_browser=False):
-    return generic_logged_in("Qianwen", WEB_DRIVERS["Qianwen"], use_shared_browser=use_shared_browser)
-def login_web_flow(timeout=300): return generic_login("Qianwen", timeout)
+web_llm_logged_in, login_web_flow = account_entrypoints(QianwenDriver.provider_name)

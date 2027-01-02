@@ -6,10 +6,10 @@ it does not retain a provider profile response or estimate per-story follows.
 from __future__ import annotations
 
 from datetime import datetime
-import json
 from pathlib import Path
 import threading
 
+from core.jsonl import append_row, iter_rows
 from core.paths import DATA_ROOT
 from core.release_windows import ZH_TZ
 
@@ -54,26 +54,30 @@ def record_observation(account_id, followers, observed_at, data_root=DATA_ROOT):
     with _LOCK:
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            try:
-                handle = path.open("r", encoding="utf-8")
-            except FileNotFoundError:
-                handle = None
-            if handle is not None:
-                with handle:
-                    for line in handle:
-                        try:
-                            old = json.loads(line)
-                        except (TypeError, ValueError):
-                            continue
-                        if isinstance(old, dict) and all(old.get(k) == record[k] for k in record):
-                            return False
-            payload = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-            with path.open("ab") as handle:
-                handle.write(payload)
-                handle.flush()
+            if any(all(old.get(k) == value for k, value in record.items())
+                   for old in iter_rows(path)):
+                return False
+            append_row(path, record, compact=True)
         except OSError:
             return False
     return True
+
+
+def read_observations(path):
+    """账号级总览与日趋势共用校验。只在本地汇总时使用账号标识。"""
+    valid, invalid = [], 0
+    try:
+        for row in iter_rows(path, include_invalid=True):
+            row = row or {}
+            at, count, ident = _timestamp(row.get("at")), _count(row.get("count")), row.get("id")
+            if (row.get("source") == _SOURCE and isinstance(ident, str)
+                    and ident.strip() and at and count is not None):
+                valid.append((at, ident.strip(), count))
+            else:
+                invalid += 1
+    except (OSError, UnicodeError):
+        return [], 0
+    return valid, invalid
 
 
 def report(data_root=DATA_ROOT, since=None):
@@ -87,28 +91,11 @@ def report(data_root=DATA_ROOT, since=None):
             return {"scope": "account-level follower observations", "status": "unavailable",
                     "account_count": 0, "valid_observation_n": 0, "invalid_n": 0, "unknown_n": 1,
                     "accounts": []}
+    observations, invalid_n = read_observations(_path(data_root))
     valid = {}
-    invalid_n = 0
-    path = _path(data_root)
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        lines = []
-    for line in lines:
-        try:
-            item = json.loads(line)
-            at = _timestamp(item.get("at")) if isinstance(item, dict) else None
-            count = _count(item.get("count")) if isinstance(item, dict) else None
-            ident = item.get("id") if isinstance(item, dict) else None
-            if (item.get("source") != _SOURCE or not isinstance(ident, str) or not ident.strip()
-                    or at is None or count is None):
-                raise ValueError
-            parsed_date = datetime.fromisoformat(at).date()
-            if since_date and parsed_date < since_date:
-                continue
-            valid.setdefault(ident.strip(), []).append((at, count))
-        except (AttributeError, TypeError, ValueError, json.JSONDecodeError):
-            invalid_n += 1
+    for at, ident, count in observations:
+        if not since_date or datetime.fromisoformat(at).date() >= since_date:
+            valid.setdefault(ident, []).append((at, count))
     accounts = []
     for observations in valid.values():
         observations.sort(key=lambda item: item[0])

@@ -21,7 +21,7 @@ class WebProviderRoutesTest(unittest.TestCase):
                 mock.patch("config.WEB_DRIVER_NAME", "DeepSeek"), \
                 mock.patch.object(api_settings.runner, "status", return_value={
                     "state": "idle", "worker_alive": False}), \
-                mock.patch("webui.browser_tasks.browser_busy", return_value=[]), \
+                mock.patch("workflows.browser_tasks.browser_busy", return_value=[]), \
                 mock.patch("web_drivers.browser_pool.profile_in_use", return_value=False), \
                 mock.patch("web_drivers.browser_pool.live_browsers", return_value=0), \
                 mock.patch("web_drivers.reset_driver", side_effect=lambda: calls.append("reset")), \
@@ -38,7 +38,7 @@ class WebProviderRoutesTest(unittest.TestCase):
                 mock.patch("applications.zhihu_story.browser_adapter.EDGE_PATH", "edge.exe"), \
                 mock.patch.object(api_setup.runner, "status", return_value={
                     "state": "idle", "worker_alive": False}), \
-                mock.patch("webui.browser_tasks.browser_busy", return_value=[]), \
+                mock.patch("workflows.browser_tasks.browser_busy", return_value=[]), \
                 mock.patch("web_drivers.browser_pool.profile_in_use", return_value=False), \
                 mock.patch("web_drivers.browser_pool.live_browsers", return_value=0), \
                 mock.patch("web_drivers.account_status.login_account",
@@ -59,7 +59,7 @@ class WebProviderRoutesTest(unittest.TestCase):
                 mock.patch("applications.zhihu_story.browser_adapter.EDGE_PATH", "edge.exe"), \
                 mock.patch.object(api_setup.runner, "status", return_value={
                     "state": "idle", "worker_alive": False}), \
-                mock.patch("webui.browser_tasks.browser_busy", return_value=[]), \
+                mock.patch("workflows.browser_tasks.browser_busy", return_value=[]), \
                 mock.patch("web_drivers.browser_pool.profile_in_use", return_value=False), \
                 mock.patch("web_drivers.browser_pool.live_browsers", return_value=0), \
                 mock.patch("webui.api_setup._start_login_thread") as start:
@@ -72,7 +72,7 @@ class WebProviderRoutesTest(unittest.TestCase):
                 mock.patch("config.WEB_DRIVER_NAME", "DeepSeek"), \
                 mock.patch.object(api_setup.runner, "status", return_value={
                     "state": "idle", "worker_alive": False}), \
-                mock.patch("webui.browser_tasks.browser_busy", return_value=[]), \
+                mock.patch("workflows.browser_tasks.browser_busy", return_value=[]), \
                 mock.patch("web_drivers.account_status.check_account",
                            return_value={"status": "ready", "message": "ok",
                                           "checked_at": 1}) as check:
@@ -104,7 +104,7 @@ class WebProviderRoutesTest(unittest.TestCase):
         api_setup._web_llm_cache.pop("Kimi", None)
         with mock.patch.object(api_setup.runner, "status", return_value={
                     "state": "idle", "worker_alive": False}), \
-                mock.patch("webui.browser_tasks.browser_busy", return_value=[]), \
+                mock.patch("workflows.browser_tasks.browser_busy", return_value=[]), \
                 mock.patch("web_drivers.account_status.get_account_status",
                            return_value={"provider": "Kimi", "status": "unknown",
                                           "message": "暂无法确认", "checked_at": 1}), \

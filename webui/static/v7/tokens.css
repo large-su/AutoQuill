@@ -475,10 +475,6 @@ details .body {
   0% { margin-left: -30%; }
   100% { margin-left: 100%; }
 }
-@keyframes dpindet {
-  0% { margin-left: -30%; }
-  100% { margin-left: 100%; }
-}
 @keyframes tlPulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.55; }

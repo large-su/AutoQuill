@@ -10,7 +10,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from core import paths
-from core import prompt_relay as relay
+from workflows import prompt_relay as relay
 from core import reference_corpus as corpus
 from core import story_studio as studio
 from core.story_length import resolve_studio_length_policy

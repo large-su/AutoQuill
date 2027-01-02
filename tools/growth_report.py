@@ -230,6 +230,7 @@ def _attribution_context(root):
     try:
         from core import evolution
         generations = {g.get("id"): g for g in data.get("generations", []) if isinstance(g, dict) and g.get("id")}
+        evidence_index = evolution._evidence_index(data)
         nodes = {n.get("id"): n for n in evolution._nodes(data) if isinstance(n, dict) and n.get("id")}
     except (AttributeError, TypeError, ValueError):
         return {}
@@ -243,7 +244,8 @@ def _attribution_context(root):
         generation = generations.get(article.get("generation_id"), {})
         try:
             node, attribution, source, reason, version_confirmed = evolution._resolve_attribution(
-                article, data, generations, nodes, bool(article.get("observations")))
+                article, data, generations, nodes, bool(article.get("observations")),
+                evidence_index=evidence_index)
         except (AttributeError, KeyError, TypeError, ValueError):
             node, attribution, source, reason, version_confirmed = (None, "unassigned", None, "unavailable", False)
         settings = generation.get("settings") if isinstance(generation.get("settings"), dict) else {}

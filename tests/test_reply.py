@@ -255,6 +255,13 @@ class TestPickParsing(unittest.TestCase):
         self.assertIsNone(rt.pick_from_candidates(cands, '0'))
 
 
+    def test_identical_text_preserves_the_selected_card_after_blank_filtering(self):
+        cards = [{"text": "写得真好", "key": "other"}, {"text": ""},
+                 {"text": "  写得真好  ", "key": "selected"}]
+        self.assertEqual(rp.filter_comments(cards), [(1, "写得真好"), (2, "写得真好")])
+        self.assertIs(rt.pick_from_candidates(cards, "2"), cards[-1])
+
+
 class TestFriendlinessScore(unittest.TestCase):
     def test_positive_hint_scores_higher(self):
         self.assertGreater(rt.friendliness_score('写得真好看'),
@@ -394,6 +401,30 @@ class TestRunReplyJobDailyReaderCheck(unittest.TestCase):
         self.assertTrue(compose.call_args.kwargs['reuse_session'])
         driver.delete_current_session.assert_not_called()
         driver.close_session.assert_called_once_with()
+
+    def test_same_text_on_two_answers_reads_and_submits_to_selected_answer(self):
+        first = "https://www.zhihu.com/question/1/answer/12"
+        second = "https://www.zhihu.com/question/2/answer/123"
+        self.browser.collect_manage_comments.return_value = {"comments": [
+            {"key": "a", "text": "写得真好", "answer_url": first, "author": "甲", "index": 0},
+            {"key": "b", "text": "写得真好", "answer_url": second, "author": "乙", "index": 1},
+        ]}
+        self.browser.send_reply_from_manage.return_value = {"ok": True, "sent": True}
+        reply = "谢谢您看完，我继续写。"
+        with (self._patches(), patch("web_drivers.create_driver", return_value=Mock()),
+              patch.object(rt, "ask_llm", return_value="2") as choose,
+              patch.object(rt, "read_original", return_value={"title": "题", "answer": "文"}) as read,
+              patch.object(rt, "compose_reply", return_value={"ok": True, "reply": reply}) as compose,
+              patch.object(rt, "_refresh_checkin_after_reply"),
+              patch.object(rt.checkin, "append_reply") as save):
+            result = rt.run_reply_job(self.browser, dry_run=False, now=self.NOW)
+        self.assertEqual(result["units"], 1)
+        self.assertTrue(choose.call_args.args[0].endswith("1. 写得真好\n2. 写得真好"))
+        read.assert_called_once_with(self.browser, second)
+        self.assertEqual(compose.call_args.kwargs["author"], "乙")
+        self.browser.send_reply_from_manage.assert_called_once_with("写得真好", reply, answer_url=second)
+        self.browser.send_reply.assert_not_called()
+        self.assertEqual(save.call_args.args[0]["key"], "b")
 
     def test_job_driver_is_closed_when_selection_is_cancelled(self):
         self.browser.collect_manage_comments.return_value = {'comments': [

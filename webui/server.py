@@ -1,74 +1,31 @@
-# ============================================================
-# webui/server.py — AutoQuill Web 控制台后端
-#
-# 本地单机控制台：启动/停止 workflow、实时日志（SSE）、
-# 环节测试（选题/提取/生成）、历史故事查看、配置速览。
-# 只监听 127.0.0.1（workflow 依赖本机桌面浏览器与登录态）。
-#
-# 入口：python main.py --web（main.py CLI 分发调用 run()）
-#
-# 结构：
-#   TaskRunner 单例 —— 后台线程跑 workflow，stop/watchdog 中断
-#   log_capture   —— root logger 捕获 + 里程碑解析
-#   SSE /api/events —— 日志行 + 任务状态推给浏览器
-# ============================================================
+"""本机控制台的唯一入口。只在 run() 中启动调度和缓存预热。"""
 
-import builtins
-import json
 import logging
 import os
-import re
+from pathlib import Path
 import threading
 import time
-from pathlib import Path
 
-import requests
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel
+import requests  # 兼容使用 webui.server.requests 的扩展
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-from webui import log_capture
+from config import SettingsSaveError
+from core.ports import WEB_PORT
+from .api_library import OUTPUT_DIR
+from .common import _llm_configured
+from .api_setup import _setup_version
+from workflows.runner import (
+    RunRejected, TaskRunner, runner, _RunSpec, _profile_summary, _task_progress_log,
+    STALL_LIMIT, OVERALL_LIMIT, OVERALL_LIMIT_BATCH,
+)
 
 log = logging.getLogger(__name__)
-
-from core import paths
-
-OUTPUT_DIR = Path(paths.data("output"))
 INDEX_HTML = Path(__file__).resolve().parent / "static" / "index.html"
 _STATIC_DIR = (Path(__file__).resolve().parent / "static").resolve()
 
 HOST = "127.0.0.1"
-from core.ports import WEB_PORT
 PORT = WEB_PORT
-
-# watchdog：日志超过 STALL 秒无进展或总时长超过 OVERALL 秒 → 判定卡死
-# 240s 而非 180s：慢速页面/模型首 token 前等待窗口可能较长，留足余量
-STALL_LIMIT = 240.0
-OVERALL_LIMIT = 900.0
-# 批量模式（Web 通道）单篇需 3-5 分钟，10 篇两两并行约 20-25 分钟；
-# 若沿用 900s 一刀切总时长会被误杀（正常推进也会超时中断）。
-OVERALL_LIMIT_BATCH = 3600.0
-
-# run 线程最后一条日志的时间戳（CaptureHandler.emit 更新）
-_last_log_ts = [0.0]
-
-# 看板/草稿箱后台任务状态与浏览器互斥已迁移至 webui/browser_tasks.py
-
-
-# ---------- LLM 通道可用性（任务前预检 / 切换 / 引导状态 / 测试连接共用） ----------
-
-from .common import _llm_configured
-from .api_library import router as library_router
-from .api_runs import router as runs_router
-from .api_settings import router as settings_router
-from .api_setup import router as setup_router
-from .api_feedback import router as feedback_router
-from .evolution_api import router as evolution_router
-from .automation_api import router as automation_router
-from .launcher_api import router as launcher_router
-from .relay_api import router as relay_router
-from .run_manager import runner  # noqa: F401  (供存量扩展引用)
-
 
 app = FastAPI(title="AutoQuill Web 控制台")
 
@@ -77,6 +34,16 @@ app = FastAPI(title="AutoQuill Web 控制台")
 # Host 头直连本机端口）与跨站盲打；testserver 放行测试客户端。
 _ALLOWED_HOSTS = {f"{HOST}:{PORT}", f"localhost:{PORT}", "testserver"}
 _ALLOWED_ORIGINS = {f"http://{HOST}:{PORT}", f"http://localhost:{PORT}"}
+
+
+@app.exception_handler(RunRejected)
+async def _run_rejected(request, exc):
+    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+
+
+@app.exception_handler(SettingsSaveError)
+async def _settings_error(request, exc):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
 @app.middleware("http")
@@ -96,105 +63,42 @@ async def _guard_localhost_only(request, call_next):
 # 页面与 API
 # ============================================================
 
+_NO_STORE = {"Cache-Control": "no-store"}
+_ASSET_MEDIA = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript",
+    ".ico": "image/x-icon",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+}
+
+
 @app.get("/")
 def index():
-    if not INDEX_HTML.exists():
+    from core.version import VERSION
+    if not INDEX_HTML.is_file():
         raise HTTPException(404, "index.html 未找到")
-    # 本地控制台：禁用静态缓存，避免浏览器加载旧版 HTML
-    # （曾出现改了前端但 304 缓存旧版，日志历史不生效）
-    return FileResponse(str(INDEX_HTML),
-                        headers={"Cache-Control": "no-store"})
-
-
-@app.get("/echarts.min.js")
-def _echarts_js():
-    """看板图表库（本地打包，离线可用）。"""
-    p = Path(__file__).resolve().parent / "static" / "echarts.min.js"
-    if not p.is_file():
-        raise HTTPException(404, "echarts.min.js 未找到")
-    return FileResponse(str(p), media_type="application/javascript")
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    return HTMLResponse(html.replace("{{major_version}}", VERSION.split(".")[0]), headers=_NO_STORE)
 
 
 @app.get("/favicon.ico")
-def _favicon():
-    p = Path(__file__).resolve().parent / "static" / "favicon.ico"
-    if not p.is_file():
-        raise HTTPException(404)
-    return FileResponse(str(p), media_type="image/x-icon")
-
-
-def _static_css():
-    p = Path(__file__).resolve().parent / "static" / "style.css"
-    if not p.is_file():
-        raise HTTPException(404, "style.css 未找到")
-    return FileResponse(str(p), media_type="text/css; charset=utf-8",
-                        headers={"Cache-Control": "no-store"})
-
-
-def _static_app_js():
-    p = Path(__file__).resolve().parent / "static" / "app.js"
-    if not p.is_file():
-        raise HTTPException(404, "app.js 未找到")
-    return FileResponse(str(p), media_type="application/javascript",
-                        headers={"Cache-Control": "no-store"})
-
-
-# 为保持与历史路径一致（index.html 引用），注册 http 路径
-app.get("/style.css")(_static_css)
-app.get("/app.js")(_static_app_js)
-
-
+@app.get("/echarts.min.js")
+@app.get("/style.css")
+@app.get("/app.js")
 @app.get("/evolution.js")
-def _evolution_js():
-    return FileResponse(str(Path(__file__).resolve().parent / "static" / "evolution.js"),
-                        media_type="application/javascript",
-                        headers={"Cache-Control": "no-store"})
-
-
 @app.get("/evolution.css")
-def _evolution_css():
-    return FileResponse(str(Path(__file__).resolve().parent / "static" / "evolution.css"),
-                        media_type="text/css; charset=utf-8",
-                        headers={"Cache-Control": "no-store"})
-
-
 @app.get("/automation.js")
-def _static_automation_js():
-    """自动化模块前端（独立文件：时间轴渲染与调度交互，不挤进 app.js）。"""
-    p = Path(__file__).resolve().parent / "static" / "automation.js"
-    if not p.exists():
-        raise HTTPException(404, "automation.js 未找到")
-    return FileResponse(str(p), media_type="application/javascript")
-
-
 @app.get("/relay.js")
-def _static_relay_js():
-    """人工接力前端单独加载，避免缓存旧接口契约。"""
-    p = Path(__file__).resolve().parent / "static" / "relay.js"
-    if not p.is_file():
-        raise HTTPException(404, "relay.js 未找到")
-    return FileResponse(str(p), media_type="application/javascript",
-                        headers={"Cache-Control": "no-store"})
-
-
 @app.get("/dashboard.css")
-def _static_dashboard_css():
-    """已发布内容看板样式（独立文件，禁用缓存）。"""
-    p = Path(__file__).resolve().parent / "static" / "dashboard.css"
-    if not p.is_file():
-        raise HTTPException(404, "dashboard.css 未找到")
-    return FileResponse(str(p), media_type="text/css; charset=utf-8",
-                        headers={"Cache-Control": "no-store"})
-
-
 @app.get("/dashboard.js")
-def _static_dashboard_js():
-    """已发布内容看板与本地长期数据中心前端。"""
-    p = Path(__file__).resolve().parent / "static" / "dashboard.js"
-    if not p.is_file():
-        raise HTTPException(404, "dashboard.js 未找到")
-    return FileResponse(str(p), media_type="application/javascript",
-                        headers={"Cache-Control": "no-store"})
+def _static_asset(request: Request):
+    """只开放明确登记的文件，旧入口继续可用。"""
+    path = _STATIC_DIR / request.scope["route"].path.lstrip("/")
+    if not path.is_file():
+        raise HTTPException(404, f"{path.name} 未找到")
+    headers = None if path.name in {"favicon.ico", "echarts.min.js"} else _NO_STORE
+    return FileResponse(path, media_type=_ASSET_MEDIA[path.suffix], headers=headers)
 
 
 @app.get("/v7/{asset_path:path}")
@@ -210,48 +114,29 @@ def _static_v7(asset_path: str):
             raise HTTPException(404, "资源未找到")
     except (OSError, RuntimeError, ValueError):
         raise HTTPException(404, "资源未找到") from None
-    media = {
-        ".css": "text/css; charset=utf-8",
-        ".js": "application/javascript; charset=utf-8",
-        ".svg": "image/svg+xml",
-        ".png": "image/png",
-    }.get(target.suffix.lower())
-    return FileResponse(str(target), media_type=media,
-                        headers={"Cache-Control": "no-store"})
+    media = _ASSET_MEDIA.get(target.suffix.lower())
+    if media == "application/javascript":
+        media += "; charset=utf-8"
+    return FileResponse(target, media_type=media, headers=_NO_STORE)
 
 
-# —— P0 拆分：业务路由按域装配（实现见各 api_*.py / run_manager.py）
-from webui.dashboard_api import register_dashboard
-from webui.drafts_api import register_drafts
-from webui.update_api import router as update_router
-app.include_router(settings_router)
-app.include_router(setup_router)
-app.include_router(library_router)
-app.include_router(runs_router)
-app.include_router(feedback_router)
-app.include_router(evolution_router)
-app.include_router(automation_router)
-app.include_router(launcher_router)
-app.include_router(relay_router)
-app.include_router(update_router)
+def _register_apis(app):
+    """每个领域声明自己的路由，主服务统一装配。保留旧 server.api_* 调用。"""
+    from . import (api_feedback, api_library, api_runs, api_settings, api_setup,
+                   automation_api, dashboard_api, drafts_api, evolution_api,
+                   launcher_api, relay_api, update_api)
 
-# —— 兼容门面：历史调用方(tests/外部脚本)习惯 webui.server.X 直接取用
-from .api_library import *   # noqa: F401,F403
-from .api_runs import *      # noqa: F401,F403
-from .api_settings import *  # noqa: F401,F403
-from .api_setup import *     # noqa: F401,F403
-from .api_setup import _setup_version  # noqa: F401
-from .run_manager import (   # noqa: F401
-    _RunSpec, _TimedHandler, _profile_summary, _task_progress_log, TaskRunner,
-)
-
-def _register_snapshot_api():
-    """挂载已发布内容看板与草稿箱素材的路由（保持 server 入口单一）。"""
-    register_dashboard(app)
-    register_drafts(app)
+    for module in (api_settings, api_setup, api_library, api_runs, api_feedback, evolution_api,
+                   automation_api, launcher_api, relay_api, update_api, dashboard_api, drafts_api):
+        app.include_router(module.router)
+    for module in (api_library, api_runs, api_settings, api_setup):
+        for name, handler in vars(module).items():
+            if name.startswith("api_") and callable(handler):
+                globals()[name] = handler
 
 
-_register_snapshot_api()
+_register_apis(app)
+
 
 def _start_cache_warmup():
     """后台静默预热重型读缓存，让首次点进数据中心/版本演进同样毫秒响应。
@@ -262,7 +147,8 @@ def _start_cache_warmup():
     def _worker():
         time.sleep(0.8)
         try:
-            from webui import published, dashboard_analytics
+            from webui import dashboard_analytics
+            from workflows.creator import published
             from core import feedback_archive, evolution
             published.load()
             dashboard_analytics.get_history_report("30d")
@@ -277,6 +163,12 @@ def _start_cache_warmup():
 
 
 def run(host=HOST, port=PORT):
+    from .log_capture import capture
+    with capture():
+        _serve(host, port)
+
+
+def _serve(host, port):
     import uvicorn
     # 本地单机守卫按实际运行端口放行（否则改端口启动会全部 403）
     _ALLOWED_HOSTS.update({f"{host}:{port}", f"localhost:{port}"})
@@ -296,5 +188,5 @@ def run(host=HOST, port=PORT):
     if port and os.environ.get("AQ_DISABLE_WARMUP") != "1":
         _start_cache_warmup()
     print(f"\n  [AutoQuill] Web console: http://{host}:{port}")
-    print(f"  Stop: Ctrl+C (interrupts running workflow first)\n")
+    print("  Stop: Ctrl+C (interrupts running workflow first)\n")
     uvicorn.run(app, host=host, port=port, log_level="warning")

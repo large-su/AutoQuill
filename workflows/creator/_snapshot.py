@@ -10,7 +10,6 @@ import fnmatch
 import json
 import logging
 import os
-import tempfile
 import threading
 from collections import OrderedDict
 from datetime import datetime
@@ -18,10 +17,18 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterable
 
+from core import paths
+from core.atomic_file import atomic_write_json
+
 log = logging.getLogger(__name__)
 
 _CACHE_LOCK = threading.Lock()
 _FILE_CACHE = OrderedDict()
+
+
+def data_dir():
+    """快照和官方数据始终跟随当前用户目录，显式导入目录由调用方传入。"""
+    return Path(paths.data("data"))
 
 
 def invalidate(path):
@@ -59,6 +66,13 @@ def latest_file(data_dir: Path, pattern: str) -> Path | None:
     return Path(files[0][0]) if files else None
 
 
+def save_rows(path, rows):
+    """先完整写入，再替换每日镜像和淘汰缓存。与只追加的证据归档相互独立。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(path, rows)
+    invalidate(path)
+
+
 def prune_rows(data_dir: Path, pattern: str, key: str, values) -> int:
     """从最新快照里剔除主键命中 values 的行（本地即时同步用，2026-09-19）。
 
@@ -92,27 +106,11 @@ def prune_rows(data_dir: Path, pattern: str, key: str, values) -> int:
     removed = len(rows) - len(keep)
     if removed <= 0:
         return 0
-    tmp = None
     try:
-        # 写入失败时保留原快照；直接截断原文件会使下一次读取丢失所有行。
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
-                                         dir=path.parent, suffix=".tmp",
-                                         delete=False) as f:
-            tmp = Path(f.name)
-            json.dump(keep, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-        invalidate(path)
-    except Exception as exc:      # noqa: BLE001
+        save_rows(path, keep)
+    except Exception as exc:
         log.warning("快照写回失败（本地剔除未生效）：%s", exc)
         return 0
-    finally:
-        if tmp is not None:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
     log.info("快照本地剔除 %d 行（%s，主键 %s）", removed, path.name, key)
     return removed
 

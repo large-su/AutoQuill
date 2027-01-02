@@ -10,17 +10,6 @@
 (function () {
   "use strict";
 
-  const $ = (id) => document.getElementById(id);
-
-  function _readLS(k, fallback) {
-    try { return localStorage.getItem(k) || fallback; }
-    catch (_) { return fallback; }
-  }
-  function _writeLS(k, v) {
-    try { localStorage.setItem(k, v); }
-    catch (_) { /* ignore */ }
-  }
-
   // 7 个逻辑模式 → 3 个 V7 主导航 + 子页签映射
   const MODE_TO_NAV = {
     automation: { nav: "automation", sub: null },
@@ -64,7 +53,6 @@
   let lastStudioSub = _readLS("aqV7StudioSub", "relay");
   let logDrawerOpen = false;
   let logDrawerTall = false;
-  let globalAutoTimer = null;
 
   function showToast(text, cls, ms) {
     const host = $("v7ToastHost");
@@ -120,9 +108,6 @@
       + '" data-nav="' + navId + '" data-sub="' + t.id + '" role="tab" aria-selected="'
       + (t.id === activeSub ? "true" : "false") + '">' + t.label + "</button>"
     ).join("");
-    tabsEl.querySelectorAll(".v7-subtab").forEach((b) => {
-      b.addEventListener("click", () => navigate(b.dataset.nav, b.dataset.sub));
-    });
   }
 
   function syncNavUI(modeId) {
@@ -178,37 +163,14 @@
   }
 
   function navigate(navId, subId) {
-    if (navId === "automation") {
-      if (typeof window.applyLeftMode === "function") window.applyLeftMode("automation");
-      else syncNavUI("automation");
-      return;
-    }
-    if (navId === "datacenter") {
-      const targetSub = subId || lastDcSub || "stats";
-      lastDcSub = targetSub;
-      _writeLS("aqV7DcSub", targetSub);
-      if (targetSub === "evolution") {
-        if (typeof window.applyLeftMode === "function") window.applyLeftMode("evolution");
-        else syncNavUI("evolution");
-      } else {
-        // 已在数据中心看板内切换「账号概览 ↔ 内容分析」：0ms 纯本地视图切换，禁止重复网络请求
-        const alreadyInDash = (activeNav === "datacenter" && typeof window.currentLeftMode !== "undefined" && window.currentLeftMode === "dashboard");
-        if (window.AutoQuillDashboard) window.AutoQuillDashboard.applyView(targetSub);
-        if (!alreadyInDash && typeof window.applyLeftMode === "function") {
-          window.applyLeftMode("dashboard");
-        } else {
-          syncNavUI("dashboard");
-        }
-      }
-      return;
-    }
-    if (navId === "studio") {
-      const targetSub = subId || lastStudioSub || "relay";
-      lastStudioSub = targetSub;
-      _writeLS("aqV7StudioSub", targetSub);
-      if (typeof window.applyLeftMode === "function") window.applyLeftMode(targetSub);
-      else syncNavUI(targetSub);
-    }
+    if (navId === "automation") return applyLeftMode("automation");
+    if (navId === "studio") return applyLeftMode(subId || lastStudioSub || "relay");
+    if (navId !== "datacenter") return;
+    const sub = subId || lastDcSub || "stats";
+    if (sub === "evolution") return applyLeftMode("evolution");
+    // 账号概览与内容分析复用同一份数据，同页切换只重新布局。
+    window.AutoQuillDashboard.applyView(sub);
+    if (window.currentLeftMode !== "dashboard") applyLeftMode("dashboard");
   }
 
   /* ---------- Global Real-Time Log Drawer ---------- */
@@ -302,37 +264,16 @@
     }
   }
 
-  function updateDcBadge(spanDays) {
-    const el = $("navDcBadge");
+  function updateBadge(id, count, suffix = "") {
+    const el = $(id);
     if (!el) return;
-    if (spanDays && spanDays > 0) {
-      el.textContent = spanDays + "天";
-      el.hidden = false;
-    } else {
-      el.hidden = true;
-    }
+    el.hidden = !(count > 0);
+    el.textContent = el.hidden ? "" : count + suffix;
   }
 
-  function updateRelayBadge(pendingCount) {
-    const el = $("navRelayBadge");
-    if (!el) return;
-    if (pendingCount && pendingCount > 0) {
-      el.textContent = String(pendingCount);
-      el.hidden = false;
-    } else {
-      el.hidden = true;
-    }
-  }
-
-  async function pollGlobalAutoBackground() {
-    // 页面隐藏（最小化到托盘）或已在自动化页时不重复轮询
-    if (activeNav === "automation" || document.hidden) return;
-    try {
-      const r = await fetch("/api/automation");
-      if (!r.ok) return;
-      const d = await r.json();
-      updateGlobalAutoSummary(d);
-    } catch (_) { /* ignore */ }
+  function pollGlobalAutoBackground() {
+    // 其他页面只更新顶栏；与自动化页共用一个在途请求和过期响应检查。
+    if (activeNav !== "automation") loadAutomation(false);
   }
 
   /* ---------- Init ---------- */
@@ -341,41 +282,23 @@
     if (_readLS("aqV7SidebarCollapsed", "0") === "1") {
       applySidebarCollapsed(true);
     }
-    if ($("btnSidebarToggle")) {
-      $("btnSidebarToggle").addEventListener("click", () => {
-        applySidebarCollapsed(!document.body.classList.contains("v7-sidebar-collapsed"));
-      });
-    }
-
-    // Sidebar primary nav clicks
-    document.querySelectorAll(".v7-nav-item[data-nav]").forEach((btn) => {
+    onClick("btnSidebarToggle", () => {
+      applySidebarCollapsed(!document.body.classList.contains("v7-sidebar-collapsed"));
+    });
+    document.querySelectorAll(".v7-nav-item[data-nav]").forEach(btn => {
       btn.addEventListener("click", () => navigate(btn.dataset.nav));
     });
-
-    // Global automation quick pill click → jump to Automation
-    if ($("v7GlobalAutoPill")) {
-      $("v7GlobalAutoPill").addEventListener("click", () => navigate("automation"));
-    }
-
-    // Real-time log drawer controls
-    if ($("btnLogDrawerToggle")) $("btnLogDrawerToggle").addEventListener("click", toggleLogDrawer);
-    if ($("statusPill")) $("statusPill").addEventListener("click", toggleLogDrawer);
-    if ($("btnLogDrawerClose")) $("btnLogDrawerClose").addEventListener("click", () => setLogDrawer(false));
-    if ($("btnLogDrawerTall")) $("btnLogDrawerTall").addEventListener("click", () => setLogDrawer(true, !logDrawerTall));
-
-    // Automation Config Drawer controls
-    if ($("btnAutoConfig")) $("btnAutoConfig").addEventListener("click", openAutoDrawer);
-    if ($("btnAutoDrawerClose")) $("btnAutoDrawerClose").addEventListener("click", closeAutoDrawer);
-    if ($("autoConfigDrawerMask")) {
-      $("autoConfigDrawerMask").addEventListener("click", (e) => {
-        if (e.target === $("autoConfigDrawerMask")) closeAutoDrawer();
-      });
-    }
+    onChoice("v7SubTabs", "sub", (sub, tab) => navigate(tab.dataset.nav, sub));
+    onClick("v7GlobalAutoPill", () => navigate("automation"));
+    onClick("btnLogDrawerToggle", toggleLogDrawer);
+    onClick("statusPill", toggleLogDrawer);
+    onClick("btnLogDrawerClose", () => setLogDrawer(false));
+    onClick("btnLogDrawerTall", () => setLogDrawer(true, !logDrawerTall));
+    onClick("btnAutoConfig", openAutoDrawer);
+    bindDismiss("autoConfigDrawerMask", "btnAutoDrawerClose", closeAutoDrawer);
 
     // Categorized Settings Tabs
-    document.querySelectorAll("#settingsNav .settings-tab-btn").forEach((b) => {
-      b.addEventListener("click", () => selectSettingsTab(b.dataset.stab));
-    });
+    onChoice("settingsNav", "stab", selectSettingsTab);
     selectSettingsTab("model");
 
     // ESC closes active drawer or top modal
@@ -399,7 +322,7 @@
 
     // Lightweight background status heartbeat for the topbar automation pill
     setTimeout(pollGlobalAutoBackground, 1500);
-    globalAutoTimer = setInterval(pollGlobalAutoBackground, 15000);
+    setInterval(pollGlobalAutoBackground, 15000);
   }
 
   window.AutoQuillShell = {
@@ -412,8 +335,8 @@
     closeAutoDrawer,
     selectSettingsTab,
     updateGlobalAutoSummary,
-    updateDcBadge,
-    updateRelayBadge,
+    updateDcBadge: (n) => updateBadge("navDcBadge", n, "天"),
+    updateRelayBadge: (n) => updateBadge("navRelayBadge", n),
     showToast,
   };
 

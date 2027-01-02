@@ -807,6 +807,7 @@ class ExecutorCompletionContractTest(unittest.TestCase):
         self.assertEqual(r["status"], planner.STATUS_FAILED)
         self.assertFalse(r["ok"])
 
+    @mock.patch("config.LLM_MODE", "web")
     def test_checkin_incomplete_is_retry_without_failure_and_closes_browser(self):
         from applications.zhihu_story import checkin_task
         with mock.patch.object(checkin_task, "run_checkin_job", return_value={

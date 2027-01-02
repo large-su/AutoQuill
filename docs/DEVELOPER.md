@@ -2,103 +2,62 @@
 
 | 项目 | 内容 |
 |---|---|
-| **适用版本** | v5.11.0 起 |
-| **最后更新** | 2026-12-01 |
+| **适用版本** | v8.0.0 起 |
+| **最后更新** | 2027-01-02 |
 | **状态** | 活跃 |
 | **说明** | 架构分层、运行方式、CLI 命令、配置参考与扩展指南 |
 
-> 面向开发者的架构说明、运行方式、CLI 命令、配置参考与扩展指南。
-> 使用者请阅读 [README.md](../README.md)。
+使用说明见 [README](../README.md)，V8 的实际变化、规模和回归范围见[重构与验证记录](V8-ARCHITECTURE.md)。
 
----
+## 1. 从入口找到业务代码
 
-## 1. 系统概览
-
-AutoQuill 是一套以 LLM 为认知中枢、以 **Playwright DOM 通道**为浏览器交互方式的创作自动化框架。当前成熟实例：知乎故事创作自动化（作者文风蒸馏 → 双层风格注入 → 批量生成发布）。旧 OCR/坐标实现已退役，可从 Git 历史回溯。
-
-### 1.1 四条核心原则
-
-| 原则 | 含义 |
-|---|---|
-| **DOM 直连优先** | 目标环境有 DOM/接口可编程交互时直接用 Playwright 原生操作，与屏幕坐标/分辨率解绑 |
-| **能力优先于流程** | 脑/眼/手是长期稳定能力，不同业务只是对这些能力的不同编排 |
-| **框架优先于实例** | 任何单一业务不应反向定义框架，抽象必须能同时容纳多种场景 |
-| **行动闭环优先于单次调用** | 最小闭环单元是：观察→理解→规划→执行→校验→必要时恢复 |
-
-### 1.2 分层架构（5 层）
-
-```
-┌──────────────────────────────────────────────────┐
-│  Layer 5: Applications / Scenarios               │
-│  applications/zhihu_story/  (知乎故事创作实例)     │
-│   ├ browser_adapter.py  DOM 通道（Playwright）    │
-│   │                    + 浏览器工厂注册           │
-│   ├ collector.py        作者故事采集（断点续采）   │
-│   ├ author_profiler.py  作者文风蒸馏               │
-│   └ prompts.py/config.py 业务 prompt 与参数        │
-├──────────────────────────────────────────────────┤
-│  Layer 4: Workflows (流程编排)                    │
-│  workflows/zhihu.py  →  知乎专属：采集→蒸馏注入    │
-│                        →生成→评分→发布            │
-├──────────────────────────────────────────────────┤
-│  Layer 3: Adapters (适配器)                       │
-│  web_drivers/  →  Web LLM 驱动与能力适配         │
-│   ├ browser_pool.py  浏览器基础设施（共享单例/     │
-│   │                 取消钩子/有界交互；工厂由      │
-│   │                 应用层注册，不依赖上层）       │
-│   ├ base.py          WebLLMDriver 与统一生成快照   │
-│   ├ capabilities.py  站内模型目录/选择/验收记录   │
-│   ├ site_options.py  模型菜单及绑定参数发现/应用   │
-│   └ session_ui.py    本任务会话归属与精确清理      │
-│  llm_client.py → API LLM 接入，story_prompt.py    │
-│                   负责文风与参考素材注入          │
-├──────────────────────────────────────────────────┤
-│  Layer 2: Core Capabilities (核心能力)            │
-│  core/story_text.py  →  故事文本管线（清洗/断句/   │
-│                          格式修复校验）            │
-│  core/paths.py       →  程序/数据目录解析（安装版   │
-│                          分离）                   │
-│  core/version.py     →  版本号单一来源             │
-│  story_* 模块        →  生成编排/prompt/评分       │
-│  desktop_utils.py    →  桌面原语                  │
-├──────────────────────────────────────────────────┤
-│  Layer 1: Runtime (运行时)                        │
-│  main.py    →  生命周期、日志、CLI 入口            │
-│  config/    →  框架配置 + JSON 运行时数据          │
-│  webui/     →  本地 Web 控制台（FastAPI+SSE）      │
-│  tools/     →  开发期工具与打包脚本                │
-└──────────────────────────────────────────────────┘
+```text
+工作台请求 ─────────────────┐
+自动排班 → scheduler → executor ├→ TaskRunner → ZhihuWorkflow → 取得候选稿 → 核验草稿
+命令行 main.py ─────────────┴──────────────→ ZhihuWorkflow
+自动发布 → executor → 查草稿与写作记录 → 核对当前正文 → 记录发布意图 → 平台确认
+效果回看 → workflows/creator → 作品与官方快照 → core/evolution → 工作台
 ```
 
----
+| 改动目标 | 主要入口 | 负责的决定 |
+|---|---|---|
+| 选题与参考回答 | `core/topic_radar.py`、`topic_selector.py`、`topic_evidence.py` | 召回、去重、候选排序及回答证据。`workflows/topic_material.py` 连接浏览器取材 |
+| 决定写法与通道 | `core/writing_choice.py`、`core/llm_route.py` | 每篇选择一次。`core/story_studio.py` 和 `core/writing_strategies.py` 使用具体选择 |
+| 生成与复核 | `workflows/workflow_generation.py`、`story_scoring.py` | `write_candidate` 返回正文、是否合格、本地路径、模型元数据和原因。API 由 `llm_client.py` 调用，网页请求交给 `web_drivers/` |
+| 工作流 | `workflows/base.py`、`zhihu.py`、`workflow_batch.py` | 单篇、纯净、选优批次分别编排。`workflows/prompt_relay.py` 管理人工接力和版本冲突 |
+| 作业协调 | `workflows/runner.py`、`browser_tasks.py` | 任务准入、停止、超时和释放资源。控制台把 `RunRejected` 转为 HTTP 错误 |
+| 知乎操作 | `applications/zhihu_story/` | 页面、登录、草稿确认、公开发布与互动。`workflows/creator/` 管理草稿和作品快照、官方统计及进度核对 |
+| 自动化 | `automation/model.py`、`planner.py`、`scheduler.py`、`executor.py`、`store.py` | 计划解释、时段和数量、调度、执行、回执各有归属 |
+| 工作台 | `webui/server.py`、`webui/*_api.py`、`webui/api_*.py`、`webui/static/` | 解析输入、转换错误、提供页面与日志。旧版模块转发到同一运行实例 |
+
+业务模块不需要启动 Web 服务。`workflows`、`automation` 不导入 `webui`，底层规则不导入调度器。`core` 中创作服务仍使用模型适配器，纯文本、链接与统计规则可以直接离线测试。`tests/test_v8_architecture.py` 检查依赖方向和兼容入口。
 
 ## 2. 源码运行
 
 ### 2.1 环境要求
 
-- Windows 10/11、Python 3.10+、Microsoft Edge
+- Windows 10/11、Python 3.11+、Microsoft Edge
 
 ### 2.2 安装依赖
 
-```bash
-pip install -r requirements.txt
-python -m playwright install msedge   # 若用浏览器登录态
+在仓库根目录的 PowerShell 中运行。下文 `python` 均指此虚拟环境的解释器。
+
+```powershell
+$env:PYTHONIOENCODING = 'utf-8'
+python -m venv .venv
+.venv/Scripts/python.exe -m pip install -r requirements.txt
 ```
 
 ### 2.3 配置模型
 
-```bash
-cp config/llm_providers.example.json config/llm_providers.json
-# 编辑 config/llm_providers.json 填入 API Key
-# 在 config/__init__.py 修改 LLM_PROVIDER / LLM_MODEL_ID 切换模型
-```
+首次源码运行时，若 `config/llm_providers.json` 尚不存在，从 `config/llm_providers.example.json` 复制一份。已有文件保留。启动工作台，在系统设置中选择模型、通道和写法。API 密钥只写入本机服务商配置。
 
 ### 2.4 常用命令
 
 ```bash
 python main.py --web                 # Web 控制台（127.0.0.1:8787，推荐）
-python main.py                       # 批量模式：收集素材→生成→发布
-python main.py --single              # 传统模式：逐轮生成即发布
+python main.py                       # 批量模式，选优写入草稿
+python main.py --single              # 逐轮生成并写入草稿
 python main.py --headless            # 浏览器无头运行（工作模式）
 python main.py --test-api            # 测试 LLM API 连通性
 python tools/launcher.py             # 一键启动器（源码态检查环境后拉起服务）
@@ -136,20 +95,14 @@ python -m applications.zhihu_story.author_profiler 作者名  # 提炼文风签�
 python tools/generate_with_author.py --question "..." --author 作者名
 ```
 
-知识库管理（`kb_manager.py`）：`--stats` / `--rebuild` / `--compress` / `--show [题材]` / `--ranking`
+### 2.5 验证
 
-### 2.5 测试
-
-```bash
-python tests/run_all.py                  # 全量单测（514 例；自动跳过真实浏览器/登录态用例）
-python -m unittest discover -s tests     # 同上但不跳过浏览器依赖用例（需本机 Edge 与登录态）
-python tools/auto_test.py --quick        # 后端单测 + Python/app.js 语法自检
-python tools/auto_test.py                # 再加前端 Playwright 全流程 + 服务端日志检查
+```powershell
+.venv/Scripts/python.exe tests/run_all.py --isolated --ui
+.venv/Scripts/python.exe tools/code_size.py v7.3.1 HEAD
 ```
 
-**提交与发布检查**：按改动执行相关测试及 Python/JS 语法检查，复用仍有效的结果；大范围改动再扩大验证。发布统一走 `tools/release.py`，小更新默认跳过远程 CI。版本分级、构建和资产校验见 [发布规范](RELEASE-GUIDE.md)。
-
----
+第一条在临时副本中运行后端和 Edge 交互用例。第二条只比较 Git 中已保存的版本。日常改动按[测试手册](QA-PLAYBOOK.md)选受影响测试，构建与发布见[发布规范](RELEASE-GUIDE.md)。
 
 ## 3. 目录解析（core/paths.py）
 
@@ -158,7 +111,7 @@ V4 起程序文件与用户数据分离：
 - `PROGRAM_ROOT`：冻结态 = PyInstaller `_MEIPASS`（onedir 的 `_internal/`）；源码态 = 项目根
 - `DATA_ROOT`：`AQ_DATA_DIR` 环境变量 > 冻结态 `%APPDATA%\AutoQuill` > 源码态项目根
 - `program(*parts)` / `data(*parts)`：只读程序文件 / 可写用户数据
-- `ensure_provider_file()`：安装态首启把 example 配置复制为 llm_providers.json（占位 key）
+- `ensure_provider_file()` 在安装版首次启动时补齐服务商文件。旧版真实配置优先，只有缺失时才采用示例模板
 - `migrate_legacy_data()`：旧版（V3.x 解压目录）数据一次性迁移到 DATA_ROOT，失败不阻塞启动
 
 原则：**只读文件走 PROGRAM_ROOT，可写文件走 DATA_ROOT**。
@@ -171,13 +124,13 @@ v5.13.0 起新增 `DATA_ROOT/data/state/story_models.jsonl`：按已发布作品
 
 v5.13.0 起，`core/story_text.py` 的 `story_content_issues()` 统一检查明确的模型元内容，`ensure_story_content()` 在发现问题时抛出 `StoryContentError`。规则覆盖全文，保留正常对白和题材用词。
 
-V6 默认关闭 `STORY_EDITOR_ENABLE` 和 `CLEAN_PARAGRAPH_AUDIT_ENABLE`，写作策略以 [WRITING-STRATEGY.md](WRITING-STRATEGY.md) 为准。`core/story_editor.py` 保留可选的全文精审，开关位于「设置 → 创作参数」，保存在 `story_tunables`。主动开启后，以当前通道复核完整稿件；网页复核使用共享浏览器内的独立驱动和页面，修稿继续使用原创作会话。复核协议无效时补审一次，仍不可用或超过 24,000 字符时留存本地并停止本篇发布。默认链路不发起此请求。
+默认关闭 `STORY_EDITOR_ENABLE` 和 `CLEAN_PARAGRAPH_AUDIT_ENABLE`，写作策略以 [WRITING-STRATEGY.md](WRITING-STRATEGY.md) 为准。`core/story_editor.py` 保留可选的全文精审，开关位于「设置 → 创作参数」，保存在 `story_tunables`。主动开启后，以当前通道复核完整稿件；网页复核使用共享浏览器内的独立驱动和页面，修稿继续使用原创作会话。复核协议无效时补审一次，仍不可用或超过 24,000 字符时留存本地并停止本篇发布。默认链路不发起此请求。
 
 经典素材模式保留参考、配方、作者签名和独立写作开关；关闭读者契约不会恢复旧爽文硬模板。纯净模式不叠加经典的读者与技法指导。`story_prompt.build_revision_prompt()` 接收完整 `previous_story` 与具体问题，不重新注入参考和配方；仅安全完整稿的明确篇幅问题或主动开启精审后发现的实质问题，在既有次数预算内修订。污染与原创失败从头创作。默认常规与纯净预算各为两次，显式保存的旧值继续生效；批量快速并行路径共用无模型请求的必要检查，不以章节、标点或开篇形态拒稿。
 
 `core/story_length.py` 统一解析题目中的阿拉伯数字字数区间（如 `80～120字`、`4000到5000字`），独立于精审按去空白正文字符检查，不含 Markdown 数字章节标题。其他写法尚不由该解析器保证。明确的微故事/短篇意图可越过常规 500 字通用下限，纯净模式没有这个下限。
 
-`core/writing_sources.py` 是运行时与发布历史的写作指纹清单；新模块不存在的历史 tag 跳过对应可选路径，避免重写旧方案归属。`core/account_metrics.py` 在 `data/state/account_metrics.jsonl` 追加最小的账号关注观测，使用站点时区排序、分账号统计，不保存原始用户资料。现有反馈刷新读取官方登录账号的 `follower_count`，采集失败不将关注补零，也不丢弃有效的作品快照。演进页与 `tools/growth_report.py` 展示账号级观测；单篇新增关注仍不可核验。
+`core/writing_sources.py` 为运行时和发布历史提供写作指纹清单。旧标签沿用 V7 的文件范围，V8 起计入写法选择、范文库、文本检查和选题证据。`core/account_metrics.py` 在 `data/state/account_metrics.jsonl` 追加最小的账号关注观测，使用站点时区排序、分账号统计，不保存原始用户资料。现有反馈刷新读取官方登录账号的 `follower_count`，采集失败不将关注补零，也不丢弃有效的作品快照。演进页与 `tools/growth_report.py` 展示账号级观测；单篇新增关注仍不可核验。
 
 v5.14.2 起，反馈刷新幂等判断、观测日期解析和演进报表默认“今天”统一使用 `core.release_windows.ZH_TZ`（UTC+8）。带偏移时间先转换再取日期；不依赖运行主机时区，避免业务日跨日后重复刷新或把已归档观测当成未来数据排除。
 
@@ -246,18 +199,16 @@ ISCC installer/AutoQuill.iss    # 需要 Inno Setup 6（winget install JRSoftwar
 
 ## 6. 核心概念
 
-### 6.1 双脑模式
+### 6.1 通道与写法
 
-| 模式 | 说明 | 适用场景 |
-|---|---|---|
-| **API** (`LLM_MODE = "api"`) | 直接调用 LLM API，快速稳定 | 日常批量生成 |
-| **Web** (`LLM_MODE = "web"`) | 通过浏览器操作网页版大模型 | 按网站额度使用、API 不可用时 |
-
-网页版通道支持多个站点驱动（`config.WEB_DRIVERS` 注册表），控制台先切换网站，再选择该网站能力检查发现的模型和参数。登录态、能力目录、选择、会话归属和验证记录都按驱动名隔离。能力发现不等于经典模式验收。
+`core/writing_choice.py` 按策略和通道设置分别保存尚未用过的组合。两个维度都随机时，每轮八种组合各用一次。选题前因库存上限跳过的任务不抽签。任务执行期间，`core.llm_route.route_scope` 约束通道，`config.api_session` 保留对应的 API 设置。网页账号、模型偏好、会话及验证状态按站点隔离。
 
 ### 6.2 工作流生命周期
 
-`WorkflowBase` 定义标准流水线：`选题 → 提取内容 → 提炼配方 → 生成故事 → 评分筛选 → 发布`。
+- `core/zhihu_links.py` 区分问题编号与回答编号。选题使用问题地址，采集单个作者的回答保留独立回答地址。
+- `write_candidate` 只生成并保存候选。通过题目、完整性、原创等适用检查后，工作流才请求向知乎写稿。保留本地候选文件方便检查失败原因。
+- `WorkflowBase.publish` 在知乎实现中保存草稿。平台确认草稿成功后记录本篇的模型和策略。`automation.executor` 在发布时段单独处理公开操作。
+- 独立排班只选有对应写作记录且内容匹配的常规草稿。发布按钮触发前记录意图，确认结果后落回执。结果未知的同一笔操作会跨日保留，优先核实平台实际状态。
 
 自动化开启打卡与回复任务时，首次读取参考故事后先检查自有故事评论。成功检查的结果保存在当日快照中，同日重启和独立回复作业复用结果；读取或模型判断异常允许重试。没有合适回复对象、生成或发送未成功时，在已读取的参考故事下尝试补评论；失败保留欠项，后续故事继续尝试，真实发送后当天不再补做。演练不记评论达成。晚间巡检同时核对关注、赞同与评论，欠项继续在时段内补位并如实报告；有效巡检发现欠项不触发连续技术失败熔断。
 
@@ -274,11 +225,11 @@ ISCC installer/AutoQuill.iss    # 需要 Inno Setup 6（winget install JRSoftwar
 
 样本权重 = log1p(点赞数) × 新鲜度衰减（90 天 1.0 → 730 天 0.3）。
 
-### 6.4 Web 控制台结构
+### 6.4 控制台与持久化
 
-- `webui/server.py`：FastAPI 单进程（127.0.0.1:8787，Host/Origin 白名单防跨站盲打）。TaskRunner 绑定本次运行的 watchdog；网页驱动通过 `browser_pool.generation_activity_scope` 报告健康轮询和实际生成推进，避免把正常网页检查的日志静默误判为卡死，驱动自身 `max_wait` 仍是生成期限。取消检查由任务线程通过 `cancellation_scope` 注册。
-- `webui/log_capture.py`：root logger 捕获 + 里程碑解析 → SSE 事件
-- `webui/static/index.html`：单页控制台（运行控制 / 配置速览 / 实时日志 / 结果卡片 / 首启引导）
+工作台默认监听 `127.0.0.1:8787`。`core/run_log.py` 负责按任务记录活动和分发日志，`webui/log_capture.py` 将日志解析为工作台事件。每个订阅者有独立的有界队列。
+
+配置写入先完成校验和持久化，再更新内存。`core/atomic_file.py` 在同一目录写临时文件，刷新后替换。`core/file_lock.py` 为需要跨进程的读改写提供互斥。`core/jsonl.py` 处理台账追加、残缺尾行和按条件删除。原子替换只保证单个文件的完整性，多个写入者共享状态时，锁要覆盖读取、判断和写入全过程。
 
 ### 6.5 自动化故障恢复（v5.4.1 起）
 
@@ -296,96 +247,15 @@ ISCC installer/AutoQuill.iss    # 需要 Inno Setup 6（winget install JRSoftwar
 
 ---
 
-## 7. 配置参考
+## 7. 配置和扩展
 
-### 网页生成约束（v5.11.0）
-
-所有站点共享 `poll_generation()` 活动快照；watchdog 只依据生成活动推进判定健康，完成前不得读取旧答或未完成答。目录按站点持久化，同名模型用完整路径 ID 区分；图片和 DeepResearch 项的 `selectable=false` 不进入标准文字 workflow。验证码、平台 busy 和受限账号必须透传为可处理状态。
-
-Aizex 的登录顺序是中转站登录 → “一键使用”授权 → 动态聊天站。授权后的地址只在同一浏览器 context 内复用，不落盘为下次入口；每个 driver 持有独立聊天页面。模型路径 ID 区分跨组同名模型。实际验收组合见 [网页版模型与账号管理](WEB-PROVIDERS.md)，发现目录不代表所有组合已验收。千问长提示使用完整 TXT 附件，发送前验证输入完整性。显式验证码、平台拥堵和连续响应中断沿统一错误类型上传，不能伪装成评分或原创审核的回退结果。
-
-### 框架级配置（config/__init__.py）
-
-| 配置项 | 说明 | 默认值 |
+| 对象 | 来源 | 维护时注意 |
 |---|---|---|
-| `LLM_MODE` | LLM 调用模式 | `"api"` |
-| `LLM_PROVIDER` | 故事生成服务商 | `"DeepSeek"` |
-| `LLM_MODEL_ID` | 故事生成模型 | `"deepseek-v4-pro"` |
-| `KB_PROVIDER` / `KB_MODEL_ID` | 知识库任务服务商/模型 | `"DeepSeek"` / `"deepseek-v4-pro"` |
-| `BROWSER_HEADLESS` | 浏览器无头模式 | `False` |
-| `WEB_DRIVER_NAME` / `WEB_DRIVERS` | 网页版驱动注册表 | `"DeepSeek"` |
+| 初始值与保存入口 | `config/__init__.py` | 新装默认网页通道、完整原文写法。`config/webui_model.json` 优先于初始值 |
+| 策略、选题和审稿开关 | `config/story.py` | `applications/zhihu_story/config.py` 为兼容入口。受控设置通过 `set_story_tunable` 校验 |
+| 模型服务商 | `config/llm_providers.json` | 示例文件是安装资源。真实密钥、登录态和工作目录均不进入仓库或安装包 |
+| 网页站点 | `config.WEB_DRIVERS`、`web_drivers/` | 新站点实现会话和账号检查后，核对驱动注册、动态导入、打包及站点专用能力 |
+| 新写法 | `core/writing_choice.py`、`core/writing_strategies.py` | 为选择器登记稳定标识，核对起草、预算、复核和回看。历史标识保留原意 |
+| 新排班任务 | `automation/model.py` 与 `executor.py` | 分开测试时间、额度、成功回执和中断后能否重试。接口只负责转换请求和响应 |
 
-运行时切换（`config.set_runtime_*`）：模型 / 通道 / 浏览器模式 / 文风 / 选题来源，全部持久化到 `config/webui_model.json`（gitignored），启动自动恢复。（网页模式预设随 2026-09 官网改版取消，已整体退役。）
-
-### 知乎专用配置（applications/zhihu_story/config.py）
-
-`MIN_ANSWER_LENGTH`、`MAX_ANSWER_RETRIES`、`ZHIHU_RECOMMEND_URL`、`ZHIHU_INVITED_URL`、`QUESTION_SELECT_MODE`、`STORY_MATERIAL_MODE`、`MATERIAL_MIN_LIKES` 等（OCR_*/WAIT_* 常量已随 OCR 栈归档移除）。
-
----
-
-## 8. 扩展指南
-
-### 8.1 新增应用实例
-
-```
-applications/paper_review/
-├── __init__.py
-├── config.py        # 业务专用参数
-├── prompts.py       # 专用 prompt
-├── perception.py    # 页面感知
-└── action.py        # 平台操作
-```
-
-### 8.2 新增工作流
-
-```python
-from workflows.base import WorkflowBase
-
-class PaperReviewWorkflow(WorkflowBase):
-    name = "paper_review"
-
-    def select_topic(self):       ...  # 选题 → 返回 URL
-    def extract_content(self):    ...  # 提取内容
-    def publish(self, story, ...): ...  # 提交/发布
-```
-
-### 8.3 新增 Web LLM 驱动
-
-```python
-from web_drivers.base import MARKDOWN_REBUILD_JS, WebLLMDriver
-
-class NewSiteDriver(WebLLMDriver):
-    def new_chat(self):       ...  # 新会话（并行调度每任务一个会话）
-    def setup(self):          ...  # 站点设置（多数站点已无模式可切 → 空操作）
-    def input(self, prompt):  ...  # 填 prompt（DOM 语义，禁止坐标/剪贴板）
-    def send(self):           ...  # 发送 + 确认真的被接收（消息条数/输入框清空）
-    def wait_complete(self):  ...  # 等待完成（文本稳定 + read-back 重读 + UI 空闲）
-    def read_result(self):    ...  # 读回复：必须逐块重建 markdown（见下）
-```
-
-新增驱动还必须提供站点模型菜单与绑定参数的发现/应用实现，使用 `capabilities.refresh_capabilities()` 保存目录，使用 `capabilities.apply_selection()` 在发送前再次确认网页实际选择。完成判定通过公共 `poll_generation()` 快照返回；不得让 workflow 或并行调度直接调用 DeepSeek 私有方法。真实验收使用隔离运行目录和 profile，不能用合成 DOM 或登录成功替代经典模式证据。
-
-**两条硬约束（2026-09-19 事故后固化）**：
-
-1. **读回复保留实际段落与标题**：用 `base.MARKDOWN_REBUILD_JS` 从站点 h1-h6 等元素重建 markdown，避免 `innerText` 丢失原稿标题。V6 已取消章节数量扣分；通用后处理不再把普通数字行猜成标题。
-2. **判完成前看正文末尾**：末尾停在章节标题 = 只读到半截稿（`doubao.py` 的
-   `reply_tail_is_chapter_heading`），不要判完成；超时返回 False 让上层重试。
-
-浏览器基础设施一律走 `web_drivers/browser_pool`：共享单例 `get_browser()`（锁内懒启动）、`safe_evaluate()`（有界交互）、`set_cancel_hook()`（停止按钮）。浏览器本体（知乎域）由应用层注册工厂——`browser_pool` 自身禁止 import applications。
-
----
-
-## 10. 设计债务（已记录，暂不修复）
-
-- **业务 prompt 耦合**：`applications/zhihu_story/prompts.py` 被通用生成模块及 `core/originality.py` 的延迟审核入口引用，属于通用层对应用层的依赖。当前保留单一知乎业务的既有审核规则；扩展第二个业务实例时，应由应用层构建或注入 prompt，避免核心主动选择业务规则。本轮不改变原创审核口径。
-- **workflows → applications 残留**：`workflows/zhihu.py` 的 `normalize_question_url` 从 browser_adapter 导入（纯 URL 函数，属 Layer 4 引用 Layer 5）。可后续下沉 web_drivers 或 core。
-- **tools/ 探测脚本**：probe_*/debug_* 多为一次性诊断脚本，保留在仓库作为选择器改版时的回归参考。
-
----
-
-## 9. 安全与注意事项
-
-- **API Key 隔离**：真实 Key 保存在 `config/llm_providers.json`（gitignored）；example 模板只使用占位符（`sk-your-*`），提交前核对文件范围。
-- **登录态等同账号凭证**：`config/browser_state.json`、`data/browser_profile/` 不入库、不打进安装包
-- 修改 Web 代码前**先探测 DOM**（feedback_web_dom_first）：不臆想页面结构
-- 日志在 `logs/` 按时间戳命名；Web 服务日志 `logs/webui.log`
+测试所用的登录态、浏览器目录、真实日程和业务数据应与日常运行隔离。用户数据结构的变更需要同时验证旧文件读入、未知字段保留、写失败后恢复和回退后的可读性。

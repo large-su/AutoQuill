@@ -62,10 +62,50 @@ MARKDOWN_REBUILD_JS = (
 )
 
 
+def page_polls(page, seconds=8, interval_ms=250):
+    """浏览器轮询按时间截止，每次检查前响应取消，命中后不再额外等待。"""
+    from web_drivers.browser_pool import _check_cancel
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        _check_cancel()
+        yield
+        page.wait_for_timeout(interval_ms)
+
+
+def dispatch_prompt(driver, prompt, *, reuse_session=False):
+    """串行与并行共用一次发问。先登记归属，发送是否成功都尝试记下站点分配的 ID。"""
+    if not reuse_session:
+        driver.new_chat()
+    driver.setup()
+    if not reuse_session:
+        driver.input(prompt)
+    if hasattr(driver, "_mark_session_used"):
+        driver._mark_session_used(prompt)
+        driver._last_send_at = time.monotonic()
+    try:
+        if reuse_session:
+            driver.continue_chat(prompt)
+        else:
+            driver.send()
+        try:
+            from core import route_metrics
+            route_metrics.record_web_send(
+                reused_session=reuse_session,
+                provider=getattr(driver, "provider_name", None) or type(driver).__name__,
+            )
+        except Exception:
+            pass
+    finally:
+        if hasattr(driver, "_refresh_session_id"):
+            from web_drivers.browser_pool import session_cleanup
+            with session_cleanup():
+                driver._refresh_session_id()
+
+
 class WebLLMDriver:
     """网页版大模型驱动基类：浏览器会话 + 有界页面交互。
 
-    子类只需实现：setup()、input(prompt)、send()、wait_complete()、
+    子类只需实现：setup()、input(prompt)、send()、_generation_probe()、
     read_result()；基类提供会话管理与 DOM 探测工具。
     """
 
@@ -151,29 +191,27 @@ class WebLLMDriver:
         return self._page
 
     def open_session(self):
-        """打开网页版 LLM 站点（导航到配置 URL）。
-
-        ★ 导航内置重试：重试链路里每次 generate 都会重新 goto，网络
-        瞬时抖动曾让第 2 次尝试直接击穿整个任务（2026-08-27 日志：
-        首发 1456 字正常、重试时 goto 超时 → 全盘报错）。现在首试
-        20s + 重试 35s（慢站点放宽），两次都失败才抛错。
-        """
-        from web_drivers.browser_pool import _check_cancel
+        """每个站点只使用自己的 URL。网络异常可重试，账号和取消信号直接交给调用方。"""
+        from web_drivers.browser_pool import _check_cancel, WebInteractionError, WorkflowCancelled
         url = self.config["url"]
-        attempts = [(20000, "domcontentloaded"), (35000, "domcontentloaded")]
         page = self._page_instance()
-        last_exc = None
-        for i, (timeout_ms, wait_until) in enumerate(attempts, 1):
+        for timeout in (20000, 35000):
             _check_cancel()
             try:
-                page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+                page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+                self._after_navigation(page)
                 log.info("web_drivers: 已打开 %s", url)
                 return self
+            except (WebInteractionError, WorkflowCancelled):
+                raise
             except Exception as exc:
                 last_exc = exc
-                log.warning("web_drivers: 打开 %s 失败（第 %d/%d 次，%ds 超时）：%s",
-                            url, i, len(attempts), timeout_ms // 1000, exc)
+                log.warning("web_drivers: 打开 %s 失败（%ds 超时）：%s",
+                            url, timeout // 1000, exc)
         raise RuntimeError(f"网页版 LLM 站点打开失败：{url}") from last_exc
+
+    def _after_navigation(self, page):
+        """部分站点在 DOMContentLoaded 后仍需等待账号和输入框。"""
 
     def close_session(self):
         """关闭本 driver 的独立页面（不关共享浏览器）。
@@ -341,6 +379,7 @@ class WebLLMDriver:
             "stop_seen": False, "response_seen": False,
         }
         self._last_generation_status = None
+        self._completed = False
 
     def active_generation_status(self):
         """Return the latest sampled generation state for a watchdog.
@@ -352,45 +391,9 @@ class WebLLMDriver:
         status = getattr(self, "_last_generation_status", None)
         return dict(status) if status else None
 
-    def _remember_generation_status(self, snapshot):
-        self._last_generation_status = dict(snapshot)
-        return snapshot
-
     def _generation_probe(self):
-        """Return current DOM facts for the active reply.
-
-        Adapters may override this with stronger site evidence.  The legacy
-        DeepSeek hooks are intentionally recognized here so old adapters and
-        tests cross the same public seam during the migration.
-        """
-        probe = None
-        reader = getattr(self, "_read_probe", None)
-        if callable(reader):
-            probe = reader()
-        if isinstance(probe, dict):
-            text = probe.get("main") or probe.get("text") or ""
-            thinking = int(probe.get("think_len") or probe.get("thinking_chars") or 0)
-        else:
-            text, thinking = "", 0
-            reply = getattr(self, "_new_reply_text", None)
-            if callable(reply):
-                text = reply() or ""
-            elif hasattr(self, "_extract_reply_text"):
-                text = self._extract_reply_text() or ""
-        active = False
-        stop = getattr(self, "_stop_button_present", None)
-        if callable(stop):
-            active = bool(stop())
-        elif hasattr(self, "_stop_visible"):
-            active = bool(self._stop_visible())
-        elif hasattr(self, "_generating"):
-            active = bool(self._generating())
-        done = False
-        done_visible = getattr(self, "_done_visible", None)
-        if callable(done_visible):
-            done = bool(done_visible())
-        return {"text": str(text), "thinking_chars": thinking,
-                "generating": active, "done": done}
+        """统一返回当前轮次的正文、思考字符数、生成中和完成标记。"""
+        raise NotImplementedError
 
     def _generation_completed(self, facts, tracker):
         """Site-independent minimum completion proof.
@@ -401,7 +404,7 @@ class WebLLMDriver:
         can pause between streamed chunks.
         """
         return bool(facts["text"]) and not facts["generating"] and (
-            facts["done"] or (tracker["stop_seen"] and not facts["generating"]))
+            facts["done"] or tracker["stop_seen"])
 
     def discover_capabilities(self):
         """Read the provider's model menu on this already-open page."""
@@ -455,17 +458,7 @@ class WebLLMDriver:
             first_limit = 75.0 if (limit >= 120 and float(self.config.get("poll_interval") or 0) > 0) else 0.0
         else:
             first_limit = float(first_limit_raw or 0.0)
-        no_first_response = (
-            not completed
-            and not text
-            and not thinking
-            and not active
-            and not done
-            and not tracker["stop_seen"]
-            and not tracker["response_seen"]
-            and first_limit > 0
-            and elapsed >= first_limit
-        )
+        no_first_response = not tracker["response_seen"] and 0 < first_limit <= elapsed
         timeout_kind = None
         if completed:
             state = "completed"
@@ -498,9 +491,8 @@ class WebLLMDriver:
         from web_drivers.browser_pool import publish_generation_activity
         snapshot["driver_id"] = id(self)
         snapshot["deadline"] = tracker["started_at"] + limit
-        if state == "completed":
-            self._completed = True
-        self._remember_generation_status(snapshot)
+        self._completed = state == "completed"
+        self._last_generation_status = dict(snapshot)
         last_beat = tracker.get("last_beat", 0)
         if progressed or state in ("completed", "failed") or now - last_beat >= 10:
             if text and progressed:
@@ -676,29 +668,10 @@ class WebLLMDriver:
         reused = bool(reuse_session and self._can_reuse_session())
         if reused:
             log.info("web_drivers: 复用当前会话继续提问（单链路一会话）")
-            self.setup()
-            self._mark_session_used(prompt)
-            send = lambda: self.continue_chat(prompt)
-        else:
-            if self._session_broken:
-                log.info("web_drivers: 上一会话已损坏，新开会话")
-            self.new_chat()
-            self.setup()
-            self.input(prompt)
-            self._mark_session_used(prompt)
-            send = self.send
+        elif self._session_broken:
+            log.info("web_drivers: 上一会话已损坏，新开会话")
+        dispatch_prompt(self, prompt, reuse_session=reused)
         try:
-            self._last_send_at = time.monotonic()
-            send()
-            try:
-                from core import route_metrics
-                route_metrics.record_web_send(
-                    reused_session=reused,
-                    provider=getattr(self, "provider_name", None) or type(self).__name__,
-                )
-            except Exception:  # noqa: BLE001
-                pass
-            self._refresh_session_id()
             completed = self.wait_complete(max_wait=self.config.get("max_wait"))
             if not completed:
                 from web_drivers.browser_pool import WebGenerationTimeout

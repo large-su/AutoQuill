@@ -16,9 +16,11 @@ def _cands():
 
 
 class QuestionScreenTest(unittest.TestCase):
-    def tearDown(self):
-        story_scoring.call_llm_non_streaming = None
-        story_scoring.resolve_kb_llm_config = None
+    def setUp(self):
+        for name in ("resolve_kb_llm_config", "call_llm_non_streaming"):
+            self.addCleanup(setattr, story_scoring, name, getattr(story_scoring, name))
+        for key in ('LLM_MODE',):
+            self.addCleanup(setattr, config, key, getattr(config, key))
 
     def _patch_llm(self, reply_json, error=None, mode="api"):
         config.LLM_MODE = mode

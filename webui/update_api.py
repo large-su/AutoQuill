@@ -184,55 +184,25 @@ def _release_payload_for(version):
 
 @router.get("/api/update/status")
 def api_update_status():
-    """当前更新状态（界面每次刷新都读它）。
-
-    * 若上次停在 applying（换装没走完就重启了），这里会判成失败并给出原因——
-      不能让用户"点了更新却什么都没发生"（2026-09-29 事故后加的交代）。
-    """
+    """轮询不触发安装。下载和安装都空闲时，才核对上次启动留下的状态。"""
     from core.version import VERSION
     install_dir = updater.current_install_dir()
     with _dl_lock:
         state = stage.load()
-        # 回退确认只适用于本次下载。重启后不能接着安装，也不能让按钮一直停在下载中。
-        if (state["operation"] == "rollback" and not _dl["running"]
-                and state["stage"] in (stage.STAGE_DOWNLOADING, stage.STAGE_STAGED)
-                and state["version"] != VERSION and install_dir and state["install_dir"]
-                and Path(state["install_dir"]).resolve() == Path(install_dir).resolve()):
-            state = stage.mark_failed("上次回退中断，请重新选择历史版本并确认回退")
-    host_alive = _process_alive(state.get("host_pid"))
-    # A manual bootstrap can finish an old broken update. Verify the running
-    # installed copy before reporting an obsolete failure from the old updater.
-    if (install_dir and state.get("install_dir")
-            and Path(install_dir).resolve() == Path(state["install_dir"]).resolve()
-            and not host_alive
-            and state.get("stage") in (stage.STAGE_STAGED, stage.STAGE_APPLYING, stage.STAGE_FAILED)
-            and state.get("version")
-            and ((state.get("operation") == "update"
-                  and (state["version"] == VERSION or updater.is_newer(VERSION, state["version"])))
-                 or (state.get("operation") == "rollback" and state["version"] == VERSION))):
-        state = stage.update(stage=stage.STAGE_DONE, phase="verified_existing",
-                             installed_version=VERSION, error="")
-    from datetime import datetime
-    try:
-        starting_age = (datetime.now() - datetime.fromisoformat(state.get("updated_at") or "")).total_seconds()
-    except ValueError:
-        starting_age = 60
-    if (state.get("stage") == stage.STAGE_APPLYING
-            and not host_alive
-            and (state.get("host_pid") or starting_age > 30)):
-        stage.mark_failed(
-            "上次自动更新没有完成（换装进程可能被中断）。"
-            "安装包已保留，可手动安装。")
-        state = stage.load()
+        download = dict(_dl)
+        if not download["running"] and _apply_lock.acquire(blocking=False):
+            try:
+                state = stage.reconcile(state, VERSION, install_dir, _process_alive(state["host_pid"]))
+            finally:
+                _apply_lock.release()
     info = dict(state)
     info.update(running_version=VERSION, running_pid=os.getpid(),
                 running_install_dir=install_dir or "")
     info["stage_text"] = stage.STAGE_TEXT.get(state.get("stage"), "")
     installer = Path(state.get("installer") or "")
-    info["installer_exists"] = bool(state.get("installer") and installer.exists())
+    info["installer_exists"] = installer.is_file()
     info["log_tail"] = stage.tail_log(20) if state.get("stage") == stage.STAGE_FAILED else ""
-    with _dl_lock:
-        info["download"] = dict(_dl)
+    info["download"] = download
     info["support_auto_install"] = bool(updater.resolve_install_dir())
     return info
 
@@ -402,7 +372,7 @@ def _apply_impl(dry_run=False, *, rollback_version=None):
     elif state["operation"] != "update" or not updater.is_newer(state["version"], VERSION):
         return {"ok": False, "message": "普通更新只安装新版本，请重新检查更新"}
     installer = Path(state.get("installer") or "")
-    if not installer.exists():
+    if not installer.is_file():
         stage.mark_failed("安装包不见了：%s" % installer)
         return {"ok": False, "message": "安装包不见了，请重新下载"}
 

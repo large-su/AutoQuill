@@ -11,8 +11,9 @@ from fastapi.testclient import TestClient
 
 from applications.zhihu_story import browser_adapter
 from web_drivers.browser_pool import WorkflowCancelled
-from webui import browser_tasks, dashboard_analytics, dashboard_api, published, server
-from webui import zhihu_analytics as analytics
+from webui import browser_tasks, dashboard_analytics, dashboard_api, server
+from workflows.creator import published
+from workflows.creator import zhihu_analytics as analytics
 
 
 def response(data=None, status=200, url=""):
@@ -38,7 +39,7 @@ class OfficialAnalyticsTest(unittest.TestCase):
         self.root = Path(temp.name) / "data"
         self.root.mkdir()
         self.path = self.root / "state" / "zhihu_analytics.json"
-        self.enterContext(mock.patch.object(published, "_DATA_DIR", self.root))
+        self.enterContext(mock.patch("workflows.creator._snapshot.data_dir", return_value=self.root))
         self.enterContext(mock.patch.dict(browser_tasks._ZHIHU_LOGIN_STALE, stale=False, reason=""))
 
     def save(self, rows, at="2026-12-29T10:00:00+08:00", **sections):

@@ -56,6 +56,16 @@ class RollbackTest(unittest.TestCase):
     def post(self, target="7.2.0", **kwargs):
         return self.client.post("/api/update/rollback", json={"version": target, **kwargs}).json()
 
+    def test_v8_catalog_includes_the_last_v7_installer_and_excludes_self(self):
+        with mock.patch.object(updater, "ROLLBACK_CATALOG", ROLLBACK_CATALOG):
+            self.assertEqual(updater.catalog_versions("8.0.0")[0], "7.3.1")
+            plan = updater.build_catalog_rollback_plan("7.3.1", "8.0.0")
+            self.assertFalse(plan.error)
+            self.assertEqual(plan.installer_name, "AutoQuill-Setup-7.3.1.exe")
+            self.assertEqual(plan.installer_size, 44704226)
+            self.assertEqual(plan.sha256, "429744460ed73b3df5aa6d78ddb90f1da55d8781784c75bde2a4c25b1710f475")
+            self.assertNotIn("7.3.1", updater.catalog_versions("7.3.1"))
+
     def test_history_filters_unverifiable_releases_and_sorts_by_version(self):
         bad_url, bad_sha, no_hash = release("7.2.1"), release("7.2.2"), release("7.2.3")
         bad_url["assets"][0]["browser_download_url"] = "https://other.invalid/setup.exe"

@@ -1,18 +1,4 @@
-# ============================================================
-# core/originality.py — 纯净模式「洗稿/抄袭」对比审核
-#
-# 职责：对新生成的回答与参考高赞回答做原创性对比评估，
-#       判定模型是否涉嫌抄袭（原文照搬）或洗稿（换皮重写）。
-#
-# 审核信号 = 本地文本相似度（LLM 不可用时兜底）+ LLM 综合判断：
-#   - 本地：最长公共子串占比 / 字符 bigram Dice / 句子重复率
-#   - LLM：沿用既有「严禁搬运/换皮重写」判定思路（prompts.py 的
-#     ORIGINALITY_AUDIT_PROMPT），对比两文给出 verdict
-#     （original / laundered / copied）与可疑点
-#
-# 架构位置：Layer 2 (Core Capabilities) — 与 detectors 同级，
-# 零网络依赖的本地信号可独立测试。
-# ============================================================
+"""纯净模式和创作工作室共用的本地相似度检测，以及可选的模型复核。"""
 
 import logging
 import re
@@ -33,43 +19,24 @@ _CAP_CHARS = 3000
 _MIN_SENT_CHARS = 10
 
 
-def _squeeze(text):
-    """去标题语法与空白，得到连续字符流（字符级比较用）。"""
-    text = re.sub(r"^#{1,6}\s*.*$", "", text or "", flags=re.M)
-    return re.sub(r"\s+", "", text or "")[:_CAP_CHARS]
-
-
 def _sentences(text):
     return [s.strip() for s in re.split(r"[。！？!?；;\n]", text or "")
             if len(s.strip()) >= _MIN_SENT_CHARS]
 
 
-def _longest_common_substring_len(a, b):
-    """二分 + 集合：最长公共子串长度（字符级，已去空白）。"""
-    if not a or not b:
-        return 0
+def _longest_match(a, b, best):
+    """只尝试超过当前纪录的子串。每次比较要么增长纪录，要么移动起点。"""
     if len(a) > len(b):
         a, b = b, a
-    lo, hi = 1, len(a)
-    best = 0
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        seen = {a[i:i + mid] for i in range(len(a) - mid + 1)}
-        if any(b[j:j + mid] in seen for j in range(len(b) - mid + 1)):
-            best = mid
-            lo = mid + 1
+    if best >= len(a) or a in b:
+        return max(best, len(a))
+    start = 0
+    while start + best < len(a):
+        if a[start:start + best + 1] in b:
+            best += 1
         else:
-            hi = mid - 1
+            start += 1
     return best
-
-
-def _bigram_dice(a, b):
-    A = {a[i:i + 2] for i in range(len(a) - 1)}
-    B = {b[i:i + 2] for i in range(len(b) - 1)}
-    if not A or not B:
-        return 0.0
-    inter = len(A & B)
-    return 2.0 * inter / (len(A) + len(B))
 
 
 def _squeeze_full(text):
@@ -78,56 +45,29 @@ def _squeeze_full(text):
     return re.sub(r"\s+", "", text or "")
 
 
-def _window_slices(flat, cap=_CAP_CHARS):
-    """滑动重叠窗口覆盖全文（步长 cap//2），彻底消除超长稿件中段盲区。"""
-    n = len(flat)
-    if n <= cap:
-        return [flat]
-    step = max(cap // 2, 1)
-    starts = list(range(0, max(1, n - cap + 1), step))
-    last = n - cap
-    if starts[-1] != last:
-        starts.append(last)
-    return [flat[s:s + cap] for s in starts]
+def _windows(flat, cap=_CAP_CHARS):
+    """等长半窗步进，末窗右对齐。短稿只有一窗，相同的窗只比较一次。"""
+    last = max(0, len(flat) - cap)
+    starts = [*range(0, last, max(1, cap // 2)), last]
+    unique = dict.fromkeys(flat[i:i + cap] for i in starts)
+    return [(text, {text[i:i + 2] for i in range(len(text) - 1)}) for text in unique]
 
 
 def local_signals(new_text, ref_text):
-    """本地相似度信号（不依赖 LLM，覆盖开头/中段/末段多窗口）。"""
-    new_full = _squeeze_full(new_text)
-    ref_full = _squeeze_full(ref_text)
-    new_flat = new_full[:_CAP_CHARS]
-    ref_flat = ref_full[:_CAP_CHARS]
-
-    lcs_len = _longest_common_substring_len(new_flat, ref_flat)
-    lcs_ratio = lcs_len / max(min(len(new_flat), len(ref_flat)), 1)
-    dice = _bigram_dice(new_flat, ref_flat)
-
-    # 长篇补扫中段与末段窗口，取各窗口重合最严值，防止中段/尾部整段复用漏检
-    if len(new_full) > _CAP_CHARS or len(ref_full) > _CAP_CHARS:
-        for nw in _window_slices(new_full):
-            for rw in _window_slices(ref_full):
-                if nw == new_flat and rw == ref_flat:
-                    continue
-                w_lcs = _longest_common_substring_len(nw, rw)
-                w_ratio = w_lcs / max(min(len(nw), len(rw)), 1)
-                w_dice = _bigram_dice(nw, rw)
-                if w_lcs > lcs_len:
-                    lcs_len = w_lcs
-                if w_ratio > lcs_ratio:
-                    lcs_ratio = w_ratio
-                if w_dice > dice:
-                    dice = w_dice
-
-    ref_sents = _sentences(ref_text)
-    sent_dup = 0
-    if ref_sents:
-        for s in ref_sents:
-            if s in new_text or s in new_full:
-                sent_dup += 1
-        sent_dup_ratio = sent_dup / len(ref_sents)
-    else:
-        sent_dup_ratio = 0.0
-
+    """全文窗口取最强重合信号。句子复用率保留原稿的分句边界。"""
+    new_full, ref_full = _squeeze_full(new_text), _squeeze_full(ref_text)
+    refs = _windows(ref_full)
+    lcs_len, dice = 0, 0.0
+    for new, a in _windows(new_full):
+        for ref, b in refs:
+            lcs_len = _longest_match(new, ref, lcs_len)
+            if a and b:
+                dice = max(dice, 2.0 * len(a & b) / (len(a) + len(b)))
+    # 同一篇中每窗等长，因此最大重合长度也是最大重合率对应的长度。
+    lcs_ratio = lcs_len / max(1, min(len(new_full), len(ref_full), _CAP_CHARS))
+    sentences = _sentences(ref_text)
+    reused = sum(sentence in (new_text or "") or sentence in new_full for sentence in sentences)
+    sent_dup_ratio = reused / len(sentences) if sentences else 0.0
     return {
         "lcs_len": lcs_len,
         "lcs_ratio": round(lcs_ratio, 4),
@@ -138,12 +78,7 @@ def local_signals(new_text, ref_text):
     }
 
 
-# ---- 开篇重合专测（2026-09-19）----
-# 背景：为了治「篇篇以『我』起手」的同质化，生成侧改成「优先模仿当前话题下
-# 最受认可那篇参考文章的起手方式」。模仿手法可以，抄开头不行——本函数只比
-# 故事引言 vs 参考回答开头：连续重合 >= OPENING_MIN_RUN 字即视为抄/换皮。
-# 阈值取 12：换词不换骨架的改写通常留下 8-15 字连续片段，而「我把离婚协议
-# 放在茶几上」这类通用短句一般不会连续命中 12 字。
+# 开篇另查连续重合，允许模仿手法，豁免题目指定的首句。
 OPENING_MIN_RUN = 12
 _OPENING_STORY_CHARS = 240     # 只比故事引言部分
 _OPENING_REF_CHARS = 400       # 只比参考回答开头部分
@@ -257,62 +192,6 @@ def local_verdict(signals):
     return reasons
 
 
-def _llm_audit(question_title, new_text, ref_text):
-    """LLM 对比审核（沿用既有「抄袭/洗稿」判定思路）。
-
-    通道与主链路一致：API 模式走服务商 API，Web 模式走网页版大模型。
-    失败/不可用返回 None，调用方回退本地信号（不阻断流程）。
-    """
-    from applications.zhihu_story.prompts import ORIGINALITY_AUDIT_PROMPT
-    from core.llm_route import current_route
-    route = current_route()
-
-    prompt = (ORIGINALITY_AUDIT_PROMPT
-              + f"\n\n### 知乎问题\n{(question_title or '')[:200]}\n"
-              + f"\n### 新回答（生成内容）\n{(new_text or '')[:3000]}\n"
-              + f"\n### 参考高赞回答\n{(ref_text or '')[:3000]}\n")
-
-    reply = None
-    if route == "api":
-        from llm_client import call_llm_non_streaming, resolve_kb_llm_config
-        api_key, base_url, model, extra_body = resolve_kb_llm_config()
-        if not api_key:
-            log.warning("原创审核跳过（无 API Key），仅用本地相似度判断")
-            return None
-        try:
-            reply, _elapsed, error = call_llm_non_streaming(
-                prompt, max_tokens=800, temperature=0.1, timeout=120,
-                api_key=api_key, base_url=base_url, model=model,
-                extra_body=extra_body)
-            if error:
-                log.warning("原创审核请求失败：%s（仅用本地信号）",
-                            error[:120])
-                return None
-        except Exception as exc:
-            log.warning("原创审核异常：%s（仅用本地信号）", exc)
-            return None
-    else:
-        from story_scoring import _web_llm_generate
-        log.info("原创审核（Web 模式：网页版大模型）...")
-        reply = _web_llm_generate(prompt, "原创审核")
-        if not reply:
-            log.warning("原创审核 Web 无结果（仅用本地信号）")
-            return None
-
-    from core.story_text import extract_json_block
-    try:
-        data = extract_json_block(reply)
-        if not isinstance(data, dict):
-            return None
-        verdict = str(data.get("verdict") or "").strip().lower()
-        if verdict not in ("original", "laundered", "copied"):
-            return None
-        return data
-    except Exception as exc:
-        log.warning("原创审核解析失败：%s（仅用本地信号）", exc)
-        return None
-
-
 def audit_originality(question_title, new_text, ref_text, enable_llm=True):
     """纯净模式审核入口：新回答 vs 参考高赞回答。
 
@@ -340,19 +219,15 @@ def audit_originality(question_title, new_text, ref_text, enable_llm=True):
 
     llm_detail = None
     llm_verdict = None
-    effective_enable_llm = bool(enable_llm)
-    if effective_enable_llm:
-        try:
-            from core.llm_route import current_route
-            from config.story import WEB_ORIGINALITY_MODE
-            if (current_route() == "web"
-                    and str(WEB_ORIGINALITY_MODE or "local").strip().lower() != "llm"):
-                effective_enable_llm = False
-                log.info("原创审核（Web 模式纯本地多窗口检测，0 次额外网页调用）")
-        except Exception:
-            pass
-    if effective_enable_llm and not local_reasons:
-        llm_detail = _llm_audit(question_title, new_text, ref_text)
+    if enable_llm and not local_reasons:
+        from core.llm_route import current_route
+        from config.story import WEB_ORIGINALITY_MODE
+        if current_route() == "web" and str(WEB_ORIGINALITY_MODE or "local").strip().lower() != "llm":
+            enable_llm = False
+            log.info("原创审核（Web 模式纯本地多窗口检测，0 次额外网页调用）")
+    if enable_llm and not local_reasons:
+        from story_scoring import originality_review
+        llm_detail = originality_review(question_title, new_text, ref_text)
         if llm_detail:
             llm_verdict = str(llm_detail.get("verdict") or "").strip().lower()
 

@@ -16,11 +16,16 @@
 # ============================================================
 
 import logging
+from functools import partial
+from collections import Counter
+from contextlib import closing
 import re
 import time
 
 from applications.zhihu_story import reply_prompts as rp
 from core import checkin
+from core.task_context import check_cancel
+from .browser_utils import INTERACTION_ABORTS, report_progress, require_answer_target
 
 log = logging.getLogger(__name__)
 
@@ -50,13 +55,7 @@ QUESTION_HINTS = ('?', '？', '吗', '呢', '怎么', '为什么', '求', '能�
 MAX_CANDIDATES = 10          # 交给大模型挑选的候选上限（太多会稀释判断）
 
 
-def _say(progress, text):
-    log.info('评论回复：%s', text)
-    if progress:
-        try:
-            progress(text)
-        except Exception:                # noqa: BLE001
-            pass
+_say = partial(report_progress, log, "评论回复")
 
 
 def _is_emoji_only(text):
@@ -99,31 +98,25 @@ def prefilter(cards, replied_keys=(), max_candidates=MAX_CANDIDATES):
     '''
     replied = set(replied_keys or ())
     candidates, dropped = [], []
-    for c in cards or []:
-        text = rp.clean_comment_text((c or {}).get('text'))
-        author = (c or {}).get('author') or ''
-        key = (c or {}).get('key') or ''
+    for card in cards or []:
+        card = card or {}
+        text = rp.clean_comment_text(card.get("text"))
+        key = card.get("key")
         if not text or len(text) < 2 or _is_emoji_only(text):
-            dropped.append({'reason': 'no-content', 'author': author, 'text': text[:40]})
-            continue
-        if key and key in replied:
-            dropped.append({'reason': 'replied', 'author': author, 'text': text[:40]})
-            continue
-        if not (c or {}).get('answer_url'):
-            dropped.append({'reason': 'no-answer-url', 'author': author, 'text': text[:40]})
-            continue
-        low = text.lower()
-        hit = next((p for p in SPAM_PATTERNS if p in low), '')
-        if hit:
-            dropped.append({'reason': 'spam:%s' % hit, 'author': author, 'text': text[:40]})
-            continue
-        hit = next((p for p in HOSTILE_PATTERNS if p in text), '')
-        if hit:
-            dropped.append({'reason': 'hostile:%s' % hit, 'author': author, 'text': text[:40]})
-            continue
-        item = dict(c)
-        item['score'] = friendliness_score(text)
-        candidates.append(item)
+            reason = "no-content"
+        elif key and key in replied:
+            reason = "replied"
+        elif not card.get("answer_url"):
+            reason = "no-answer-url"
+        else:
+            low = text.lower()
+            spam = next((p for p in SPAM_PATTERNS if p in low), "")
+            hostile = next((p for p in HOSTILE_PATTERNS if p in text), "")
+            if not spam and not hostile:
+                candidates.append(dict(card, score=friendliness_score(text)))
+                continue
+            reason = "spam:" + spam if spam else "hostile:" + hostile
+        dropped.append({"reason": reason, "author": card.get("author") or "", "text": text[:40]})
     candidates.sort(key=lambda x: (-int(x.get('score') or 0),
                                    int(x.get('index') or 0)))
     return {'candidates': candidates[:max_candidates], 'dropped': dropped}
@@ -139,16 +132,10 @@ def parse_pick(raw, count):
 
 
 def pick_from_candidates(candidates, raw):
-    '''编号 → 候选 dict（编号规则与提示词共用 reply_prompts.filter_comments）。'''
-    ordered = rp.filter_comments(candidates)
-    idx = parse_pick(raw, len(ordered))
-    if idx <= 0:
-        return None
-    _n, text = ordered[idx - 1]
-    for c in candidates or []:
-        if rp.clean_comment_text((c or {}).get('text')) == text:
-            return c
-    return None
+    """按提示词中的编号取回原卡片，不能用相同正文反查读者或回答。"""
+    cards = [card for card, _ in rp.comment_choices(candidates)]
+    choice = parse_pick(raw, len(cards))
+    return cards[choice - 1] if choice else None
 
 
 def ask_llm(prompt, driver=None, reuse_session=True):
@@ -175,6 +162,7 @@ def read_original(browser, answer_url, wait=6, timeout=45000):
     '''打开回答页，读回「当时的题目 + 我们的回答」。'''
     browser.page.goto(answer_url, wait_until='domcontentloaded', timeout=timeout)
     time.sleep(wait)
+    require_answer_target(browser.page, answer_url)
     data = browser.get_primary_answer(min_length=1) or {}
     return {'title': data.get('title') or '', 'answer': data.get('answer') or ''}
 
@@ -213,256 +201,217 @@ def compose_reply(driver, comment, question, answer, author='', progress=None,
     return {'ok': False, 'reply': reply, 'issues': issues}
 
 
-def run_reply_job(browser, count=1, dry_run=True, progress=None, now=None,
-                  manage_limit=20):
-    '''评论回复作业主体。返回 {ok, units, detail, replies, dropped}。
+class ReplyWriter:
+    """一次检查共用一页。需要网页时才创建，结束时关闭本任务的页面并保留历史。"""
 
-    dry_run=True：只生成、只落台账，**不发送**（用户要求先演练两天）。
-    '''
-    count = max(1, int(count or 1))
+    def __init__(self):
+        self.driver = None
+
+    def __call__(self, prompt, reuse_session=True):
+        from core.llm_route import current_route
+        if current_route() != "api" and self.driver is None:
+            from web_drivers import create_driver
+            self.driver = create_driver()
+        return ask_llm(prompt, driver=self.driver, reuse_session=reuse_session)
+
+    def close(self):
+        if self.driver is not None:
+            driver, self.driver = self.driver, None
+            try:
+                driver.close_session()
+            except Exception:
+                log.debug("回复作业清理会话失败", exc_info=True)
+
+
+def _compose_record(browser, picked, driver, dry_run, progress):
+    comment = rp.clean_comment_text(picked.get("text"))
+    author = picked.get("author") or ""
+    _say(progress, f"选中：{comment[:24]}（{author or '匿名'}）")
+    try:
+        qa = read_original(browser, picked["answer_url"])
+    except INTERACTION_ABORTS:
+        raise
+    except Exception as exc:
+        log.warning("读回答原文失败：%s", exc)
+        qa = {}
+    composed = compose_reply(driver, comment, qa.get("title") or "", qa.get("answer") or "",
+                             author=author, progress=progress, reuse_session=True)
+    record = {
+        "key": picked.get("key") or "", "author": author, "comment": comment,
+        "answer_url": picked.get("answer_url") or "", "question": (qa.get("title") or "")[:120],
+        "reply": composed.get("reply") or "", "issues": composed.get("issues") or [],
+        "dry_run": bool(dry_run), "sent": False,
+    }
+    return record, bool(composed.get("ok"))
+
+
+def _send_reply(browser, record, progress):
+    """只有管理页明确未发送时才进入回答页，切换后再核对是否已经回复过。"""
+    comment, reply, answer = record["comment"], record["reply"], record["answer_url"]
+    check_cancel()
+    try:
+        sent = browser.send_reply_from_manage(comment, reply, answer_url=answer)
+        if sent.get("sent") or sent.get("uncertain") or "已点发送" in (sent.get("detail") or ""):
+            return sent
+        _say(progress, "管理页回复未成（%s），改用回答页路径" % (sent.get("detail") or ""))
+        if answer and browser.page.url != answer:
+            browser.page.goto(answer, wait_until="domcontentloaded", timeout=45000)
+        require_answer_target(browser.page, answer)
+        browser.read_answer_comments()
+        texts = [r["reply"] for r in checkin.load_replies() if r.get("reply")]
+        if browser.comment_replied(comment, our_texts=texts):
+            return {"skipped": "already-replied", "detail": "这条评论下已有我们的回复，跳过"}
+        check_cancel()
+        require_answer_target(browser.page, answer)
+        return browser.send_reply(comment, reply)
+    except INTERACTION_ABORTS:
+        raise
+    except Exception as exc:
+        # 远端动作异常不代表点击未发生，不能切换入口立刻再点一次。
+        log.warning("发送回复异常，停止继续提交：%s", exc)
+        return {"ok": False, "sent": False, "detail": str(exc)}
+
+
+def _handle_reply(browser, record, valid, progress, now):
+    """每条候选只落一条回执，演练、失败和已尝试的标记供后续去重。"""
+    comment = record["comment"][:16]
+    if not valid:
+        checkin.append_reply(dict(record, failed=True), now=now)
+        return "failed", "生成不合格（%s），今天不回这条" % "；".join(record["issues"] or ["未知"])
+    if record["dry_run"]:
+        checkin.append_reply(record, now=now)
+        _say(progress, "演练完成（未发送）：%s" % record["reply"])
+        return "done", f"演练：{comment} → {record['reply']}"
+
+    check_cancel()
+    record["attempted"] = True
+    try:
+        sent = _send_reply(browser, record, progress)
+    except INTERACTION_ABORTS:
+        checkin.append_reply(dict(record, send_detail="操作中止，发送结果待核对"), now=now)
+        raise
+    if sent.get("skipped"):
+        checkin.append_reply(dict(record, skipped=sent["skipped"]), now=now)
+        return "skipped", sent["detail"]
+    record.update(sent=bool(sent.get("sent")), send_detail=sent.get("detail") or "")
+    checkin.append_reply(record, now=now)
+    if not record["sent"]:
+        return "failed", "发送失败：" + record["send_detail"]
+    if not sent.get("ok"):
+        _say(progress, "已发送但未确认到落地，按完成处理（不重发）：" + comment)
+        return "done", "已发送（未确认）：" + record["send_detail"]
+    return "done", f"已回复：{comment} → {record['reply']}"
+
+
+def _reply_batch(browser, candidates, count, state, *, dry_run, progress, now):
+    """按剩余候选重新编号。已试过的评论不进入下一轮，即使没有发送。"""
+    pool = candidates
+    done, failed, details = [], [], []
+    pick_failed = False
+    outcome = "not_sent"
+    with closing(ReplyWriter()) as writer:
+        for _ in range(max(1, int(count or 1))):
+            check_cancel()
+            if not pool:
+                details.append("候选已用完")
+                break
+            try:
+                raw = writer(rp.build_pick_prompt(pool), reuse_session=False)
+                picked = pick_from_candidates(pool, raw)
+            except INTERACTION_ABORTS:
+                raise
+            except Exception as exc:
+                details.append(f"挑选评论失败：{exc}")
+                pick_failed = True
+                break
+            if picked is None:
+                pick_failed = str(raw or "").strip() != "0"
+                if not pick_failed:
+                    outcome = "no_candidate"
+                details.append("大模型选择结果无效，未完成自有评论检查（稍后可重试）" if pick_failed
+                               else "大模型判定这批没有适合友善回应的评论")
+                _say(progress, details[-1])
+                break
+            record, valid = _compose_record(browser, picked, writer.driver, dry_run, progress)
+            status, message = _handle_reply(browser, record, valid, progress, now)
+            details.append(message)
+            pool = [card for card in pool if (card.get("key") or "") != record["key"]]
+            if status != "skipped":
+                (done if status == "done" else failed).append(record)
+
+        if not dry_run and any(r.get("sent") for r in done):
+            outcome = "sent"
+            checkin.mark_done(state, 'comment', detail="回复读者评论 %d 条（%s）"
+                              % (len(done), done[0].get("author") or "读者"), now=now)
+        _refresh_checkin_after_reply(browser, state, progress, now=now)
+
+    detail = details[-1] if details else "没有可回复的评论"
+    if done:
+        detail = ("演练" if dry_run else "回复") + f" {len(done)} 条：" + "；".join(details[-3:])
+    result = {
+        "ok": (not failed or bool(done)) and not pick_failed,
+        "checked": not pick_failed, "units": len(done), "detail": detail,
+        "replies": [r["reply"] for r in done], "records": done + failed,
+    }
+    return result, outcome, details
+
+
+def run_reply_job(browser, count=1, dry_run=True, progress=None, now=None, manage_limit=20):
+    """检查一次自有评论。成功检查按日期和演练模式复用，选择失败允许以后重试。"""
     state = checkin.load_state(now=now)
-    today = checkin.today_key(now)
-    cached = state.get('reader_comments') or {}
-    if (cached.get('checked_at') or '').startswith(today) and \
-            bool(cached.get('dry_run')) == bool(dry_run) and \
-            isinstance(cached.get('result'), dict):
-        result = dict(cached['result'])
-        result.setdefault('checked', True)
-        result['detail'] = '今日已检查自有故事评论：' + (result.get('detail') or '')
+    cached = state.get("reader_comments") or {}
+    if ((cached.get("checked_at") or "").startswith(checkin.today_key(now))
+            and bool(cached.get("dry_run")) == bool(dry_run) and isinstance(cached.get("result"), dict)):
+        result = dict(cached["result"])
+        result.setdefault("checked", True)
+        result["detail"] = "今日已检查自有故事评论：" + (result.get("detail") or "")
         return result
 
-    def finish(result, outcome=None, cache=True, stats=None):
-        """Record every normal early return and cache only a complete check."""
-        result = dict(result)
-        result['checked'] = bool(cache)
-        if cache:
-            state['reader_comments'] = {
-                'checked_at': checkin.now_str(now),
-                'outcome': outcome or ('sent' if result.get('units') else 'not_sent'),
-                'dry_run': bool(dry_run),
-                'result': dict(result),
-            }
-            checkin.save_state(state)
-        if stats is None:
-            _record_run_from_result(result, dry_run, now=now)
-        else:
-            _record_run(stats[0], stats[1], stats[2], stats[3], stats[4],
-                        dry_run, details=stats[5], now=now)
-        return result
-
-    # 去重口径：真发过的不再回；演练阶段另外跳过「已经生成过草稿」的那些
-    # （换样本，别两天看同一条），但切自动后它们会重新变成可回复。
-    replied = checkin.replied_keys()
-    if dry_run:
-        replied = replied | checkin.dryrun_keys()
     try:
         got = browser.collect_manage_comments(limit=manage_limit)
         if not isinstance(got, dict):
-            raise RuntimeError('评论管理页返回格式异常')
-    except Exception as exc:             # noqa: BLE001
-        log.warning('采集评论失败：%s', exc)
-        result = {'ok': False, 'units': 0,
-                  'detail': '评论管理页读取失败：%s' % exc,
-                  'replies': [], 'dropped': []}
-        return finish(result, cache=False)
-    cards = got.get('comments') or []
-    _say(progress, '评论管理页读到 %d 条评论' % len(cards))
-    if not cards:
-        empty_ok = got.get('ok') is True
-        result = {'ok': empty_ok, 'units': 0,
-                  'detail': ('自有故事暂无评论' if empty_ok else
-                             '评论管理页没读到评论（可能未登录/改版）'),
-                  'replies': [], 'dropped': []}
-        return finish(result, outcome='no_candidate', cache=empty_ok,
-                      stats=(0, 0, {}, 0, 0, [result['detail']]))
-    filtered = prefilter(cards, replied_keys=replied)
-    candidates, dropped = filtered['candidates'], filtered['dropped']
-    drop_counts = {}
-    for d in dropped:
-        reason = str(d.get('reason') or '').split(':')[0]
-        drop_counts[reason] = drop_counts.get(reason, 0) + 1
-    _say(progress, '预筛后剩 %d 条候选（过滤掉 %d 条：%s）'
-         % (len(candidates), len(dropped),
-            '、'.join(sorted({d['reason'].split(':')[0] for d in dropped})) or '无'))
-    if not candidates:
-        result = {'ok': True, 'units': 0,
-                  'detail': '没有可回复的新评论（%d 条里已回复/引流/戾气/无内容全被过滤）'
-                            % len(cards),
-                  'replies': [], 'dropped': dropped}
-        return finish(result, outcome='no_candidate',
-                      stats=(len(cards), len(candidates), drop_counts, 0, 0,
-                             [result['detail']]))
-    driver = None
-    done, skipped, details = [], [], []
-    pick_failed = False
-    model_no_candidate = False
-    try:
-        from core.llm_route import current_route
-        if current_route() != 'api':
-            from web_drivers import create_driver
-            driver = create_driver()
-        for _i in range(count):
-            pool = [c for c in candidates if c['key'] not in replied]
-            if not pool:
-                details.append('候选已用完')
-                break
-            picked = None
-            try:
-                prompt = rp.build_pick_prompt(pool)
-                raw = ask_llm(prompt, driver=driver, reuse_session=False)
-                picked = pick_from_candidates(pool, raw)
-                if picked is None:
-                    model_no_candidate = str(raw or '').strip() == '0'
-                    pick_failed = not model_no_candidate
-                    detail = ('大模型判定这批没有适合友善回应的评论' if model_no_candidate
-                              else '大模型选择结果无效，未完成自有评论检查（稍后可重试）')
-                    _say(progress, detail)
-                    details.append(detail)
-                    break
-            except Exception as exc:             # noqa: BLE001
-                from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
-                if isinstance(exc, (WebInteractionError, WorkflowCancelled)):
-                    raise
-                log.warning('挑选评论失败：%s', exc)
-                details.append('挑选评论失败：%s' % exc)
-                pick_failed = True
-                break
-            comment = rp.clean_comment_text(picked.get('text'))
-            _say(progress, '选中：%s（%s）' % (comment[:24], picked.get('author') or '匿名'))
-            try:
-                qa = read_original(browser, picked['answer_url'])
-            except Exception as exc:             # noqa: BLE001
-                log.warning('读回答原文失败：%s', exc)
-                qa = {'title': '', 'answer': ''}
-            composed = compose_reply(driver, comment, qa.get('title'),
-                                     qa.get('answer'),
-                                     author=picked.get('author') or '',
-                                     progress=progress, reuse_session=True)
-            record = {
-                'key': picked.get('key') or '',
-                'author': picked.get('author') or '',
-                'comment': comment,
-                'answer_url': picked.get('answer_url') or '',
-                'question': (qa.get('title') or '')[:120],
-                'reply': composed.get('reply') or '',
-                'issues': composed.get('issues') or [],
-                'dry_run': bool(dry_run),
-                'sent': False,
-            }
-            if not composed.get('ok'):
-                skipped.append(record)
-                details.append('生成不合格（%s），今天不回这条'
-                               % '；'.join(record['issues'] or ['未知']))
-                checkin.append_reply(dict(record, failed=True), now=now)
-                replied.add(record['key'])
-                continue
-            if dry_run:
-                checkin.append_reply(record, now=now)
-                replied.add(record['key'])
-                done.append(record)
-                details.append('演练：%s → %s' % (comment[:16], record['reply']))
-                _say(progress, '演练完成（未发送）：%s' % record['reply'])
-                continue
-            # ★ 主路径：在**评论管理页**直接回复（评论就是从这页挑的，卡片必然在场）。
-            #   回答页按热度只渲染前 N 条，评论一多就「找不到这条评论」——2026-09-27 真机。
-            record['attempted'] = True          # 点过发送即算消耗（防重复打扰）
-            try:
-                sent = browser.send_reply_from_manage(
-                    comment, record['reply'], answer_url=record['answer_url'])
-            except Exception as exc:             # noqa: BLE001
-                log.warning('管理页发送回复异常：%s', exc)
-                sent = {'ok': False, 'sent': False, 'detail': str(exc)}
-            if not sent.get('sent') and '已点发送' not in (sent.get('detail') or ''):
-                # 还没走到「点发布」就失败了（卡片不在首屏等）→ 回退回答页路径再试一次。
-                # ★ 只要点过发布就绝不换路径重试：宁可漏确认，也不重复打扰读者。
-                _say(progress, '管理页回复未成（%s），改用回答页路径'
-                     % (sent.get('detail') or ''))
-                try:
-                    browser.read_answer_comments()
-                    already = browser.comment_replied(
-                        comment,
-                        our_texts=[r.get('reply') for r in checkin.load_replies()
-                                   if r.get('reply')])
-                    if already:
-                        details.append('这条评论下已有我们的回复，跳过')
-                        replied.add(record['key'])
-                        checkin.append_reply(dict(record, skipped='already-replied'), now=now)
-                        continue
-                    sent = browser.send_reply(comment, record['reply'])
-                except Exception as exc:         # noqa: BLE001
-                    log.warning('回答页发送回复异常：%s', exc)
-                    sent = {'ok': False, 'sent': False, 'detail': str(exc)}
-            record['sent'] = bool(sent.get('sent'))
-            record['send_detail'] = sent.get('detail') or ''
-            checkin.append_reply(record, now=now)
-            replied.add(record['key'])
-            if sent.get('ok') and sent.get('sent'):
-                done.append(record)
-                details.append('已回复：%s → %s' % (comment[:16], record['reply']))
-            elif sent.get('sent'):
-                # ★ 2026-09-28：评论**已经发出去了**，只是没能就地确认到。
-                #   这种「已发送未确认」绝不能记成任务失败——它已经消耗掉这条评论，
-                #   重发就是二次打扰读者；记失败还会三连败触发熔断，把整个「回复评论」
-                #   任务自动停用（用户侧表现：任务莫名消失、再也不回复了）。
-                #   按「完成（待人工核对）」处理：占配额、不补位、不熔断，通知里说明白。
-                done.append(record)
-                details.append('已发送（未确认）：%s' % (sent.get('detail') or ''))
-                _say(progress, '已发送但未确认到落地，按完成处理（不重发）：%s'
-                     % comment[:16])
-            else:
-                skipped.append(record)
-                details.append('发送失败：%s' % (sent.get('detail') or ''))
-        # ★ 评论真的发出去了 → 立刻在**本地记账**里把打卡「发布评论」置为达成
-        #   （2026-10-01 用户反馈：评论发出去了，界面还显示打卡未完成）。
-        #   根因是这里从来没记过账，「发布评论✓」完全依赖读打卡页——而打卡页
-        #   有自己的统计延迟，刚发完就读往往还是「去评论」，于是那一格永远是 ✗。
-        #   注意：只认「真的发出去了」（ok 或 sent），失败/跳过绝不记账。
-        if any(r.get('sent') for r in done) and not dry_run:
-            checkin.mark_done(
-                state, 'comment',
-                detail='回复读者评论 %d 条（%s）'
-                       % (len(done), done[0].get('author') or '读者'), now=now)
-            log.info('评论回复：已记账，打卡「发布评论」置为达成')
-        # 顺带刷新打卡状态：评论任务在打卡页上算不算达成，一次页面就读得到
-        # （本地已记账的项在 update_tasks 里只升不降，页面滞后也抹不掉）
-        summary = _refresh_checkin_after_reply(browser, state, progress, now=now)
-        if done and summary and not summary.get('ok'):
-            # 页面还没跟上（打卡页统计有延迟）：以本地记账为准重算一次摘要，
-            # 免得通知里又出现「发布评论✗」把用户搞糊涂。
-            fresh = checkin.summary(state)
-            checkin.set_result(state, fresh['ok'], fresh['line'], now=now)
-            checkin.save_state(state)
-            _say(progress, fresh['line'])
-    finally:
-        if driver is not None:
-            try:
-                driver.close_session()             # 仅关闭本作业独立页，保留平台历史（零自动删会话）
-            except Exception:                     # noqa: BLE001
-                pass
-    units = len(done)
-    prefix = '演练' if dry_run else '回复'
-    # ★ 2026-09-28：本轮**一条都没回**时，只报本轮的最后一条原因。
-    #   旧写法会把前几轮的失败原因一起带上，通知里就会出现
-    #   「大模型判定这批没有适合友善回应的评论：发送未确认：…（上一轮的旧账）」，
-    #   让人以为这轮又发失败了——台账/通知必须只说这一轮发生了什么。
-    if units:
-        detail = '%s %d 条' % (prefix, units)
-        if details:
-            detail += '：' + '；'.join(details[-3:])
+            raise RuntimeError("评论管理页返回格式异常")
+        cards = got.get("comments") or []
+    except INTERACTION_ABORTS:
+        raise
+    except Exception as exc:
+        log.warning("采集评论失败：%s", exc)
+        cards, valid, detail = [], False, f"评论管理页读取失败：{exc}"
     else:
-        detail = details[-1] if details else '没有可回复的评论'
-    result = {'ok': (not skipped or bool(done)) and not pick_failed,
-              'units': units, 'detail': detail,
-              'replies': [r.get('reply') for r in done],
-              'records': done + skipped, 'dropped': dropped}
-    outcome = 'sent' if (any(r.get('sent') for r in done) and not dry_run) else ('no_candidate' if model_no_candidate
-              else 'not_sent')
-    return finish(
-        result, outcome=outcome, cache=not pick_failed,
-        stats=(len(cards), len(candidates), drop_counts,
-               len(done) + len(skipped), units, details))
+        _say(progress, f"评论管理页读到 {len(cards)} 条评论")
+        valid = bool(cards) or got.get("ok") is True
+        detail = "自有故事暂无评论" if valid else "评论管理页没读到评论（可能未登录/改版）"
 
+    candidates, dropped = [], []
+    reasons = Counter()
+    if cards:
+        replied = checkin.replied_keys()
+        if dry_run:
+            replied |= checkin.dryrun_keys()
+        filtered = prefilter(cards, replied_keys=replied)
+        candidates, dropped = filtered["candidates"], filtered["dropped"]
+        reasons.update(d["reason"].partition(":")[0] for d in dropped)
+        _say(progress, "预筛后剩 %d 条候选（过滤掉 %d 条：%s）"
+             % (len(candidates), len(dropped), "、".join(sorted(reasons)) or "无"))
+        detail = f"没有可回复的新评论（{len(cards)} 条里已回复/引流/戾气/无内容全被过滤）"
 
+    if candidates:
+        result, outcome, details = _reply_batch(
+            browser, candidates, count, state, dry_run=dry_run, progress=progress, now=now)
+    else:
+        result = {"ok": valid, "checked": valid, "detail": detail, "units": 0, "replies": []}
+        outcome, details = "no_candidate", [detail]
+    result["dropped"] = dropped
+    # 读取或选择失败只记一次运行，不能把临时故障缓存成“今天没有合适的评论”。
+    if result["checked"]:
+        state["reader_comments"] = {
+            "checked_at": checkin.now_str(now), "outcome": outcome,
+            "dry_run": bool(dry_run), "result": dict(result),
+        }
+        checkin.save_state(state)
+    _record_run(len(cards), len(candidates), reasons, len(result.get("records", [])),
+                result["units"], dry_run, details=details, now=now)
+    return result
 
 
 def _record_run(collected, candidates, drop_counts, picked, units, dry_run,
@@ -483,19 +432,6 @@ def _record_run(collected, candidates, drop_counts, picked, units, dry_run,
         log.debug('回复运行统计写入失败（不影响回复）：%s', exc)
 
 
-def _record_run_from_result(result, dry_run, now=None):
-    records = result.get('records') or []
-    dropped = result.get('dropped') or []
-    counts = {}
-    for row in dropped:
-        reason = str((row or {}).get('reason') or '').split(':')[0]
-        counts[reason] = counts.get(reason, 0) + 1
-    _record_run(len(records) + len(dropped), 0, counts, len(records),
-                int(result.get('units') or 0), dry_run,
-                details=[result.get('detail') or ''], now=now)
-
-
-
 def _refresh_checkin_after_reply(browser, state, progress=None, now=None):
     '''回复完顺手读一次打卡页：把「发布 1 条评论」的达成情况记进当日快照。
 
@@ -505,23 +441,18 @@ def _refresh_checkin_after_reply(browser, state, progress=None, now=None):
     try:
         # 和晚间巡检共用换期恢复：旧页空任务时只确认一次创作中心的新一期，
         # 新页可解析后才更新缓存 URL，避免回复路径留下过期活动链接。
-        from applications.zhihu_story.checkin_task import read_current_checkin_tasks
+        from .checkin_task import merge_task_state, read_current_checkin_tasks, save_checkin_result
         info, failure = read_current_checkin_tasks(browser, state, progress=progress)
         if info.get('tasks'):
-            checkin.update_tasks(state, info['tasks'], now=now)
-            if info.get('title'):
-                state['campaign_title'] = info['title']
-            # 台账追溯：已经发出去的评论补记达成（打卡页统计有延迟）
-            healed = checkin.heal_from_ledger(state, now=now)
-            if healed:
-                log.info('评论回复：台账追溯补记打卡项 %s', healed)
+            merge_task_state(state, info, now)
             summary = checkin.summary(state)
-            checkin.set_result(state, summary['ok'], summary['line'], now=now)
-            checkin.save_state(state)
+            save_checkin_result(state, summary, now)
             _say(progress, summary['line'])
             return summary
         if failure:
             log.debug('刷新打卡状态未完成：%s', failure)
-    except Exception as exc:                     # noqa: BLE001
+    except INTERACTION_ABORTS:
+        raise
+    except Exception as exc:
         log.debug('刷新打卡状态失败（不影响回复）：%s', exc)
     return None

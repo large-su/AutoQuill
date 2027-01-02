@@ -12,7 +12,8 @@ from fastapi.testclient import TestClient
 
 from core import feedback_archive
 from webui import dashboard_analytics as analytics
-from webui import dashboard_api, published
+from webui import dashboard_api
+from workflows.creator import published
 
 
 def work(aid="a", reads=100, likes=10, day="2025-01-01", **extra):
@@ -26,7 +27,7 @@ class DashboardAnalyticsTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.data = Path(tmp.name) / "data"
         self.data.mkdir()
-        patch = mock.patch.object(published, "_DATA_DIR", self.data)
+        patch = mock.patch("workflows.creator._snapshot.data_dir", return_value=self.data)
         patch.start()
         self.addCleanup(patch.stop)
 
@@ -247,7 +248,7 @@ class DashboardAnalyticsTest(unittest.TestCase):
         other = self.data.parent / "other"
         other.mkdir()
         (other / path.name).write_bytes(path.read_bytes())
-        with mock.patch.object(published, "_DATA_DIR", other):
+        with mock.patch("workflows.creator._snapshot.data_dir", return_value=other):
             self.assertEqual(analytics.get_history_report()["cards"]["reads"]["cum_latest"], 1234)
             self.assertEqual(analytics.get_history_report(data_dir=self.data)["cards"]["reads"]["cum_latest"], 567)
 

@@ -5,41 +5,19 @@ Discovery and workflow validation are separate pieces of evidence.
 """
 import copy
 import json
-import os
 from pathlib import Path
-import tempfile
 import threading
 import time
 
 from core import paths
+from core.atomic_file import atomic_write_json, read_json_dict as _read
 
 _lock = threading.RLock()
 
 
-def _read(filename):
-    try:
-        value = json.loads(Path(filename).read_text(encoding="utf-8"))
-        return value if isinstance(value, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
 def _write(filename, value):
-    target = Path(filename)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
-                                         dir=target.parent, delete=False) as handle:
-            temporary = handle.name
-            json.dump(value, handle, ensure_ascii=False, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, target)
-        temporary = None
-    finally:
-        if temporary and os.path.exists(temporary):
-            os.unlink(temporary)
+    Path(filename).parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(filename, value)
 
 
 def _provider(name):
@@ -148,19 +126,13 @@ def refresh_capabilities(name, page):
 def apply_selection(driver):
     from web_drivers.site_options import apply_options
     name = driver.provider_name
-    selection = get_provider_settings(name)["selection"]
-    if selection.get("model"):
-        catalog = get_provider_settings(name)["catalog"]
-        validate_selection(catalog, selection["model"], selection.get("options", {}))
-        # Applying and reading back the actual choice rechecks the website.
-        # Do not cycle through other models inside an ongoing conversation.
-        actual = apply_options(name, driver._page_instance(), selection)
-        if actual.get("model") != selection["model"] or any(
-                actual.get("options", {}).get(k) != v
-                for k, v in selection.get("options", {}).items()):
-            raise RuntimeError(f"{name} 未确认所选模型或参数，已停止发送")
-        return actual
-    return None
+    # 使用同一份快照校验选择，避免菜单刷新时混用新旧目录。
+    settings = get_provider_settings(name)
+    selection = settings["selection"]
+    if not selection.get("model"):
+        return None
+    validate_selection(settings["catalog"], selection["model"], selection.get("options", {}))
+    return apply_options(name, driver._page_instance(), selection)
 
 
 def record_validation(name, workflow, selection, result, evidence):

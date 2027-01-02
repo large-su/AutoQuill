@@ -2,9 +2,13 @@
 
 from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta
+from functools import lru_cache
 import random
 
-from automation.model import DECOLLISION_MINUTES, INDEPENDENT_TASKS, job_key, parse_hhmm
+from automation.model import (
+    DECOLLISION_MINUTES, INDEPENDENT_TASKS, consumed_jobs, job_key, job_time, parse_hhmm,
+    scheduled_job, slot_keys,
+)
 
 
 def active(plan, task=None):
@@ -44,23 +48,25 @@ def in_window(now, cfg):
     return next_allowed(now.date().isoformat(), cfg, now) == now
 
 
-def _minutes(day, cfg):
-    for start, end in spans(day, cfg):
-        for offset in range(int((end - start).total_seconds() // 60) + 1):
-            yield start + timedelta(minutes=offset)
+@lru_cache(maxsize=8)
+def _minutes(windows):
+    """同一天的窗口可供状态轮询与重新排班共用，返回不可变的有效分钟。"""
+    minute = timedelta(minutes=1)
+    return tuple(start + i * minute for start, end in windows for i in range((end - start) // minute + 1))
 
 
 def _latest_slots(minutes, gap):
-    """从后向前贪心保留可行下界，保证随机落点不会挤掉后面的名额。"""
+    """从后向前预留最晚可选的位置，不让随机落点挤掉之后的名额。"""
     latest = []
-    for minute in reversed(minutes):
-        if not latest or minute + gap <= latest[-1]:
-            latest.append(minute)
+    i = len(minutes) - 1
+    while i >= 0:
+        latest.append(i)
+        i = bisect_right(minutes, minutes[i] - gap, 0, i) - 1
     return latest
 
 
 def capacity(day, cfg, min_gap):
-    minutes = list(_minutes(day, cfg))
+    minutes = _minutes(tuple(spans(day, cfg)))
     gap = timedelta(minutes=max(min_gap, DECOLLISION_MINUTES))
     return len(minutes), len(_latest_slots(minutes, gap))
 
@@ -71,7 +77,7 @@ def _spread(minutes, gap, count, rng):
     lower = 0
     for i in range(n):
         # 将有效分钟等分，空档不参与抽签。每次都保留之后若干篇的空间。
-        reserve = bisect_right(minutes, latest[n - i - 1]) - 1
+        reserve = latest[n - i - 1]
         left = min(reserve, max(lower, len(minutes) * i // n))
         right = min(reserve, max(left, len(minutes) * (i + 1) // n - 1))
         when = minutes[rng.randint(left, right)]
@@ -83,12 +89,11 @@ def build_jobs(day, plan, schedule, counters, not_before, fingerprint):
     """先放发布时间，再在创作自己的时段内避让。两者无需配对。"""
     lanes = {task: [] for task in INDEPENDENT_TASKS}
     occupied = []
-    used = {j.get("key") for j in schedule}
+    separation = timedelta(minutes=DECOLLISION_MINUTES)
     for task, out in lanes.items():
         cfg = plan["tasks"][task]
         cap = daily_cap(day, plan, task)
-        done = [j for j in schedule if j.get("type") == task
-                and j.get("status") in ("done", "running") and not j.get("dry_run")]
+        done = consumed_jobs(schedule, task)
         taken = max(len(done), int(counters.get(task) or 0))
         remaining = cap - taken
         if not cfg["enabled"] or remaining <= 0:
@@ -97,28 +102,22 @@ def build_jobs(day, plan, schedule, counters, not_before, fingerprint):
                                     cfg.get("min_gap_minutes") or plan["min_gap_minutes"]))
         earliest = not_before or datetime.fromisoformat(day)
         for job in done:
-            stamp = job.get("finished_at") or job.get("started_at") or job.get("planned_at")
-            try:
-                earliest = max(earliest, datetime.fromisoformat(stamp) + gap)
-            except (TypeError, ValueError):
-                continue
-        minutes = [m for m in _minutes(day, cfg) if m >= earliest]
-        if occupied:
-            minutes = [m for m in minutes if all(abs(m - t) >= timedelta(minutes=DECOLLISION_MINUTES)
-                                               for t in occupied)]
+            stamp = job_time(job)
+            if stamp and stamp.tzinfo is None:
+                earliest = max(earliest, stamp + gap)
+        allowed = _minutes(tuple(spans(day, cfg)))
+        minutes = list(allowed[bisect_left(allowed, earliest):])
+        for other in occupied:
+            # 严格小于避让间隔的分钟才移除，两端恰好足够的时刻仍可用。
+            left = bisect_right(minutes, other - separation)
+            right = bisect_left(minutes, other + separation)
+            del minutes[left:right]
         rng = random.Random(f"slots|{day}|{task}|{fingerprint}")
-        seq = taken
+        keys = slot_keys(day, task, schedule, taken)
         for when in _spread(minutes, gap, remaining, rng):
-            while job_key(task, day, "slot", seq) in used:
-                seq += 1
             occupied.append(when)
-            out.append({"key": job_key(task, day, "slot", seq), "type": task,
-                        "planned_at": when.isoformat(), "status": "planned", "units": 1,
-                        "params": dict(cfg["params"]), "note": ""})
-            seq += 1
+            out.append(scheduled_job(task, next(keys), when, cfg["params"]))
         if len(out) < remaining:
-            out.append({"key": job_key(task, day, "overflow"), "type": task,
-                        "planned_at": "", "status": "skipped", "units": 0,
-                        "params": dict(cfg["params"]),
-                        "note": f"今日剩余时段与间隔只能再排 {len(out)} 篇，另有 {remaining - len(out)} 篇排不下"})
+            note = f"今日剩余时段与间隔只能再排 {len(out)} 篇，另有 {remaining - len(out)} 篇排不下"
+            out.append(scheduled_job(task, job_key(task, day, "overflow"), None, cfg["params"], note=note))
     return lanes

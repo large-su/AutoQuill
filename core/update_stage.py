@@ -15,8 +15,6 @@
 
 import json
 import logging
-import os
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -40,12 +38,6 @@ STAGE_TEXT = {
     STAGE_DONE: "更新完成",
     STAGE_FAILED: "更新失败",
 }
-
-_FIELDS = ("stage", "version", "current", "installer", "sha256", "sha_sources",
-           "size", "bytes", "at", "updated_at", "error", "install_dir",
-           "log", "notes", "page_url", "attempts", "host_pid", "phase",
-           "attempt_id", "installed_version", "restarted_pid", "operation", "auto_install")
-
 
 def stage_file() -> Path:
     return _updater.update_dir() / "stage.json"
@@ -71,24 +63,71 @@ def blank():
 
 def load() -> dict:
     """读状态；缺失/损坏一律回退 blank（坏文件绝不能让程序起不来）。"""
-    path = stage_file()
-    if not path.exists():
-        return blank()
-    try:
-        with open(path, encoding="utf-8") as f:
-            raw = json.load(f)
-    except Exception as exc:                # noqa: BLE001
-        log.warning("更新状态读取失败（按未开始处理）：%s", exc)
-        return blank()
-    if not isinstance(raw, dict):
-        return blank()
+    from core.atomic_file import read_json_dict
     out = blank()
-    for k in _FIELDS:
-        if k in raw:
-            out[k] = raw[k]
+    try:
+        raw = read_json_dict(stage_file(), strict=True)
+    except (ValueError, OSError) as exc:
+        log.warning("更新状态读取失败（按未开始处理）：%s", exc)
+        return out
+    # 仅接受约定的字段。PowerShell 写出的旧记录中，空值和数字字符串也可能出现。
+    for key, default in out.items():
+        value = raw.get(key)
+        if type(default) is int and isinstance(value, str) and value.isascii() and value.isdigit() and len(value) <= 20:
+            value = int(value)
+        if isinstance(value, str) and "\x00" in value and key in ("installer", "install_dir", "log"):
+            continue
+        if type(value) is type(default):
+            out[key] = value
+        elif key == "operation" and key in raw:
+            return blank()
     if out["stage"] not in STAGE_TEXT:
         out["stage"] = STAGE_IDLE
     return out
+
+
+def _confirmed_install(state, version):
+    target = state["version"]
+    if state["operation"] == "rollback":
+        return target == version
+    return state["operation"] == "update" and (target == version or _updater.is_newer(version, target))
+
+
+def _starting_too_long(state):
+    try:
+        started = datetime.fromisoformat(state["updated_at"])
+        return (datetime.now(started.tzinfo) - started).total_seconds() > 30
+    except ValueError:
+        return True
+
+
+def reconcile(state, version, install_dir, host_alive):
+    """只核对本机上次中断的更新。调用方先排除下载中、安装启动中和仍活跃的宿主。"""
+    current = state["stage"]
+    if host_alive or current not in (STAGE_DOWNLOADING, STAGE_STAGED, STAGE_APPLYING, STAGE_FAILED):
+        return state
+    try:
+        same = bool(install_dir and state["install_dir"]) and (
+            Path(install_dir).resolve() == Path(state["install_dir"]).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return state
+    changes = {}
+    if same and _confirmed_install(state, version):
+        changes.update(stage=STAGE_DONE, phase="verified_existing", installed_version=version, error="")
+    elif same and state["operation"] == "rollback" and current in (STAGE_DOWNLOADING, STAGE_STAGED):
+        changes.update(stage=STAGE_FAILED, error="上次回退中断，请重新选择历史版本并确认回退")
+    elif same and current == STAGE_DOWNLOADING:
+        changes.update(stage=STAGE_FAILED, error="上次下载已中断，请重新下载更新")
+    elif current == STAGE_APPLYING and (state["host_pid"] or _starting_too_long(state)):
+        changes.update(stage=STAGE_FAILED, error="上次自动更新没有完成（换装进程可能被中断）。安装包已保留，可手动安装。")
+    if not changes:
+        return state
+    # 宿主进程可能在检查存活期间刚写回结果，不能覆盖较新的安装记录。
+    latest = load()
+    if latest != state:
+        return latest
+    latest.update(changes)
+    return latest if save(latest) else state
 
 
 def save(state: dict, attempts=3) -> bool:
@@ -103,24 +142,13 @@ def save(state: dict, attempts=3) -> bool:
     payload["updated_at"] = _now()
     if not payload.get("at"):
         payload["at"] = payload["updated_at"]
-    path = stage_file()
-    for attempt in range(max(1, int(attempts))):
-        tmp = path.with_suffix(".%d.%d.tmp" % (os.getpid(), attempt))
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            os.replace(tmp, path)
-            return True
-        except Exception as exc:            # noqa: BLE001
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-            if attempt + 1 >= max(1, int(attempts)):
-                log.warning("更新状态写入失败：%s", exc)
-                return False
-            time.sleep(0.2 * (2 ** attempt))     # 被别人占着：退避重试
-    return False
+    from core.atomic_file import atomic_write_text
+    try:
+        return atomic_write_text(stage_file(), json.dumps(payload, ensure_ascii=False, indent=2),
+                                 attempts=attempts)
+    except Exception as exc:
+        log.warning("更新状态写入失败：%s", exc)
+        return False
 
 
 def update(**changes) -> dict:
@@ -141,7 +169,7 @@ def staged_installer(version=""):
     if state.get("stage") != STAGE_STAGED:
         return None
     path = Path(state.get("installer") or "")
-    if not path.exists():
+    if not path.is_file():
         return None
     if version and str(state.get("version")) != str(version):
         return None
@@ -150,34 +178,32 @@ def staged_installer(version=""):
 
 def clear_download_artifacts(keep_installer=True):
     """清掉 .part 等中间产物；keep_installer=False 时连安装包一起删。"""
-    d = _updater.update_dir()
+    directory = _updater.update_dir()
+    patterns = ["*.part"]
+    if not keep_installer:
+        patterns.append(f"{_updater.SETUP_PREFIX}*{_updater.SETUP_SUFFIX}")
     removed = []
-    try:
-        for p in d.glob("*.part"):
-            try:
-                p.unlink()
-                removed.append(p.name)
-            except OSError:
-                pass
-        if not keep_installer:
-            for p in d.glob("%s*%s" % (_updater.SETUP_PREFIX, _updater.SETUP_SUFFIX)):
+    for pattern in patterns:
+        try:
+            for path in directory.glob(pattern):
                 try:
-                    p.unlink()
-                    removed.append(p.name)
+                    path.unlink()
+                    removed.append(path.name)
                 except OSError:
                     pass
-    except Exception as exc:                # noqa: BLE001
-        log.debug("清理更新临时文件失败：%s", exc)
+        except OSError:
+            log.debug("清理更新临时文件失败：%s", pattern, exc_info=True)
     return removed
 
 
 def tail_log(lines=20):
     """子进程 apply 日志的尾部（失败时给用户看原因）。"""
+    from collections import deque
     path = Path(load().get("log") or log_file())
     if not path.exists():
         return ""
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            return "".join(f.readlines()[-max(1, int(lines)):])
+            return "".join(deque(f, maxlen=max(1, int(lines))))
     except OSError:
         return ""

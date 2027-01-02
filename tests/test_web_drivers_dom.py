@@ -9,6 +9,7 @@
 # ============================================================
 
 import unittest
+from unittest import mock
 
 
 class TestWebDriversDomOnly(unittest.TestCase):
@@ -37,23 +38,31 @@ class TestWebDriversDomOnly(unittest.TestCase):
         import os
         self.assertFalse(os.path.exists("web_drivers/parallel_runner.py"))
 
-    def test_factory_no_aizex_has_create_driver(self):
-        src = self._src("web_drivers/__init__.py")
-        self.assertIn("DeepSeek", src)
-        # 注册表只留 DeepSeek；旧驱动（Aizex）不进工厂
-        self.assertIn('"DeepSeek"', src)
-        self.assertNotIn("AizexDriver", src)
-        # create_driver 恢复（并行调度每 slot 一个实例）
-        self.assertIn("create_driver", src)
+    def test_factory_uses_current_dom_drivers_and_keeps_parallel_slots_isolated(self):
+        from unittest.mock import patch
+        import config
         import web_drivers
-        d1 = web_drivers.create_driver()
-        d2 = web_drivers.create_driver()
-        try:
-            self.assertIsNot(d1, d2, "create_driver 每次应返回新实例")
-            self.assertIsNot(d1, web_drivers.get_driver(),
-                             "create_driver 不应污染单例")
-        finally:
-            web_drivers.reset_driver()
+        from core.llm_route import route_scope
+        from web_drivers.base import WebLLMDriver
+
+        # Aizex 使用现役 DOM 驱动，旧版 legacy/aizex 不得再进入注册表。
+        providers = {"DeepSeek", "Doubao", "Kimi", "ChatGLM", "Qianwen", "Yuanbao", "Aizex"}
+        self.assertEqual(set(web_drivers._DRIVER_REGISTRY), providers)
+        self.assertEqual(set(config.WEB_DRIVERS), providers)
+        for provider in sorted(providers):
+            with self.subTest(provider=provider), route_scope("web", record=False), \
+                    patch.object(config, "WEB_DRIVER_NAME", provider), \
+                    patch.object(web_drivers, "_driver_instance", None), \
+                    patch.object(web_drivers, "_driver_owner_thread", None):
+                first = web_drivers.create_driver()
+                second = web_drivers.create_driver()
+                self.assertIsInstance(first, WebLLMDriver)
+                self.assertEqual(type(first).__module__, f"web_drivers.{provider.lower()}")
+                self.assertIsNot(first, second, "create_driver 每次应返回新实例")
+                singleton = web_drivers.get_driver()
+                self.assertIs(singleton, web_drivers.get_driver())
+                self.assertIsNot(first, singleton, "create_driver 不应污染单例")
+                self.assertIsNone(first._page, "驱动构造不得打开浏览器")
 
 
 class TestWebDriversDomSemantics(unittest.TestCase):
@@ -88,10 +97,20 @@ class TestWebDriversDomSemantics(unittest.TestCase):
         self.assertIn("querySelector", src)
 
     def test_deepseek_input_uses_fill(self):
-        src = self._src("web_drivers/deepseek.py")
-        self.assertIn(".fill(prompt, timeout=120000)", src)
-        # textarea 纯文本，非剪贴板；超时放宽因 SPA 逐行处理大 prompt
-        self.assertIn("_INPUT_SELECTORS", src)
+        from web_drivers import deepseek, doubao
+
+        prompt = "写一篇长故事。\n" * 6000
+        for module, cls in ((deepseek, deepseek.DeepSeekDriver), (doubao, doubao.DoubaoDriver)):
+            with self.subTest(provider=cls.provider_name):
+                drv = cls({})
+                page = mock.Mock(url="https://chat.deepseek.com/")
+                with mock.patch.object(drv, "_page_instance", return_value=page), \
+                     mock.patch.object(drv, "_probe_selectors", return_value=("textarea", "TEXTAREA")) as probe:
+                    self.assertIs(drv.input(prompt), drv)
+                probe.assert_called_once_with(module._INPUT_SELECTORS, attr="tagName")
+                page.locator.assert_called_once_with("textarea")
+                page.locator.return_value.fill.assert_called_once_with(prompt, timeout=120000)
+                self.assertFalse(page.keyboard.mock_calls)
 
     def test_deepseek_selector_candidate_lists(self):
         import web_drivers.deepseek as d
@@ -130,13 +149,16 @@ class TestWebDriversDomSemantics(unittest.TestCase):
         self.assertIn("_check_cancel()", self._src("web_drivers/base.py"))
 
     def test_deepseek_readback_verifies_stability(self):
-        # 回归：文本稳定判定前必须重读验证——LLM 流式输出间歇停顿
-        # 可 >8s（长 JSON 输出），「连续 N 轮不变」可能是暂停而非完成，
-        # 判定点读回残缺内容会解析失败（2026-08-15 线上剖析两次失败）
-        src = self._src("web_drivers/deepseek.py")
-        self.assertIn("_READBACK_MS", src)          # adapter readback constant
-        self.assertIn("_generation_completed", src)
-        self.assertIn("poll_generation", self._src("web_drivers/base.py"))
+        from web_drivers.deepseek import DeepSeekDriver
+
+        drv = DeepSeekDriver({"stable_count": 2, "max_wait": 100})
+        # 生成按钮仍在时持续稳定也不能读回，随后增长必须重新等待并额外确认一次。
+        samples = [("段一", True)] * 5 + [("段一段二", False)] * 4
+        with mock.patch.object(drv, "_generation_probe", side_effect=[
+                {"text": text, "generating": busy} for text, busy in samples]):
+            states = [drv.poll_generation()["state"] for _ in samples]
+        self.assertEqual(states, ["generating"] * 8 + ["completed"])
+        self.assertEqual(drv.active_generation_status()["text"], "段一段二")
 
     def test_deepseek_failure_dump_page_state(self):
         # 全探测失败 → 子类调用 _dump_page_state（基类实现 raise RuntimeError）
@@ -174,11 +196,13 @@ class TestWebDriversDomSemantics(unittest.TestCase):
             self.assertIn(needle, walker, needle)
         for mod in ("web_drivers/deepseek.py", "web_drivers/doubao.py"):
             self.assertIn("MARKDOWN_REBUILD_JS", self._src(mod), mod)
-        ds = self._src("web_drivers/deepseek.py")
-        probe = ds[ds.index("def _read_probe"):
-                  ds.index("def _detect_session_id")]
-        self.assertIn("%(walker)s", probe)   # walker 注入 evaluate 函数体
-        self.assertIn("toMarkdown(c)", probe)  # 正文走逐块重建
+        from web_drivers.deepseek import DeepSeekDriver
+        drv = DeepSeekDriver({})
+        with mock.patch.object(drv, "_safe_evaluate") as evaluate:
+            drv._read_probe()
+        probe = evaluate.call_args.args[0]
+        self.assertIn(walker, probe)
+        self.assertIn("toMarkdown(c)", probe)
 
     def test_deepseek_setup_is_noop_after_ui_revamp(self):
         # 2026-09 官网取消「快速/专家/识图」三大模式：setup() 必须是空操作，
@@ -206,8 +230,9 @@ class TestWebDriversDomSemantics(unittest.TestCase):
         for needle in ("_mark_reply_anchor", "_ANCHOR_ATTR",
                        "_MESSAGE_SELECTOR", "div.ds-message", "_read_probe"):
             self.assertIn(needle, src, needle)
-        send_body = src[src.index("def send(self)"):
-                        src.index("def wait_complete")]
+        from inspect import getsource
+        from web_drivers.deepseek import DeepSeekDriver
+        send_body = getsource(DeepSeekDriver.send)
         self.assertIn("self._mark_reply_anchor()", send_body,
                       "发送前必须先打锚点")
         rr = src[src.index("def read_result"):src.index("def _mark_reply_anchor")]
@@ -230,7 +255,7 @@ class TestWebDriversDomSemantics(unittest.TestCase):
         self.assertNotIn("/api/v0/chat/delete_history", src)
         self.assertNotIn("/api/v0/chat/session/delete", src)
 
-    def test_deepseek_auth_token_parsing_and_new_chat_text(self):
+    def test_deepseek_auth_token_parsing(self):
         # userToken 是 JSON（{"value": ...}），解析失败/缺失返回空串
         import web_drivers.deepseek as d
         drv = d.DeepSeekDriver({"url": "https://chat.deepseek.com/"})
@@ -240,11 +265,6 @@ class TestWebDriversDomSemantics(unittest.TestCase):
         self.assertEqual(drv._auth_token(), "plain-token")
         drv._safe_evaluate = lambda js, *a, **k: ""
         self.assertEqual(drv._auth_token(), "")
-        # 改版后新会话按钮文案 = 开启新对话（无 aria-label），
-        # 需要按文本找叶子再点最近的可点击祖先
-        src = self._src("web_drivers/deepseek.py")
-        self.assertIn("开启新对话", src)
-        self.assertIn("closest(", src)
 
     def test_config_web_mode_preset_fully_removed(self):
         # 2026-09 改版后网页端没有模式可选 → 预设机制整体退役：

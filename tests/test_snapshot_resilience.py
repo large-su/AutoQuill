@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from webui import _snapshot, drafts, published
+from workflows.creator import _snapshot, drafts, published
 
 
 class SnapshotResilienceTest(unittest.TestCase):
@@ -31,7 +31,7 @@ class SnapshotResilienceTest(unittest.TestCase):
                 for invalid in (None, 42, True, {"error": "unavailable"}):
                     with self.subTest(invalid=invalid):
                         self.seed(prefix + "_new.json", invalid, 2)
-                        with mock.patch.object(module, "_DATA_DIR", self.root):
+                        with mock.patch("workflows.creator._snapshot.data_dir", return_value=self.root):
                             result = module.load()
                         self.assertEqual(result["total"], 1)
                         self.assertEqual(result["source_file"], str(good))
@@ -46,10 +46,10 @@ class SnapshotResilienceTest(unittest.TestCase):
             with self.subTest(module=module.__name__):
                 good = self.seed(prefix + "_old.json", valid, 1)
                 self.seed(prefix + "_new.json", bad, 2)
-                with mock.patch.object(module, "_DATA_DIR", self.root):
+                with mock.patch("workflows.creator._snapshot.data_dir", return_value=self.root):
                     self.assertEqual(module.load()["source_file"], str(good))
                 good.unlink()
-                with mock.patch.object(module, "_DATA_DIR", self.root):
+                with mock.patch("workflows.creator._snapshot.data_dir", return_value=self.root):
                     self.assertEqual(module.load()["total"], 0)
 
     def test_prune_write_failure_preserves_original_bytes(self):

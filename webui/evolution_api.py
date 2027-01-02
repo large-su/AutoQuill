@@ -6,6 +6,7 @@ from functools import lru_cache
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel
 from core import evolution, release_windows
+from core.feedback_snapshot import METRICS
 
 
 router = APIRouter()
@@ -62,7 +63,7 @@ def api_evolution(horizon: int = 30, view: str = 'scheme', metric: str = 'likes'
                   since: str = '', until: str = '', aid: str = '', node_id: str = '',
                   as_of: str = '', version: str = '', attribution_basis: str = 'evidence',
                   compact: bool = False, request: Request = None):
-    if metric not in ('reads', 'likes', 'comments', 'collects', 'favors'):
+    if metric not in METRICS:
         raise HTTPException(400, '未知反馈指标')
     try:
         options = dict(as_of=as_of or None, version=version)
@@ -118,5 +119,3 @@ def api_evolution_assign(spec: _Assign):
 def register_evolution(app):
     """Compatibility hook for servers that use imperative registration."""
     app.include_router(router)
-
-

@@ -22,9 +22,9 @@ class FeedbackRefreshExecutorTest(unittest.TestCase):
             "observed_at": "2026-10-14T23:00:00+08:00",
             "source_file": "data/feedback.jsonl", "node_id": "v5.3.1",
         })
-        self.published = types.ModuleType("webui.published")
+        self.published = types.ModuleType("workflows.creator.published")
         self.published.refresh_feedback = self.refresh
-        self.modules = mock.patch.dict(sys.modules, {"webui.published": self.published})
+        self.modules = mock.patch.dict(sys.modules, {"workflows.creator.published": self.published})
         self.modules.start()
 
     def tearDown(self):

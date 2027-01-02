@@ -3,25 +3,31 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import pickle
 import re
 import threading
 import uuid
+from collections import Counter, defaultdict
 from copy import deepcopy
 from functools import lru_cache
 from html.parser import HTMLParser
 from datetime import date, datetime
 from pathlib import Path
 from core import paths
+from core.atomic_file import atomic_write_json
+from core.feedback_snapshot import METRICS as _METRICS, measurement as _number, metrics, publication_day
+from core.jsonl import iter_rows
 from core.version import VERSION
-from core import release_windows, feedback_archive
-from core.writing_sources import WRITING_FILES, OPTIONAL_WRITING_FILES
+from core import release_windows, feedback_archive, story_model_index
+from core.writing_sources import WRITING_FILES, directory_fingerprint
 
 
 _LOCK = threading.RLock()
 _revision = 0
 _RUN_ID = uuid.uuid4().hex
+_STAGES = (7, 14, 30)
+_HORIZONS = (*_STAGES, 90)
+_WINDOW_SLACK_DAYS = 3
 _FILES = WRITING_FILES
 _KEYS = (
     'LLM_MODE',
@@ -67,13 +73,6 @@ _KEYS = (
     'LLM_API_TEMPERATURE',
     'LLM_API_MAX_TOKENS',
 )
-_METRICS = {
-    'reads': '阅读',
-    'likes': '赞同',
-    'comments': '评论',
-    'collects': '收藏',
-    'favors': '喜欢',
-}
 _ANSWER = re.compile('^https?://(?:www\\.)?zhihu\\.com/(?:question/\\d+/)?answer/(\\d+)(?:[/?#].*)?$')
 
 
@@ -116,27 +115,11 @@ def _load(state_path=None):
         for k, v in (('generations', []), ('drafts', []), ('articles', {}), ('refreshes', []),
                      ('publication_receipts', []), ('assignments', [])):
             data.setdefault(k, v)
-        valid_generations = isinstance(data['generations'], list)
-        valid_drafts = isinstance(data['drafts'], list)
-        valid_articles = isinstance(data['articles'], dict)
-        valid_generation_items = valid_generations and all(
-            isinstance(x, dict) for x in data['generations']
-        )
-        valid_draft_items = valid_drafts and all(
-            isinstance(x, dict) for x in data['drafts']
-        )
-        valid_article_items = valid_articles and all(
-            isinstance(k, str) and isinstance(v, dict)
-            for k, v in data['articles'].items()
-        )
-        if not all((
-            valid_generations,
-            valid_drafts,
-            valid_articles,
-            valid_generation_items,
-            valid_draft_items,
-            valid_article_items,
-        )):
+        for key in ('generations', 'drafts'):
+            if not isinstance(data[key], list) or not all(isinstance(x, dict) for x in data[key]):
+                raise ValueError('状态字段类型无效')
+        articles = data['articles']
+        if not isinstance(articles, dict) or any(not isinstance(a, dict) for a in articles.values()):
             raise ValueError('状态字段类型无效')
         if data.get('schema_version', 1) != 1:
             raise ValueError('不支持的演进状态版本')
@@ -164,17 +147,11 @@ def _load(state_path=None):
         return (None, [f'演进状态无法解析，未覆盖原文件：{exc}'])
 
 def _save(data):
-    global _revision
-    p = _path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    t = p.with_suffix('.tmp')
     with _LOCK:
-        t.write_text(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True), encoding='utf8')
-        os.replace(t, p)
-        _revision += 1
-        _cached_refresh.cache_clear()
-        _cached_archive.cache_clear()
-        _cached_contract.cache_clear()
+        path = _path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(path, data, sort_keys=True)
+        _invalidate_caches_locked()
 
 
 def _stat(path):
@@ -194,19 +171,7 @@ def read_fingerprint():
              Path(paths.program('build_info.json')), state / 'release_times.json',
              state / 'account_metrics.jsonl', state / 'published_topics.jsonl',
              state / 'automation' / 'ledger.jsonl', data / 'feedback_archive' / 'tracking.json')
-    mirrors = []
-    try:
-        with os.scandir(data) as entries:
-            for entry in entries:
-                if (entry.name.startswith('published_answers_') and
-                        entry.name.endswith('.json') and entry.is_file()):
-                    try:
-                        stat = entry.stat()
-                    except FileNotFoundError:
-                        continue
-                    mirrors.append((entry.path, stat.st_mtime_ns, stat.st_size))
-    except FileNotFoundError:
-        pass
+    mirrors = feedback_archive.mirror_files(data)
     now = datetime.now(release_windows.ZH_TZ)
     return (str(root), _revision, VERSION, _RUN_ID, now.date(), now.hour >= 23,
             tuple(map(_stat, files)), tuple(sorted(mirrors)), feedback_archive.fingerprint())
@@ -232,21 +197,12 @@ def _history():
         return []
 
 def _code_id():
-    h = hashlib.sha256()
-    found = False
-    for rel in sorted(_FILES):
-        p = Path(paths.program(*rel.split('/')))
-        # This module did not exist before v5.6; do not change old code IDs
-        # merely by adding a new file to the provenance schema.
-        if rel in OPTIONAL_WRITING_FILES and not p.is_file():
-            continue
-        data = p.read_bytes().replace(b'\r\n', b'\n') if p.is_file() else b'<missing>'
-        h.update(rel.encode() + b'\x00' + data + b'\x00')
-        found = found or p.is_file()
-    if found:
-        return h.hexdigest()
+    code = directory_fingerprint(paths.program(), files=_FILES, packaged=True)
+    if code:
+        return code
     history = _history()
-    return str(history[-1].get('writing_code_id') or '') if history else ''
+    return str(history[-1].get("writing_code_id") or "") if history else ""
+
 
 def _settings(settings):
     if settings is None:
@@ -333,13 +289,8 @@ def record_generation(story_file, story_text, settings=None, workflow_mode=None,
         d, _ = _load()
         if d is None:
             return None
-        old = next(
-            (
-                g for g in d['generations']
-                if g.get('basename') == name and g.get('content_hash') == content
-            ),
-            None,
-        )
+        old = next((g for g in d['generations']
+                    if g.get('basename') == name and g.get('content_hash') == content), None)
         if old:
             if studio and 'studio_meta' not in old:
                 old['studio_meta'] = studio
@@ -360,7 +311,7 @@ def record_generation(story_file, story_text, settings=None, workflow_mode=None,
             'event': 'file_save',
         }
         if model_chain is not None:
-            g['model_chain'] = model_chain
+            g['model_chain'] = story_model_index.clean_chain(model_chain)
         if studio is not None:
             g['studio_meta'] = studio
         d['generations'].append(g)
@@ -375,17 +326,16 @@ def record_draft(question_url, story_file, title='', *, story_text=None, rendere
         d, _ = _load()
         if d is None:
             return None
-        candidates = [x for x in d['generations'] if x.get('basename') == name]
-        if story_text is not None:
-            candidates = [x for x in candidates if x['content_hash'] == _sha(str(story_text).encode())]
-        g = candidates[-1] if candidates else None
+        digest = _sha(str(story_text).encode()) if story_text is not None else None
+        g = next((item for item in reversed(d['generations']) if item.get('basename') == name
+                  and (digest is None or digest == item['content_hash'])), None)
         if not g:
             return None
         content_hash = content_fingerprint(rendered_html) if story_text is not None else None
-        same = [x for x in d['drafts'] if x.get('qid') == qid and x.get('generation_id') == g['id']
-                and x.get('content_fingerprint') == content_hash]
-        if same:
-            return dict(same[0])
+        for draft in d['drafts']:
+            if (draft.get('qid') == qid and draft.get('generation_id') == g['id']
+                    and draft.get('content_fingerprint') == content_hash):
+                return dict(draft)
         x = {'id': 'draft:' + uuid.uuid4().hex, 'qid': qid, 'title': str(title or ''), 'generation_id': g['id'], 'public': False, 'observed_at': _now(),
              'content_fingerprint': content_hash}
         d['drafts'].append(x)
@@ -455,7 +405,7 @@ def record_publication(result):
             draft = verified[-1]
         if draft:
             draft['publication_receipt_at'] = _now()
-        a = d['articles'].setdefault(aid, {'aid': aid, 'observations': [], 'node_id': None, 'assignment_source': None, 'attribution': 'unassigned'})
+        a = _article(d['articles'], aid)
         a.update({'url': str(result.get('url') or a.get('url') or ''), 'title': str(result.get('title') or a.get('title') or ''), 'qid': qid, 'published_at': a.get('published_at') or _now()})
         if draft and not qid_conflict:
             if a.get('generation_id') and a['generation_id'] != draft['generation_id']:
@@ -472,7 +422,6 @@ def record_publication(result):
                                          'generation_id': draft['generation_id'],
                                          'content_fingerprint': digest, 'verified_at': _now()}
         _save(d)
-        from core import story_model_index
         generation = next((g for g in d['generations']
                            if draft and g['id'] == draft['generation_id']), None)
         chain = {'channel': 'unknown'}
@@ -481,21 +430,6 @@ def record_publication(result):
         story_model_index.append_publication(
             a.get('title') or (draft or {}).get('title'), a['url'], chain)
         return dict(a)
-
-def _number(v):
-    if isinstance(v, bool):
-        return None
-    if isinstance(v, (int, float)):
-        return v if math.isfinite(v) and v >= 0 else None
-    m = re.match('^(\\d+(?:\\.\\d+)?)(万|千|[wWkK])?$', str(v or '').replace(' ', '').replace(',', ''))
-    if not m:
-        return None
-    n = float(m.group(1))
-    u = m.group(2)
-    n *= 10000 if u in ('万', 'w', 'W') else 1000 if u in ('千', 'k', 'K') else 1
-    if not math.isfinite(n):
-        return None
-    return int(n) if n.is_integer() else n
 
 def _date(v):
     stamp = release_windows.timestamp(v)
@@ -507,18 +441,8 @@ def _date(v):
         return None
 
 def _publish(v, observed):
-    s = str(v or '').strip()
-    if re.match('^\\d{4}-\\d\\d-\\d\\d', s):
-        return s[:10]
-    m = re.match('^(\\d\\d)-(\\d\\d)', s)
-    o = _date(observed)
-    if not m or not o:
-        return ''
-    try:
-        d = date(o.year, int(m.group(1)), int(m.group(2)))
-        return (date(o.year - 1, d.month, d.day) if d > o else d).isoformat()
-    except ValueError:
-        return ''
+    return publication_day(v, _date(observed))
+
 
 def _set_publication(article, raw, observed):
     """Preserve Zhihu's publication time, independently of receipt/collection time."""
@@ -550,39 +474,61 @@ def _set_publication(article, raw, observed):
     article.update(publish_date=day, publish_time=stamp, publish_date_precision=precision)
 
 
-def ingest_snapshot(rows, observed_at=None):
-    observed_at = observed_at or _now()
-    with _LOCK:
-        d, _ = _load()
-        if d is None:
-            return 0
-        count = 0
-        for raw in rows or []:
-            if not isinstance(raw, dict):
-                continue
-            aid = str(raw.get('aid') or '')
-            if not aid:
-                continue
-            a = d['articles'].setdefault(aid, {'aid': aid, 'observations': [], 'node_id': None, 'assignment_source': None, 'attribution': 'unassigned'})
-            for k in ('url', 'title'):
-                if raw.get(k) is not None:
-                    a[k] = raw[k]
-            _set_publication(a, raw, observed_at)
+def _article(articles, aid):
+    return articles.setdefault(aid, {'aid': aid, 'observations': [], 'node_id': None,
+                                     'assignment_source': None, 'attribution': 'unassigned'})
+
+
+def _observe(articles, rows, stamp, *, source='capture', precision='second', observed_generations=None):
+    """实时采集、归档与旧镜像共用一次解析。仅实时入账可更新同一时刻的观测。"""
+    live = observed_generations is not None
+    legacy = source in ('mirror', 'legacy-import')
+    count = 0
+    for raw in rows or ():
+        if not isinstance(raw, dict) or not raw.get('aid'):
+            continue
+        aid = str(raw['aid'])
+        a = _article(articles, aid) if live else articles.setdefault(aid, {'aid': aid, 'observations': []})
+        for key in ('url', 'title'):
+            if raw.get(key) is not None:
+                a[key] = raw[key]
+        _set_publication(a, raw, stamp)
+        if source != 'mirror':
             a['public_seen'] = True
-            for draft in d['drafts']:
-                if a.get('generation_id') and draft.get('generation_id') == a['generation_id']:
-                    draft['public'] = True
-            source = raw.get('metrics') if isinstance(raw.get('metrics'), dict) else raw
-            obs = {'observed_at': observed_at, 'source': 'fresh', 'date_precision': 'second'}
-            for k, label in _METRICS.items():
-                obs[k] = _number(source.get(k, source.get(label)))
-            old = next((x for x in a['observations'] if x.get('observed_at') == observed_at and x.get('source') == 'fresh'), None)
-            if old:
-                old.update(obs)
-            else:
-                a['observations'].append(obs)
-            count += 1
-        _save(d)
+
+        original = raw.get('_observation') if source == 'state-import' else None
+        if isinstance(original, dict):
+            obs = dict(original)
+        else:
+            obs = dict(observed_at=stamp, source='legacy' if legacy else 'fresh',
+                       date_precision=precision, **metrics(raw, legacy=legacy))
+            if legacy:
+                obs['quality'] = 'raw' if isinstance(raw.get('metrics'), dict) else 'legacy-normalized'
+        old = None
+        if live:
+            if a.get('generation_id'):
+                observed_generations.add(a['generation_id'])
+            old = next((o for o in a['observations']
+                        if o.get('observed_at') == stamp and o.get('source') == 'fresh'), None)
+        if old is not None:
+            old.update(obs)
+        else:
+            a['observations'].append(obs)
+        count += 1
+    return count
+
+
+def ingest_snapshot(rows, observed_at=None):
+    with _LOCK:
+        data, _ = _load()
+        if data is None:
+            return 0
+        observed = set()
+        count = _observe(data['articles'], rows, observed_at or _now(), observed_generations=observed)
+        for draft in data['drafts']:
+            if draft.get('generation_id') in observed:
+                draft['public'] = True
+        _save(data)
         return count
 
 
@@ -666,50 +612,38 @@ def _legacy(excluded_files=()):
             rows = json.loads(p.read_text(encoding='utf8'))
         except (OSError, ValueError, json.JSONDecodeError):
             continue
-        for raw in rows if isinstance(rows, list) else []:
-            if not isinstance(raw, dict):
-                continue
-            aid = str(raw.get('aid') or '')
-            if not aid:
-                continue
-            flat = not isinstance(raw.get('metrics'), dict)
-            source = raw if flat else raw['metrics']
-            a = out.setdefault(aid, {'aid': aid, 'observations': []})
-            for k in ('url', 'title'):
-                if raw.get(k) is not None:
-                    a[k] = raw[k]
-            _set_publication(a, raw, stamp)
-            obs = {'observed_at': stamp, 'source': 'legacy', 'date_precision': 'day', 'quality': 'legacy-normalized' if flat else 'raw'}
-            for k, label in _METRICS.items():
-                v = _number(source.get(k, source.get(label)))
-                obs[k] = None if flat and v == 0 else v
-            a['observations'].append(obs)
+        if isinstance(rows, list):
+            _observe(out, rows, stamp, source='mirror', precision='day')
     return out
 
-def _nodes(d):
+def _nodes(d, history=None):
     out = []
     prev = None
-    for r in _history():
+    for r in (_history() if history is None else history):
         code = str(r.get('writing_code_id') or '')
         if prev and code and prev['writing_code_id'] == code:
             prev['releases'].append(str(r.get('tag') or ''))
             continue
         prev = {'id': 'history:' + str(r.get('tag') or 'unknown'), 'label': '历史方案 ' + str(r.get('tag') or 'unknown'), 'source': 'history', 'start_date': r.get('date'), 'releases': [str(r.get('tag') or '')], 'writing_code_id': code or None, 'description': '历史运行配置未知', 'current': False}
         out.append(prev)
+    episodes = defaultdict(list)
+    for generation in d['generations']:
+        if generation.get('episode'):
+            episodes[generation['episode']].append(generation)
+
     runtime = []
-    for g in d['generations']:
-        if g.get('episode') and (not any((x['id'] == g['episode'] for x in runtime))):
-            runtime.append({'id': g['episode'], 'label': '', 'source': 'runtime', 'start_date': g.get('observed_at', '')[:10], 'releases': [], 'writing_code_id': g.get('writing_code_id'), 'description': '在文件保存时记录的配置快照', 'current': False})
-    for i, n in enumerate(runtime, 1):
-        episode_generations = [x for x in d['generations'] if x.get('episode') == n['id']]
-        g = episode_generations[0]
-        versions = list(dict.fromkeys(str(item.get('version')).lstrip('v')
-                                     for item in episode_generations if item.get('version')))
-        version_label = ('v' + versions[0] if len(versions) == 1 else
-                         'v' + versions[0] + ' ～ v' + versions[-1] if versions else '版本未知')
-        n['label'] = f"试用 {i} · {version_label}"
-        n['settings'] = _settings(g.get('settings', {}))
-        n['releases'] = ['v' + version for version in versions]
+    for i, (episode, records) in enumerate(episodes.items(), 1):
+        first = records[0]
+        releases = list(dict.fromkeys('v' + str(item['version']).lstrip('v')
+                                     for item in records if item.get('version')))
+        version_label = ' ～ '.join((releases[0], releases[-1])) if len(releases) > 1 else (
+            releases[0] if releases else '版本未知')
+        runtime.append({
+            'id': episode, 'label': f"试用 {i} · {version_label}", 'source': 'runtime',
+            'start_date': first.get('observed_at', '')[:10], 'releases': releases,
+            'writing_code_id': first.get('writing_code_id'), 'settings': _settings(first.get('settings', {})),
+            'description': '在文件保存时记录的配置快照', 'current': False,
+        })
     if runtime:
         runtime[-1]['current'] = True
     return out + runtime
@@ -723,27 +657,7 @@ def _archive_articles(entries):
             # Keep the historical observation key; the envelope's timezone
             # normalization must not turn the same day-only record into two.
             stamp = release_windows.timestamp(stamp).date().isoformat() + 'T00:00:00+00:00'
-        for raw in entry['rows']:
-            aid = str(raw.get('aid') or '')
-            if not aid:
-                continue
-            a = out.setdefault(aid, {'aid': aid, 'observations': [], 'public_seen': True})
-            for k in ('url', 'title'):
-                if raw.get(k) is not None:
-                    a[k] = raw[k]
-            _set_publication(a, raw, stamp)
-            source = raw.get('metrics') if isinstance(raw.get('metrics'), dict) else raw
-            original = raw.get('_observation') if entry['source'] == 'state-import' else None
-            obs = dict(original) if isinstance(original, dict) else {
-                'observed_at': stamp, 'source': 'legacy' if legacy else 'fresh',
-                'date_precision': entry['precision']}
-            if legacy:
-                obs['quality'] = 'raw' if isinstance(raw.get('metrics'), dict) else 'legacy-normalized'
-            if not isinstance(original, dict):
-                for k, label in _METRICS.items():
-                    value = _number(source.get(k, source.get(label)))
-                    obs[k] = None if legacy and obs['quality'] == 'legacy-normalized' and value == 0 else value
-            a['observations'].append(obs)
+        _observe(out, entry['rows'], stamp, source=entry['source'], precision=entry['precision'])
     return out
 
 
@@ -852,25 +766,16 @@ def _ledger_versions():
     result = {}
     path = Path(paths.data('data', 'state', 'published_topics.jsonl'))
     try:
-        lines = path.read_text(encoding='utf8').splitlines()
+        for row in iter_rows(path):
+            version = str(row.get('version') or '')
+            aid = str(row.get('aid') or '')
+            if not aid:
+                match = _ANSWER.match(str(row.get('url') or ''))
+                aid = match[1] if match else ''
+            if aid and version:
+                result[aid] = version
     except OSError:
-        return result
-    for line in lines:
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(row, dict):
-            continue
-        aid = str(row.get('aid') or '')
-        version = str(row.get('version') or '')
-        if aid and version:
-            result[aid] = version
-            continue
-        # A canonical answer URL is also an exact aid; titles/dates never are.
-        match = _ANSWER.match(str(row.get('url') or ''))
-        if match and version:
-            result[match.group(1)] = version
+        return {}
     return result
 
 def assign_article(aid, node_id):
@@ -898,7 +803,20 @@ def assign_article(aid, node_id):
         _save(d)
 
 
-def _resolve_attribution(article, data, generations, nodes, public):
+def _evidence_index(data):
+    """每次查询只建一次索引。重复编号与原台账的第一条匹配，缺少编号不能佐证发布。"""
+    def by_id(rows):
+        index = {}
+        for row in rows:
+            key = row.get('id')
+            if isinstance(key, (str, int)) and key:
+                index.setdefault(key, row)
+        return index
+
+    return by_id(data['drafts']), by_id(data.get('publication_receipts', []))
+
+
+def _resolve_attribution(article, data, generations, nodes, public, *, evidence_index=None):
     """Resolve only recorded evidence; read queries never rewrite historic state."""
     generation = generations.get(article.get('generation_id'), {})
     candidate = generation.get('episode')
@@ -917,9 +835,10 @@ def _resolve_attribution(article, data, generations, nodes, public):
     if not generation or not candidate:
         return None, 'unassigned', None, 'missing_generation', False
     evidence = article.get('publication_evidence') if isinstance(article.get('publication_evidence'), dict) else {}
-    draft = next((x for x in data['drafts'] if x.get('id') == evidence.get('draft_id')), None)
-    receipt = next((x for x in data.get('publication_receipts', [])
-                    if x.get('id') == evidence.get('receipt_id')), None)
+    drafts, receipts = evidence_index or _evidence_index(data)
+    draft_id, receipt_id = evidence.get('draft_id'), evidence.get('receipt_id')
+    draft = drafts.get(draft_id) if isinstance(draft_id, (str, int)) else None
+    receipt = receipts.get(receipt_id) if isinstance(receipt_id, (str, int)) else None
     digest = evidence.get('content_fingerprint')
     verified = (draft and receipt and isinstance(digest, str)
                 and re.fullmatch(r'text-v1:[0-9a-f]{64}', digest)
@@ -930,25 +849,34 @@ def _resolve_attribution(article, data, generations, nodes, public):
         return None, 'unassigned', None, 'missing_content_evidence', False
     return candidate, 'confirmed', 'verified_chain', 'verified_chain', bool(generation.get('version'))
 
-def _q(v, q):
-    v = sorted(v)
-    if not v:
+def _percentile(ordered, q):
+    if not ordered:
         return None
-    p = (len(v) - 1) * q
-    l = int(p)
-    h = min(l + 1, len(v) - 1)
-    return v[l] + (v[h] - v[l]) * (p - l)
+    p = (len(ordered) - 1) * q
+    lower = int(p)
+    upper = min(lower + 1, len(ordered) - 1)
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * (p - lower)
 
-def _window_observation(observations, horizon, metric):
-    candidates = [o for o in observations
-                  if o.get('age_days') is not None
-                  and horizon <= o['age_days'] <= horizon + 3
-                  and o.get(metric) is not None]
-    if not candidates:
-        return None
-    return min(candidates, key=lambda o: (
-        o['age_days'] - horizon, o.get('source') != 'fresh',
+
+def _window(observations, horizon, keys=_METRICS):
+    """按天龄、实测优先、同日最新排序。各指标独立择取，避免缺失或零值相互覆盖。"""
+    eligible = [o for o in observations if o.get('age_days') is not None
+                and horizon <= o['age_days'] <= horizon + _WINDOW_SLACK_DAYS]
+    eligible.sort(key=lambda o: (
+        o['age_days'], o.get('source') != 'fresh',
         -datetime.fromisoformat(o['observed_at'].replace('Z', '+00:00')).timestamp()))
+    return {k: next((o for o in eligible if o.get(k) is not None), None) for k in keys}
+
+
+def _window_delta(before, after):
+    result = {}
+    for key in _METRICS:
+        a, b = before[key], after[key]
+        result[key] = None if not a or not b else {
+            'value': b[key] - a[key], 'from_at': a['observed_at'], 'to_at': b['observed_at'],
+            'from_age_days': a['age_days'], 'to_age_days': b['age_days'],
+        }
+    return result
 
 
 def topic_like_samples(state_path, *, since, as_of, horizon):
@@ -970,11 +898,9 @@ def topic_like_samples(state_path, *, since, as_of, horizon):
             if stamp is None or stamp.date() > as_of:
                 continue
             age = (stamp.date() - published).days
-            if horizon <= age <= horizon + 3:
-                observations.append(dict(observation, age_days=age,
-                                         observed_at=stamp.isoformat(),
-                                         likes=_number(observation.get('likes'))))
-        selected = _window_observation(observations, horizon, 'likes')
+            observations.append(dict(observation, age_days=age, observed_at=stamp.isoformat(),
+                                     likes=_number(observation.get('likes'))))
+        selected = _window(observations, horizon, ('likes',))['likes']
         if selected is not None:
             samples.append((title, selected['likes']))
     return samples
@@ -986,12 +912,13 @@ def _feedback_statistics(articles, horizon, metric):
     for key in _METRICS:
         values = [a['horizon_observations'][key][key] for a in mature
                   if a['horizon_observations'][key] is not None]
+        total = sum(values) if values else None
+        values.sort()
         by_metric[key] = {
             'valid_n': len(values), 'missing': len(mature) - len(values),
-            'sum': sum(values) if values else None,
-            'median': _q(values, .5), 'p25': _q(values, .25),
-            'mean': sum(values) / len(values) if values else None,
-            'top_share': max(values) / sum(values) if values and sum(values) else None,
+            'sum': total, 'median': _percentile(values, .5), 'p25': _percentile(values, .25),
+            'mean': total / len(values) if values else None,
+            'top_share': values[-1] / total if total else None,
         }
     selected = by_metric[metric]
     return dict(selected, assigned=len(articles), total=selected['valid_n'],
@@ -1000,6 +927,61 @@ def _feedback_statistics(articles, horizon, metric):
                 unknown_publish=sum(a['age_days'] is None for a in articles),
                 metric=metric, by_metric=by_metric,
                 status='ok' if selected['valid_n'] >= 5 else 'insufficient')
+
+
+def _release_days(intervals):
+    """同日多个版本都映射到当天最终版本，筛选和分组共用此索引。"""
+    days = defaultdict(dict)
+    for interval in intervals:
+        for member in interval['included_releases']:
+            version = str(member.get('version') or '').lstrip('vV')
+            days[version].setdefault(interval['evaluation_date'], interval['version'])
+    return days
+
+
+def _cohorts(articles, nodes, intervals, node_for_tag, days_for_version, horizon, metric):
+    """单次分组，保留文章顺序。创作证据、待核实关联和发布日期始终独立。"""
+    by_node, by_day, by_publication = defaultdict(list), defaultdict(list), defaultdict(list)
+    for article in articles:
+        candidate = article['attribution_reason'] == 'missing_content_evidence' and article['observations']
+        if article['attribution'] == 'confirmed':
+            by_node[article['node_id'], ''].append(article)
+        elif candidate:
+            by_node[article['suggested_node_id'], 'candidate_'].append(article)
+        if article['version_confirmed'] or candidate:
+            prefix = '' if article['version_confirmed'] else 'candidate_'
+            for day in days_for_version.get(str(article['generation_version'] or '').lstrip('v'), ()):
+                by_day[day, prefix].append(article)
+        by_publication[article['attributed_version']].append(article)
+
+    def attach(target, rows, prefix=''):
+        target[prefix + 'article_ids'] = [row['aid'] for row in rows]
+        target[prefix + 'metrics'] = _feedback_statistics(rows, horizon, metric)
+
+    for node in nodes:
+        assigned = by_node[node['id'], '']
+        attach(node, assigned)
+        attach(node, by_node[node['id'], 'candidate_'], 'candidate_')
+        dates = Counter(a['publish_date'] for a in assigned if a['publish_date'])
+        node['publication_counts'] = {'total': len(assigned), 'dated': sum(dates.values()),
+                                      'by_date': dict(sorted(dates.items()))}
+
+    fields = ('version', 'tag', 'date', 'change_kind', 'writing_code_id', 'writing_files_changed',
+              'changed_files', 'pending', 'evaluation_date', 'evaluation_id', 'interval_start',
+              'release_count', 'included_releases', 'daily_order_source', 'released_at',
+              'interval_end', 'release_time_source')
+    releases = []
+    for interval in intervals:
+        row = {k: interval.get(k) for k in fields}
+        row.update(commit=interval.get('commit') or interval.get('source_commit'),
+                   summary=interval.get('summary') or interval.get('summaries') or [],
+                   node_id=node_for_tag.get(interval.get('tag')))
+        version = str(row['version'] or row['tag'] or '').lstrip('v')
+        attach(row, by_publication[version], 'time_')
+        for prefix in ('', 'candidate_'):
+            attach(row, by_day[row['evaluation_date'], prefix], prefix)
+        releases.append(row)
+    return releases
 
 
 def _observation_change(observations):
@@ -1075,12 +1057,53 @@ def _cached_contract(fingerprint, *query):
     return pickle.dumps(_build_contract(*query), protocol=pickle.HIGHEST_PROTOCOL)
 
 
-def _build_contract(horizon, metric, since, until, aid, node_id, as_of, version, attribution_basis):
+def _article_feedback(observations, age, horizon, metric):
+    """固定阶段用于相邻增量，90 日只在选中后统计，不额外改变历史阶段字段。"""
+    windows = {str(day): _window(observations, day) for day in _STAGES}
+    selected = windows.get(str(horizon)) or _window(observations, horizon)
+    deltas = {f'{a}_{b}': _window_delta(windows[str(a)], windows[str(b)])
+              for a, b in zip(_STAGES, _STAGES[1:])}
+    status = ('unknown_publish' if age is None else 'immature' if age < horizon
+              else 'observed' if selected[metric] else 'missing')
+    return {
+        'latest': observations[-1] if observations else dict.fromkeys(_METRICS),
+        'observations': observations, 'horizon_observation': selected[metric],
+        'horizon_observations': selected, 'age_days': age, 'windows': windows,
+        'window_deltas': deltas, 'latest_change': _observation_change(observations),
+        'window_status': status,
+    }
+
+
+def _feedback_quality(articles, receipts, today, horizon, metric):
+    """只有公开观测参与质量统计。缺失、实测为零和归属证据不足各自计数。"""
+    public = [a for a in articles if a['observations']]
+    latest = max((a['latest']['observed_at'] for a in public), default=None)
+    reasons = Counter(a['attribution_reason'] for a in public)
+    attributed = sum(bool(a['attributed_version']) for a in public)
+    valid = Counter(k for a in public for k in _METRICS if a['latest'].get(k) is not None)
+    return {
+        'public_articles': len(public), 'time_attributed': attributed,
+        'time_ambiguous': sum(a['time_attribution']['reason'] == 'boundary_ambiguous' for a in public),
+        'time_unassigned': len(public) - attributed,
+        'confirmed': sum(a['attribution'] == 'confirmed' for a in public),
+        'candidates': reasons['missing_content_evidence'], 'conflicts': reasons['conflicting_receipt'],
+        'manual_cleared': reasons['manual_clear'], 'unknown': reasons['missing_generation'],
+        'latest_observed_at': latest, 'stale_days': (today - _date(latest)).days if latest else None,
+        'missing_answer_receipts': sum(not r.get('aid') for r in receipts),
+        'by_reason': dict(reasons), 'window_metrics': _feedback_statistics(public, horizon, metric),
+        'latest_metrics': {k: {'valid_n': valid[k], 'missing': len(public) - valid[k]} for k in _METRICS},
+        'unavailable': {'followers': '单篇带来的新增关注不可核验，账号级关注观测单独统计',
+                        'per_run_hour': '尚无完整的版本运行暴露时间，不能计算每小时回报'},
+    }
+
+
+def _query_window(horizon, metric, since, until, as_of, version, attribution_basis):
+    """确定统一的北京时间边界。未传发布日期时仍保留缺少日期的旧作品。"""
     try:
         horizon = int(horizon)
     except (ValueError, TypeError):
         horizon = 30
-    horizon = horizon if horizon in (7, 14, 30, 90) else 30
+    horizon = horizon if horizon in _HORIZONS else 30
     metric = metric if metric in _METRICS else 'likes'
     today = _date(as_of) if as_of is not None else datetime.now(release_windows.ZH_TZ).date()
     if today is None:
@@ -1093,171 +1116,104 @@ def _build_contract(horizon, metric, since, until, aid, node_id, as_of, version,
         raise ValueError('无效的生成版本')
     if attribution_basis not in ('publication', 'evidence'):
         raise ValueError('无效的版本归属口径')
-    with _LOCK:
-        d, warnings = _load()
-        d = d or _blank()
-        archive_entries, archive_warnings = feedback_archive.load()
-        warnings.extend(archive_warnings)
-        nodes = _nodes(d)
-        by = {n['id']: n for n in nodes}
-        gens = {g['id']: g for g in d['generations']}
-        ledger = _ledger_versions()
-        history = _history()
-        release_intervals = release_windows.daily_intervals(history)
-        evaluation_version = next((r['version'] for r in release_intervals
-                                   if any(str(m.get('version') or '').lstrip('vV') == filter_version
-                                          for m in r['included_releases'])), filter_version)
-        articles = []
-        for a in _merged(d, archive_entries).values():
-            pub = _date(a.get('publish_date'))
-            if aid and a['aid'] != str(aid):
-                continue
-            if (start and (pub is None or pub < start)) or (end and (pub is None or pub > end)):
-                continue
-            obs = []
-            for o in a['observations']:
-                x = dict(o)
-                for key in _METRICS:
-                    x[key] = _number(x.get(key))
-                od = _date(x.get('observed_at'))
-                if od is None or od > today:
+    return horizon, metric, today, start, end, filter_version
+
+
+def _observations_until(article, pub, today):
+    """本次只看截止日及之前的数据，不改动存档里的原始观测。"""
+    obs = []
+    for observation in article['observations']:
+        day = _date(observation.get('observed_at'))
+        if day is None or day > today:
+            continue
+        values = {k: _number(observation.get(k)) for k in _METRICS}
+        obs.append({**observation, **values, 'age_days': (day - pub).days if pub else None})
+    return obs
+
+
+def _build_contract(horizon, metric, since, until, aid, node_id, as_of, version, attribution_basis):
+    """由 contract 在同一把锁内读取指纹并构造报告。历史证据和日历归属始终分开。"""
+    horizon, metric, today, start, end, filter_version = _query_window(
+        horizon, metric, since, until, as_of, version, attribution_basis)
+    d, warnings = _load()
+    d = d or _blank()
+    archive_entries, archive_warnings = feedback_archive.load()
+    warnings.extend(archive_warnings)
+    history = _history()
+    nodes = _nodes(d, history)
+    by = {n['id']: n for n in nodes}
+    node_for_tag = {tag: n['id'] for n in reversed(nodes) for tag in n['releases']}
+    evidence = _evidence_index(d)
+    gens = {g['id']: g for g in d['generations']}
+    ledger = _ledger_versions()
+    release_intervals = release_windows.daily_intervals(history)
+    release_days = _release_days(release_intervals)
+    evaluation_version = next(iter(release_days.get(filter_version, {}).values()), filter_version)
+    articles = []
+    for a in _merged(d, archive_entries).values():
+        pub = _date(a.get('publish_date'))
+        if aid and a['aid'] != str(aid):
+            continue
+        if (start and (pub is None or pub < start)) or (end and (pub is None or pub > end)):
+            continue
+        obs = _observations_until(a, pub, today)
+        generation = gens.get(a.get('generation_id'), {})
+        node, attribution, assignment_source, reason, version_confirmed = _resolve_attribution(
+            a, d, gens, by, bool(obs), evidence_index=evidence)
+        time_attribution = release_windows.infer(a, release_intervals, bool(obs))
+        suggested = None
+        if assignment_source != 'manual_clear':
+            suggested = node or generation.get('episode')
+            if not suggested and a['aid'] in ledger:
+                suggested = node_for_tag.get('v' + ledger[a['aid']].lstrip('v'))
+        if node_id and node != node_id:
+            continue
+        if filter_version:
+            if attribution_basis == 'publication':
+                if time_attribution['version'] != evaluation_version:
                     continue
-                x['age_days'] = (od - pub).days if od and pub else None
-                obs.append(x)
-            generation = gens.get(a.get('generation_id'), {})
-            node, attribution, assignment_source, reason, version_confirmed = _resolve_attribution(a, d, gens, by, bool(obs))
-            time_attribution = release_windows.infer(a, release_intervals, bool(obs))
-            suggested = None if a.get('assignment_source') == 'manual_clear' else node or gens.get(a.get('generation_id'), {}).get('episode')
-            if not suggested and a.get('assignment_source') != 'manual_clear' and a['aid'] in ledger:
-                tag = 'v' + ledger[a['aid']].lstrip('v')
-                suggested = next((n['id'] for n in nodes if tag in n['releases']), None)
-            if node_id and node != node_id:
+            elif not version_confirmed or str(generation.get('version') or '').lstrip('v') != filter_version:
                 continue
-            if filter_version:
-                if attribution_basis == 'publication':
-                    if time_attribution['version'] != evaluation_version:
-                        continue
-                elif not version_confirmed or str(generation.get('version') or '').lstrip('v') != filter_version:
-                    continue
-            age = (today - pub).days if pub else None
-            windows = {str(h): {k: _window_observation(obs, h, k) for k in _METRICS}
-                       for h in (7, 14, 30)}
-            hovs = windows.get(str(horizon)) or {k: _window_observation(obs, horizon, k) for k in _METRICS}
-            hov = hovs[metric]
-            window_deltas = {}
-            for low, high in ((7, 14), (14, 30)):
-                window_deltas[f'{low}_{high}'] = {}
-                for k in _METRICS:
-                    before, after = windows[str(low)][k], windows[str(high)][k]
-                    window_deltas[f'{low}_{high}'][k] = (
-                        {'value': after[k] - before[k], 'from_at': before['observed_at'],
-                         'to_at': after['observed_at'], 'from_age_days': before['age_days'],
-                         'to_age_days': after['age_days']}
-                        if before is not None and after is not None else None)
-            item = {'aid': a['aid'], 'url': a.get('url', ''), 'title': a.get('title', ''),
-                    'publish_date': a.get('publish_date', ''), 'published_at': a.get('published_at'),
-                    'publish_date_precision': a.get('publish_date_precision'),
-                    'publish_time': a.get('publish_time'),
-                    'attributed_version': time_attribution['version'], 'time_attribution': time_attribution,
-                    'attribution': attribution, 'assignment_source': assignment_source,
-                    'attribution_reason': reason, 'version_confirmed': version_confirmed,
-                    'node_id': node, 'suggested_node_id': suggested if suggested in by else None,
-                    'generation_id': a.get('generation_id'),
-                    'generation_version': generation.get('version'),
-                    'studio_meta': generation.get('studio_meta'),
-                    'ledger_version_hint': ledger.get(a['aid']),
-                    'publication_evidence': a.get('publication_evidence'),
-                    'generation_episode': generation.get('episode'),
-                    'latest': obs[-1] if obs else {k: None for k in _METRICS},
-                    'observations': obs, 'horizon_observation': hov,
-                    'horizon_observations': hovs, 'age_days': age, 'windows': windows,
-                    'window_deltas': window_deltas, 'latest_change': _observation_change(obs),
-                    'window_status': 'unknown_publish' if age is None else 'immature' if age < horizon
-                                     else 'observed' if hov else 'missing'}
-            articles.append(item)
-        for n in nodes:
-            assigned = [a for a in articles if a['node_id'] == n['id'] and a['attribution'] == 'confirmed']
-            candidates = [a for a in articles if a['suggested_node_id'] == n['id']
-                          and a['attribution'] != 'confirmed' and a['observations']
-                          and a['attribution_reason'] == 'missing_content_evidence']
-            n['article_ids'] = [a['aid'] for a in assigned]
-            n['metrics'] = _feedback_statistics(assigned, horizon, metric)
-            n['candidate_article_ids'] = [a['aid'] for a in candidates]
-            n['candidate_metrics'] = _feedback_statistics(candidates, horizon, metric)
-            n['publication_counts'] = {
-                'total': len(assigned), 'dated': sum(bool(a['publish_date']) for a in assigned),
-                'by_date': {day: sum(a['publish_date'] == day for a in assigned)
-                            for day in sorted({a['publish_date'] for a in assigned if a['publish_date']})}}
-        releases = []
-        for r in release_intervals:
-            x = {k: r.get(k) for k in ('version', 'tag', 'date', 'change_kind', 'writing_code_id', 'writing_files_changed', 'changed_files', 'pending')}
-            version = str(r.get('version') or r.get('tag') or '').lstrip('v')
-            grouped_versions = {str(member.get('version') or '').lstrip('vV') for member in r['included_releases']}
-            assigned = [a for a in articles if a['version_confirmed']
-                        and str(a.get('generation_version') or '').lstrip('v') in grouped_versions]
-            candidates = [a for a in articles if not a['version_confirmed']
-                          and a['attribution_reason'] == 'missing_content_evidence' and a['observations']
-                          and str(a.get('generation_version') or '').lstrip('v') in grouped_versions]
-            time_assigned = [a for a in articles if a['attributed_version'] == version]
-            w = r
-            x.update(commit=r.get('commit') or r.get('source_commit'),
-                     evaluation_date=r['evaluation_date'], evaluation_id=r['evaluation_id'], interval_start=r['interval_start'],
-                     release_count=r['release_count'], included_releases=r['included_releases'],
-                     daily_order_source=r['daily_order_source'],
-                     released_at=w.get('released_at'), interval_end=w.get('interval_end'),
-                     release_time_source=w.get('release_time_source'),
-                     time_article_ids=[a['aid'] for a in time_assigned],
-                     time_metrics=_feedback_statistics(time_assigned, horizon, metric),
-                     summary=r.get('summary') or r.get('summaries') or [],
-                     node_id=next((n['id'] for n in nodes if r.get('tag') in n['releases']), None),
-                     article_ids=[a['aid'] for a in assigned],
-                     metrics=_feedback_statistics(assigned, horizon, metric),
-                     candidate_article_ids=[a['aid'] for a in candidates],
-                     candidate_metrics=_feedback_statistics(candidates, horizon, metric))
-            releases.append(x)
-        public = [a for a in articles if a['observations']]
-        latest = max((o['observed_at'] for a in public for o in a['observations']), default=None)
-        reasons = {reason: sum(a['attribution_reason'] == reason for a in public)
-                   for reason in {a['attribution_reason'] for a in public}}
-        quality = {'public_articles': len(public),
-                   'time_attributed': sum(bool(a['attributed_version']) for a in public),
-                   'time_ambiguous': sum(a['time_attribution']['reason'] == 'boundary_ambiguous' for a in public),
-                   'time_unassigned': sum(not a['attributed_version'] for a in public),
-                   'confirmed': sum(a['attribution'] == 'confirmed' for a in public),
-                   'candidates': reasons.get('missing_content_evidence', 0),
-                   'conflicts': reasons.get('conflicting_receipt', 0),
-                   'manual_cleared': reasons.get('manual_clear', 0),
-                   'unknown': reasons.get('missing_generation', 0),
-                   'latest_observed_at': latest,
-                   'stale_days': (today - _date(latest)).days if latest else None,
-                   'missing_answer_receipts': sum(not r.get('aid') for r in d.get('publication_receipts', [])),
-                   'by_reason': reasons, 'window_metrics': _feedback_statistics(public, horizon, metric),
-                   'latest_metrics': {key: {'valid_n': sum(a['latest'].get(key) is not None for a in public),
-                                            'missing': sum(a['latest'].get(key) is None for a in public)}
-                                      for key in _METRICS},
-                   'unavailable': {'followers': '单篇带来的新增关注不可核验，账号级关注观测单独统计',
-                                   'per_run_hour': '尚无完整的版本运行暴露时间，不能计算每小时回报'}}
-        warnings.append('评价最小间隔为北京时间自然日：同日最后版本汇总当天所有版本动作和作品，持续至下一个发布日。此约定不代表实际安装时段，原生成证据独立保留。')
-        from core import account_metrics
-        return {'schema_version': 1, 'current_version': VERSION,
-                'account_followers': account_metrics.report(data_root=paths.data()),
-                'objective': '比较逐作品发布年龄窗口的真实反馈；保留缺失和归属证据，不作因果判断。',
-                'horizon': horizon, 'horizons': [7, 14, 30, 90],
-                'metric': metric, 'metrics_available': dict(_METRICS),
-                'query': {'since': since, 'until': until, 'aid': aid, 'node_id': node_id, 'version': filter_version,
-                          'attribution_basis': attribution_basis,
-                          'evaluation_granularity': 'calendar_day', 'timezone': 'Asia/Shanghai',
-                          'evaluation_version': evaluation_version if attribution_basis == 'publication' else None,
-                          'as_of': today.isoformat(), 'window_slack_days': 3},
-                'release_sync': release_windows.status(),
-                'archive': archive_status(archive_entries, archive_warnings, d),
-                'release_history': history,
-                'refreshes': _refresh_payload(d), 'quality': quality, 'nodes': nodes, 'releases': releases,
-                'edges': [{'source': nodes[i - 1]['id'], 'target': n['id'], 'label': '演进'}
-                          for i, n in enumerate(nodes) if i],
-                'articles': articles,
-                'writing_history': _writing_history(d, articles, bool(start or end or aid or node_id or filter_version)),
-                'summary': {'nodes': len(nodes), 'articles': len(articles),
-                            'confirmed': sum(a['attribution'] == 'confirmed' for a in articles),
-                            'unassigned': sum(a['attribution'] != 'confirmed' for a in articles)},
-                'warnings': warnings}
+        age = (today - pub).days if pub else None
+        item = {'aid': a['aid'], 'url': a.get('url', ''), 'title': a.get('title', ''),
+                'publish_date': a.get('publish_date', ''), 'published_at': a.get('published_at'),
+                'publish_date_precision': a.get('publish_date_precision'),
+                'publish_time': a.get('publish_time'),
+                'attributed_version': time_attribution['version'], 'time_attribution': time_attribution,
+                'attribution': attribution, 'assignment_source': assignment_source,
+                'attribution_reason': reason, 'version_confirmed': version_confirmed,
+                'node_id': node, 'suggested_node_id': suggested if suggested in by else None,
+                'generation_id': a.get('generation_id'),
+                'generation_version': generation.get('version'),
+                'studio_meta': generation.get('studio_meta'),
+                'ledger_version_hint': ledger.get(a['aid']),
+                'publication_evidence': a.get('publication_evidence'),
+                'generation_episode': generation.get('episode'),
+                **_article_feedback(obs, age, horizon, metric)}
+        articles.append(item)
+    releases = _cohorts(articles, nodes, release_intervals, node_for_tag, release_days, horizon, metric)
+    quality = _feedback_quality(articles, d.get('publication_receipts', []), today, horizon, metric)
+    warnings.append('评价最小间隔为北京时间自然日：同日最后版本汇总当天所有版本动作和作品，持续至下一个发布日。此约定不代表实际安装时段，原生成证据独立保留。')
+    from core import account_metrics
+    return {'schema_version': 1, 'current_version': VERSION,
+            'account_followers': account_metrics.report(data_root=paths.data()),
+            'objective': '比较逐作品发布年龄窗口的真实反馈；保留缺失和归属证据，不作因果判断。',
+            'horizon': horizon, 'horizons': list(_HORIZONS),
+            'metric': metric, 'metrics_available': dict(_METRICS),
+            'query': {'since': since, 'until': until, 'aid': aid, 'node_id': node_id, 'version': filter_version,
+                      'attribution_basis': attribution_basis,
+                      'evaluation_granularity': 'calendar_day', 'timezone': 'Asia/Shanghai',
+                      'evaluation_version': evaluation_version if attribution_basis == 'publication' else None,
+                      'as_of': today.isoformat(), 'window_slack_days': _WINDOW_SLACK_DAYS},
+            'release_sync': release_windows.status(),
+            'archive': archive_status(archive_entries, archive_warnings, d),
+            'release_history': history,
+            'refreshes': _refresh_payload(d), 'quality': quality, 'nodes': nodes, 'releases': releases,
+            'edges': [{'source': nodes[i - 1]['id'], 'target': n['id'], 'label': '演进'}
+                      for i, n in enumerate(nodes) if i],
+            'articles': articles,
+            'writing_history': _writing_history(d, articles, bool(start or end or aid or node_id or filter_version)),
+            'summary': {'nodes': len(nodes), 'articles': len(articles),
+                        'confirmed': quality['confirmed'],
+                        'unassigned': len(articles) - quality['confirmed']},
+            'warnings': warnings}

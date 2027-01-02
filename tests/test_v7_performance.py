@@ -13,7 +13,8 @@ from fastapi.testclient import TestClient
 
 from automation import store
 from core import evolution, feedback_archive, paths, route_metrics
-from webui import _snapshot, api_library, api_setup, published, server
+from webui import api_library, api_setup, server
+from workflows.creator import _snapshot, published
 
 
 class PerformanceTest(unittest.TestCase):
@@ -24,8 +25,7 @@ class PerformanceTest(unittest.TestCase):
         self.data = self.root / "data"
         (self.data / "state").mkdir(parents=True)
         for obj, attr, value in ((paths, "DATA_ROOT", str(self.root)),
-                                 (paths, "PROGRAM_ROOT", str(self.root)),
-                                 (published, "_DATA_DIR", self.data)):
+                                 (paths, "PROGRAM_ROOT", str(self.root))):
             scope = patch.object(obj, attr, value)
             scope.start()
             self.addCleanup(scope.stop)
@@ -88,7 +88,7 @@ class PerformanceTest(unittest.TestCase):
             self.assertEqual(enrich.call_count, 6)
         self.assertEqual(published.prune_aids(["1"]), 1)
         self.assertEqual([r["aid"] for r in published.load()["rows"]], ["2"])
-        with patch.object(published, "_DATA_DIR", self.root):
+        with patch("workflows.creator._snapshot.data_dir", return_value=self.root):
             self.assertEqual(published.load()["total"], 0)
 
     def test_archive_rechecks_only_changed_files_and_caches_warnings(self):

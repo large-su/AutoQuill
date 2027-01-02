@@ -1,17 +1,8 @@
-/* ============================================================
-   automation.js —— 自动化模块前端（24 小时时间轴 · 无人化调度）
-
-   设计口径（用户 2026-09-19 定）：
-     · 时间轴要「清晰好看」：24 小时刻度 + 每类任务一条泳道 + 状态配色 + 现在指针；
-     · 全部只读展示 + 几个开关（开始/暂停/停止/立即执行/演练发布），配置改动即存；
-     · 排班是「时段内铺开」而不是「发一个等一小时」：任务卡上写明
-       上限 = 时段分钟 ÷ 最小间隔 + 1，设多了要当场提示排不下；
-     · 独立文件，避免把 app.js 撑大（app.js 里的 $ / esc / LEFT_MODES 直接复用）。
-   ============================================================ */
-
+// 自动化面板只渲染调度器状态。排班草稿在服务端确认前保留在表单里。
 let autoData = null;
 let autoTimer = null;
 let autoSaveTimer = null;
+let autoEditRevision = 0;
 let autoPollInFlight = false;
 let autoRouteRange = "today";   // "today" | "window"（4 秒轮询期间保持用户所选视角）
 let autoRouteRecentOpen = false;
@@ -26,13 +17,7 @@ function _autoChanged(key, payload) {
   return true;
 }
 
-/* ── 表单编辑保护（2026-09-25 修：用户实测「每日 N 篇」改几遍都弹回旧值）────
-   事故链：面板每 4 秒轮询一次状态并**整块重建**配置表单（box.innerHTML=…），
-   于是 ① 正在输入的框被销毁重建 → 刚敲的数字被清掉、焦点也丢了；
-   ② 保存只挂在 change（失焦）上，被清掉的编辑连一次保存都触发不了；
-   ③ 重建后用旧值回写服务器 → 服务端也变成旧值，看起来就是「自动改回默认」。
-   现在：有未保存编辑、或焦点还在表单里时，轮询只更新数据、**不重建表单**；
-   焦点离开（或保存成功）后再补一次渲染。 */
+// 轮询期间保留焦点与未提交的编辑，失焦且保存成功后再重建表单。
 let autoDirty = false;          // 有未保存的编辑
 let autoPendingRender = false;  // 被保护期间攒下的「该重建」信号
 let autoSaveRetry = 0;          // 保存失败重试次数（有界，避免死循环）
@@ -77,9 +62,6 @@ const SA_ROLE = [
   ["triangle", "对外发布类"],
 ];
 const SA_STAGE_CHAR = { 1: "\u2460", 2: "\u2461", 3: "\u2462", 4: "\u2463" };
-const SA_STAGE_TEXT = { reply_comment: "先回复", checkin: "后检查",
-                        feedback_refresh: "每日内容快照",
-                        prepare_relay: "人工接力备料" };
 
 function saShapeOf(t) { return SA_SHAPE[t] || "circle"; }
 function saColorOf(s) { return AUTO_STATUS_COLOR[s] || "#818cf8"; }
@@ -116,16 +98,8 @@ function autoCountdown(nextIso, nowIso) {
   return Math.floor(mins / 60) + " 小时 " + (mins % 60) + " 分钟后";
 }
 
-async function loadAutomation(force) {
-  if (!force && typeof document !== "undefined" && document.hidden) return;
-  if (autoPollInFlight) return;
-  autoPollInFlight = true;
-  try {
-    const r = await fetch("/api/automation");
-    if (!r.ok) return;
-    autoData = await r.json();
-  } catch (e) { return; }
-  finally { autoPollInFlight = false; }
+function renderAutomation(status) {
+  autoData = status;
   renderAutoState();
   renderAutoProgress();
   renderAutoProgressFact();
@@ -136,25 +110,25 @@ async function loadAutomation(force) {
   renderAutoTaskConfig();
   renderAutoNotices();
   renderAutoHistory();
-  loadAutoArchive();
 }
 
-let autoArchiveLoadedAt = 0;
-async function loadAutoArchive(force) {
-  if (!force && autoArchiveLoadedAt && Date.now() - autoArchiveLoadedAt < 60000) return;
-  const box = $("autoArchiveStatus");
-  if (!box) return;
+async function loadAutomation(force) {
+  if (autoPollInFlight || (!force && document.hidden)) return;
+  autoPollInFlight = true;
+  const previous = autoData;
+  let status;
   try {
-    const r = await fetch("/api/evolution/archive");
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    const a = await r.json(); autoArchiveLoadedAt = Date.now();
-    const state = a.today_status === "recorded" ? "今日已记录" : a.today_status === "missing" ? "今日缺失" : "今日待记录";
-    const gaps = Array.isArray(a.missing_dates) && a.missing_dates.length ? " · 缺口 " + a.missing_dates.slice(0, 6).join("、") + (a.missing_dates.length > 6 ? " 等" : "") : " · 无已发现缺口";
-    const stateCount = a.state_import_count ? " · 旧台账归档 " + a.state_import_count + " 条" : "";
-    box.textContent = state + " · " + (a.snapshot_count || 0) + " 份快照 · " + (a.day_count || 0) + " 个记录日 · 最近成功 " + (a.last_success_date || "暂无") + " · 连续 " + (a.consecutive_days || 0) + " 天" + stateCount + gaps;
-    const latest = a.refreshes && a.refreshes.latest, success = a.refreshes && a.refreshes.last_success;
-    const warning = $("autoArchiveWarnings"); if (warning) warning.textContent = [].concat(a.invalid_count ? ["校验异常 " + a.invalid_count + " 份，已跳过。"] : [], a.legacy_count ? ["历史导入 " + a.legacy_count + " 份；仅知日期，完整性未知。"] : [], a.state_import_count ? ["旧台账观测归档 " + a.state_import_count + " 条，不计为新的采集。"] : [], success ? ["最近成功：" + String(success.finished_at || success.observed_at || "").replace("T", " ").slice(0, 19) + " · " + (success.count || 0) + " 条"] : [], latest && ["error", "failed", "interrupted", "stopped"].includes(latest.status) ? ["最近失败：" + String(latest.finished_at || latest.started_at || "").replace("T", " ").slice(0, 19) + " · " + (latest.message || latest.error || "未完成")] : [], a.warnings || [], a.missing_dates?.length ? ["缺口只表示没有可用快照，不代表当天没有发表内容。"] : []).join("\n") || "未发现校验异常。";
-  } catch (e) { box.textContent = "本地快照状态读取失败：" + e.message; }
+    status = await getJson("/api/automation");
+  } catch (_) { return; }
+  finally { autoPollInFlight = false; }
+  // 等待 GET 时，保存或启停可能已返回更新的快照。
+  if (previous !== autoData) return;
+  if (window.currentLeftMode === "automation") {
+    renderAutomation(status);
+    window.AutoQuillEvolution?.loadArchive();
+  } else {
+    window.AutoQuillShell?.updateGlobalAutoSummary(status);
+  }
 }
 
 // 进度事实：今天到底发了几篇，以**线上**为准（本地台账只作审计）。
@@ -453,6 +427,27 @@ function renderAutoRouteStats() {
   }
 }
 
+function timelineRuler() {
+  let html = '<div class="tl-ruler"><div></div><div class="tl-ticks">';
+  for (let h = 0; h <= 24; h += 2) {
+    html += '<span style="left:' + (h / 24 * 100) + '%">' + autoPad(h) + ':00</span>';
+  }
+  return html + '</div></div>';
+}
+
+function timelineLane(label, cap, windows, marks, nowMin, off = "") {
+  let html = '<div class="tl-lane"><div class="tl-lane-label' + off + '">' + esc(label)
+    + '<span class="cap">' + esc(cap) + '</span></div><div class="tl-track">';
+  for (const span of windows) {
+    const start = autoHHMMToMin(span.start), end = autoHHMMToMin(span.end);
+    html += '<div class="tl-window" style="left:' + (start / 1440 * 100)
+      + '%;width:' + (Math.max(1, end - start) / 1440 * 100) + '%"></div>';
+  }
+  html += marks;
+  if (nowMin >= 0) html += '<div class="tl-now" style="left:' + (nowMin / 1440 * 100) + '%"></div>';
+  return html + '</div></div>';
+}
+
 function renderAutoTimeline() {
   const box = $("autoTimeline");
   if (!box) return;
@@ -463,11 +458,7 @@ function renderAutoTimeline() {
   const win = plan.window || {};
   if (!_autoChanged("timeline", [String(st.now || "").slice(0, 16), win, per, st.schedule || []])) return;
   const nowMin = autoMinutes(st.now);
-  let html = "<div class=\"tl-ruler\"><div></div><div class=\"tl-ticks\">";
-  for (let h = 0; h <= 24; h += 2) {
-    html += "<span style=\"left:" + (h / 24 * 100) + "%\">" + autoPad(h) + ":00</span>";
-  }
-  html += "</div></div>";
+  let html = timelineRuler();
   // 单次任务（axis=single）不画在这里：它们有自己的「单次任务轴」
   const order = Object.keys(per).filter(function (t) {
     return (per[t].axis || "") !== "single";
@@ -479,14 +470,7 @@ function renderAutoTimeline() {
     const capText = m.implemented
       ? (m.enabled ? (m.done + "/" + m.cap + " " + m.unit) : "未启用")
       : "待接入（预留）";
-    html += "<div class=\"tl-lane\"><div class=\"tl-lane-label" + off + "\">"
-      + esc(m.label) + "<span class=\"cap\">" + esc(capText) + "</span></div>";
-    html += "<div class=\"tl-track\">";
-    (m.windows || [m.window || win]).forEach(function(span) {
-      const start = autoHHMMToMin(span.start), end = autoHHMMToMin(span.end);
-      html += "<div class=\"tl-window\" style=\"left:" + (start / 1440 * 100)
-        + "%;width:" + (Math.max(1, end - start) / 1440 * 100) + "%\"></div>";
-    });
+    let marks = "";
     jobs.forEach(function (j) {
       if (!j.planned_at) return;
       const mMin = autoMinutes(j.planned_at);
@@ -496,14 +480,11 @@ function renderAutoTimeline() {
       const title = (AUTO_STATUS_TEXT[j.status] || j.status) + " · " + autoClock(j.planned_at)
         + (j.note ? " · " + j.note : "");
       const pairKey = j.paired_write_key || "";
-      html += "<div class=\"tl-block " + safeSt + "\" data-key=\"" + esc(j.key)
+      marks += "<div class=\"tl-block " + safeSt + "\" data-key=\"" + esc(j.key)
         + "\"" + (pairKey ? " data-pair=\"" + esc(pairKey) + "\"" : "")
         + " style=\"left:" + left + "%\" title=\"" + esc(title) + "\"></div>";
     });
-    if (nowMin >= 0) {
-      html += "<div class=\"tl-now\" style=\"left:" + (nowMin / 1440 * 100) + "%\"></div>";
-    }
-    html += "</div></div>";
+    html += timelineLane(m.label, capText, m.windows || [m.window || win], marks, nowMin, off);
   });
   html += "<div class=\"tl-legend\">";
   ["planned", "running", "done", "failed", "skipped", "needs_human"].forEach(function (k) {
@@ -512,32 +493,20 @@ function renderAutoTimeline() {
   });
   html += "<span style=\"margin-left:auto\">竖线 = 现在 · 淡紫底 = 运行时段</span></div>";
   box.innerHTML = html;
-  const blocks = box.querySelectorAll(".tl-block");
-  blocks.forEach(function (el) {
-    el.addEventListener("click", function () { showAutoJob(el.dataset.key); });
-    el.addEventListener("mouseenter", function () {
-      const k = el.dataset.key, p = el.dataset.pair;
-      blocks.forEach(function (other) {
-        const match = (p && other.dataset.key === p) || (k && other.dataset.pair === k);
-        if (match) {
-          el.classList.add("pair-hi");
-          other.classList.add("pair-hi");
-        }
-      });
-    });
-    el.addEventListener("mouseleave", function () {
-      blocks.forEach(function (other) { other.classList.remove("pair-hi"); });
-    });
-  });
 }
 
-// 单次任务轴：与主时间轴共用刻度 / 泳道行 / 时段底 / 现在线，
-// 只是把「长条块」换成「药丸标记」（形状=任务身份，底色=状态）。
-function saCapText(j) {
-  const parts = [];
-  if (j.dry_run) parts.push("演练");
-  parts.push(saStatusText(j.status));
-  return parts.join(" · ");
+// 旧配对计划的关联高亮。事件只在稳定容器上注册一次。
+function highlightPair(event) {
+  const block = event.target.closest(".tl-block");
+  if (!block) return;
+  const { key, pair } = block.dataset;
+  const active = event.type === "mouseover";
+  for (const other of event.currentTarget.querySelectorAll(".tl-block")) {
+    if ((pair && other.dataset.key === pair) || (key && other.dataset.pair === key)) {
+      block.classList.toggle("pair-hi", active);
+      other.classList.toggle("pair-hi", active);
+    }
+  }
 }
 
 function renderAutoSingleAxis() {
@@ -557,12 +526,7 @@ function renderAutoSingleAxis() {
     box.innerHTML = head + '<div class="empty-note">今天没有单次任务：在下方「任务与配额」里打开「打卡互动」或「回复评论」</div>';
     return;
   }
-  let html = head + '<div class="tl">';
-  html += '<div class="tl-ruler"><div></div><div class="tl-ticks">';
-  for (let h = 0; h <= 24; h += 2) {
-    html += '<span style="left:' + (h / 24 * 100) + '%">' + autoPad(h) + ':00</span>';
-  }
-  html += '</div></div>';
+  let html = head + '<div class="tl">' + timelineRuler();
   axis.forEach(function (j, i) {
     const w = j.window || {};
     const wStart = autoHHMMToMin(w.start), wEnd = autoHHMMToMin(w.end);
@@ -575,23 +539,14 @@ function renderAutoSingleAxis() {
       : (j.type === "prepare_relay" ? "⚡" : (SA_STAGE_CHAR[j.stage] || (i + 1)));
     const title = j.label + " · " + saStatusText(j.status) + " · " + when
       + (j.note ? " · " + j.note : "");
-    html += '<div class="tl-lane"><div class="tl-lane-label">' + esc(j.label)
-      + '<span class="cap">' + esc(saCapText(j)) + '</span></div>'
-      + '<div class="tl-track">';
-    if (hasWin) {
-      html += '<div class="tl-window" style="left:' + (wStart / 1440 * 100)
-        + '%;width:' + ((wEnd - wStart) / 1440 * 100) + '%"></div>';
-    }
-    html += '<div class="sa-pill ' + esc(j.status) + '" style="left:' + left
+    const cap = (j.dry_run ? "演练 · " : "") + saStatusText(j.status);
+    const mark = '<div class="sa-pill ' + esc(j.status) + '" style="left:' + left
       + '%;--c:' + saColorOf(j.status) + '" data-key="' + esc(j.key || "")
       + '" title="' + esc(title) + '">'
       + '<i class="sa-shape sa-shape-' + saShapeOf(j.type) + '"></i>'
       + '<span class="sa-stage">' + stage + '</span>'
       + '<span class="sa-time">' + when + '</span></div>';
-    if (nowMin >= 0) {
-      html += '<div class="tl-now" style="left:' + (nowMin / 1440 * 100) + '%"></div>';
-    }
-    html += '</div></div>';
+    html += timelineLane(j.label, cap, hasWin ? [w] : [], mark, nowMin);
   });
   html += '<div class="tl-legend">';
   SA_ROLE.forEach(function (r) {
@@ -601,9 +556,6 @@ function renderAutoSingleAxis() {
   html += '<span style="margin-left:auto">底色 = 状态（同主时间轴）· 竖线 = 现在 · 淡紫底 = 该任务允许执行的时段</span>';
   html += '</div></div>';
   box.innerHTML = html;
-  box.querySelectorAll(".sa-pill").forEach(function (el) {
-    el.addEventListener("click", function () { showAutoJob(el.dataset.key); });
-  });
 }
 
 function saDropLabel(k) {
@@ -617,8 +569,7 @@ function renderAutoSingleCards() {
   if (!box) return;
   const st = autoData || {};
   const single = st.single || {};
-  if (box.innerHTML && !_autoChanged("singleCards", single)) return;
-  _autoSigs.singleCards = JSON.stringify(single);
+  if (!_autoChanged("singleCards", single)) return;
   const ck = single.checkin || {};
   const rp = single.replies || {};
   const axis = single.axis || [];
@@ -798,7 +749,8 @@ function refreshLane(el) {
   const summary = el.querySelector(".slotSummary");
   summary.hidden = mode === "custom";
   summary.textContent = formatWindows((autoData.time_presets || {})[mode]);
-  el.querySelectorAll("[data-slot=remove]").forEach(b => b.disabled = el.querySelectorAll(".slotRow").length === 1);
+  const last = el.querySelectorAll(".slotRow").length === 1;
+  el.querySelectorAll("[data-slot=remove]").forEach(button => { button.disabled = last; });
 }
 
 function renderLanes(plan, per) {
@@ -884,7 +836,6 @@ function initLanes() {
     refreshLane(el);
     queueAutoSave();
   });
-  box.addEventListener("input", queueAutoSave);
   box.addEventListener("change", event => {
     const el = event.target.closest(".writeLane");
     const role = event.target.dataset.role;
@@ -896,7 +847,6 @@ function initLanes() {
     refreshLane(el);
     queueAutoSave();
   });
-  box.addEventListener("focusout", () => setTimeout(flushAutoRender, 700));
 }
 
 function renderAutoTaskConfig() {
@@ -906,11 +856,11 @@ function renderAutoTaskConfig() {
     autoPendingRender = true;
     return;
   }
+  autoPendingRender = false;
   const st = autoData || {};
   const plan = st.plan || {};
-  const per = ((st.summary || {}).per_type || {});
-  if (box.childElementCount > 0 && !_autoChanged("config", [plan, per])) return;
-  _autoSigs.config = JSON.stringify([plan, per]);
+  const per = st.summary?.per_type || {};
+  if (!_autoChanged("config", [plan, per, st.today_caps, st.time_presets])) return;
   renderLanes(plan, per);
   const order = Object.keys(per).filter(t => !laneTypes.includes(t)).sort(function (a, b) { return per[a].lane - per[b].lane; });
   let html = "";
@@ -992,15 +942,6 @@ function renderAutoTaskConfig() {
   if ($("autoJitter")) $("autoJitter").value = (plan.jitter_minutes != null ? plan.jitter_minutes : 8);
   if ($("autoCatchUp")) $("autoCatchUp").value = plan.catch_up || "same_day";
   if ($("autoPauseBusy")) $("autoPauseBusy").checked = plan.pause_when_user_busy !== false;
-  box.querySelectorAll("input,select").forEach(function (el) {
-    // input = 边打边存（500ms 防抖）；change = 失焦/回车兜底
-    el.addEventListener("input", queueAutoSave);
-    el.addEventListener("change", queueAutoSave);
-  });
-  box.addEventListener("focusout", function () {
-    // 等防抖保存落地（500ms）再放行重建，避免用旧值回写
-    setTimeout(flushAutoRender, 700);
-  });
 }
 
 function collectAutoPlan() {
@@ -1020,161 +961,121 @@ function collectAutoPlan() {
   document.querySelectorAll("#autoTaskConfig .auto-task").forEach(function (el) {
     const t = el.dataset.type;
     const cfg = plan.tasks[t] || {};
-    const en = el.querySelector("[data-role=enabled]");
-    const cap = el.querySelector("[data-role=cap]");
-    const gap = el.querySelector("[data-role=gap]");
-    const at = el.querySelector("[data-role=at]");
-    const dryrun = el.querySelector("[data-role=dryrun]");
-    if (en) cfg.enabled = en.checked;
-    // 空/非法一律**保留原值**：边打边存时用户可能正处在「清空重打」的中间态，
-    // 用 `|| 0` 会把配额瞬间写成 0（任务直接不排班），也是「改几遍都变回去」的帮凶
-    if (cap) {
-      const v = parseInt(cap.value, 10);
-      cfg.daily_cap = isNaN(v) ? (parseInt(cfg.daily_cap, 10) || 0) : v;
+    const field = role => el.querySelector("[data-role=" + role + "]");
+    const enabled = field("enabled"), at = field("at"), dryrun = field("dryrun");
+    if (enabled) cfg.enabled = enabled.checked;
+    // 编辑期间可能暂时清空数字或时间框，保留上次已保存的值。
+    for (const [role, key, fallback] of [["cap", "daily_cap", 0], ["gap", "min_gap_minutes", 60]]) {
+      const input = field(role);
+      if (!input) continue;
+      const value = parseInt(input.value, 10);
+      cfg[key] = Number.isNaN(value) ? (parseInt(cfg[key], 10) || fallback) : value;
     }
-    if (gap) {
-      const v = parseInt(gap.value, 10);
-      cfg.min_gap_minutes = isNaN(v) ? (parseInt(cfg.min_gap_minutes, 10) || 60) : v;
+    if (at && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(at.value)) cfg.at = at.value;
+    if (dryrun) {
+      cfg.params ||= {};
+      cfg.params.dry_run = dryrun.value === "1";
     }
-    if (at) {
-      // 空编辑期间保留原值；只接受合法的 HTML time 值，避免一次清空
-      // 把用户已保存的固定采集时间覆盖掉。
-      if (/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(at.value || "")) {
-        cfg.at = at.value;
-      }
-    }
-    if (dryrun) { cfg.params = cfg.params || {}; cfg.params.dry_run = dryrun.value === "1"; }
     plan.tasks[t] = cfg;
   });
   return plan;
 }
 
-function queueAutoSave() {
-  autoDirty = true;              // 未保存期间禁止重建表单
-  if (autoSaveTimer) clearTimeout(autoSaveTimer);
+function scheduleAutoSave(delay) {
+  clearTimeout(autoSaveTimer);
+  // 旧计划必须由用户点击「应用独立排班」后才允许自动提交。
   if ($("autoUpgrade") && !$("autoUpgrade").hidden) return;
-  autoSaveTimer = setTimeout(saveAutoPlan, 500);
+  autoSaveTimer = setTimeout(saveAutoPlan, delay);
+}
+
+function queueAutoSave() {
+  ++autoEditRevision;
+  autoDirty = true;
+  autoSaveRetry = 0;
+  scheduleAutoSave(500);
 }
 
 let autoSaving = false;
 async function saveAutoPlan() {
-  if (autoSaving) { queueAutoSave(); return; }
-  let plan;
+  if (autoSaving) return;
+  const revision = autoEditRevision;
   const state = $("autoSaveState");
+  let plan;
   try { plan = collectAutoPlan(); }
   catch (e) { if (state) state.textContent = e.message; return; }
   autoSaving = true;
   if (state) state.textContent = "保存中…";
-  const savedTimer = autoSaveTimer;
   try {
-    const r = await fetch("/api/automation/plan", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ plan }),
-    });
-    const d = await r.json();
-    if (!r.ok || !d?.status) throw Error("未能保存排班");
-    if (savedTimer === autoSaveTimer) {
-      autoData = d.status;
-      if ($("autoUpgrade")) $("autoUpgrade").hidden = true;
-      if (state) state.textContent = "已保存";
-      autoDirty = false;           // 服务端已确认 → 解除保护
-      autoSaveRetry = 0;
-      delete _autoSigs.config;     // 服务端可能归一化/回滚非法输入，强制允许回显确认值
-      autoPendingRender = true;
-      renderAutoState(); renderAutoProgress(); renderAutoRouteStats(); renderAutoTimeline();
-      renderAutoSingleAxis(); renderAutoSingleCards();
-      setTimeout(flushAutoRender, 0);
-    }
+    const data = await postJson("/api/automation/plan", { plan });
+    if (revision !== autoEditRevision) return;
+    if (!data?.status || data.ok === false) throw Error(data?.message || "未能保存排班");
+    if ($("autoUpgrade")) $("autoUpgrade").hidden = true;
+    if (state) state.textContent = "已保存";
+    autoDirty = false;
+    autoSaveRetry = 0;
+    delete _autoSigs.config;
+    renderAutomation(data.status);
   } catch (e) {
-    if (state) state.textContent = "保存失败，请检查连接";
-    // 保存失败：保留 dirty（不把用户刚输入的值冲掉），有界重试
+    if (revision !== autoEditRevision) return;
+    if (state) state.textContent = "保存失败：" + e.message;
     if (autoSaveRetry < 3) {
-      autoSaveRetry += 1;
-      setTimeout(function () { if (autoDirty) queueAutoSave(); }, 2000);
+      ++autoSaveRetry;
+      scheduleAutoSave(2500);
     }
   } finally {
     autoSaving = false;
+    // 新一次输入可能发生在上次请求期间。只提交最后一份，不让旧回执覆盖表单。
+    if (revision !== autoEditRevision) scheduleAutoSave(500);
   }
 }
 
-async function autoPost(path, body) {
+async function autoPost(path, body = {}) {
   try {
-    const r = await fetch(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body || {}),
-    });
-    const d = await r.json();
-    if (d && d.status) autoData = d.status;
-    renderAutoState(); renderAutoProgress(); renderAutoRouteStats(); renderAutoTimeline();
-    renderAutoSingleAxis(); renderAutoSingleCards(); renderAutoTaskConfig();
-  } catch (e) { /* 忽略 */ }
+    const d = await postJson(path, body);
+    if (!d.status) throw new Error(d.message || d.detail || "操作未完成");
+    renderAutomation(d.status);
+    if (d.ok === false) throw new Error(d.message || "操作未完成");
+  } catch (error) {
+    $("autoHint").textContent = "自动化操作失败：" + error.message;
+  }
 }
 
 function initAutomationPanel() {
   if (!$("autoStartBtn")) return;
-  $("autoStartBtn").addEventListener("click", function () { autoPost("/api/automation/start"); });
-  $("autoStopBtn").addEventListener("click", function () { autoPost("/api/automation/stop"); });
-  $("autoPauseBtn").addEventListener("click", function () {
-    const paused = (autoData || {}).paused;
-    autoPost(paused ? "/api/automation/resume" : "/api/automation/pause");
-  });
-  $("autoRunNowBtn").addEventListener("click", function () { autoPost("/api/automation/run-now", {}); });
-  // 演练：走完「找草稿 → 开编辑页 → 确认发布按钮」，不点发布（不可逆动作先验证）
-  $("autoDryRunBtn").addEventListener("click", function () {
-    autoPost("/api/automation/run-now", { type: "publish_drafts", dry_run: true });
-  });
-  $("autoRefreshBtn").addEventListener("click", function () {
-    Object.keys(_autoSigs).forEach(function (k) { delete _autoSigs[k]; });
+  onClick("autoStartBtn", () => autoPost("/api/automation/start"));
+  onClick("autoStopBtn", () => autoPost("/api/automation/stop"));
+  onClick("autoPauseBtn", () => autoPost(autoData?.paused
+    ? "/api/automation/resume" : "/api/automation/pause"));
+  onClick("autoRunNowBtn", () => autoPost("/api/automation/run-now"));
+  onClick("autoDryRunBtn", () => autoPost("/api/automation/run-now", {
+    type: "publish_drafts", dry_run: true,
+  }));
+  onClick("autoRefreshBtn", () => {
+    for (const key of Object.keys(_autoSigs)) delete _autoSigs[key];
     loadAutomation(true);
   });
-  if (typeof document !== "undefined" && document.addEventListener) {
-    document.addEventListener("visibilitychange", function () {
-      if (!document.hidden && autoTimer) loadAutomation(true);
-    });
-  }
-  const hf = $("autoHistFilters");
-  if (hf) {
-    hf.querySelectorAll(".chip-btn").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        autoHistFilter = btn.dataset.hfilter || "all";
-        hf.querySelectorAll(".chip-btn").forEach(function (b) {
-          b.classList.toggle("sel", b === btn);
-        });
-        renderAutoHistory();
-      });
-    });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && autoTimer) loadAutomation(true);
+  });
+  onChoice("autoHistFilters", "hfilter", value => {
+    autoHistFilter = value || "all";
+    markChoice("autoHistFilters", "hfilter", autoHistFilter);
+    renderAutoHistory();
+  });
+  onChoice("autoTimeline", "key", showAutoJob);
+  onChoice("autoSingleAxis", "key", showAutoJob);
+  for (const type of ["mouseover", "mouseout"]) {
+    $("autoTimeline")?.addEventListener(type, highlightPair);
   }
   initLanes();
-  AUTO_PLAN_INPUT_IDS.forEach(function (id) {
+  // 监听稳定的容器，重建内部表单不会重复注册事件。
+  for (const id of [...AUTO_PLAN_INPUT_IDS, "autoTaskConfig", "autoLanes"]) {
     const el = $(id);
-    if (!el) return;
+    if (!el) continue;
     el.addEventListener("input", queueAutoSave);
-    el.addEventListener("change", queueAutoSave);
-    el.addEventListener("blur", function () { setTimeout(flushAutoRender, 700); });
-  });
+    if (id !== "autoLanes") el.addEventListener("change", queueAutoSave);
+    el.addEventListener("focusout", () => setTimeout(flushAutoRender, 700));
+  }
 }
 
-/* ---- 接入左侧模式切换：注册「自动化」模式 + 进出时启停轮询 ---- */
-(function registerAutomationMode() {
-  if (typeof LEFT_MODES !== "undefined" && !LEFT_MODES.some(function (m) { return m.id === "automation"; })) {
-    LEFT_MODES.push({
-      id: "automation",
-      name: "自动化",
-      desc: "创作和发布时间分开设置，按库存自动执行",
-    });
-  }
-  const baseApply = applyLeftMode;
-  applyLeftMode = function (id) {
-    baseApply(id);
-    if (typeof document !== "undefined" && document.body && document.body.classList) {
-      document.body.classList.toggle("auto-mode", id === "automation");
-    }
-    if (id === "automation") startAutoPoll(); else stopAutoPoll();
-  };
-  initAutomationPanel();
-  if (typeof renderLeftMode === "function") {
-    renderLeftMode();
-  }
-})();
+initAutomationPanel();

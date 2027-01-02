@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
-from webui import drafts
+from workflows.creator import drafts
 
 
 def _rows():
@@ -24,8 +24,8 @@ def _rows():
 
 class DraftsDataLayerTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="aq_drafts_t_"))
-        drafts._DATA_DIR = self.tmp
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch("workflows.creator._snapshot.data_dir", return_value=self.tmp))
 
     def _seed(self, name, rows):
         (self.tmp / name).write_text(json.dumps(rows), encoding="utf-8")

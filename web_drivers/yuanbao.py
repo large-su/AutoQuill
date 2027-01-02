@@ -1,5 +1,5 @@
-from config import WEB_DRIVERS
-from web_drivers.text_chat import ConfiguredTextChatDriver, generic_logged_in, generic_login
+from web_drivers.account_status import account_entrypoints
+from web_drivers.text_chat import ConfiguredTextChatDriver
 
 
 class YuanbaoDriver(ConfiguredTextChatDriver):
@@ -22,6 +22,4 @@ class YuanbaoDriver(ConfiguredTextChatDriver):
         return self._visible(self.send_selectors)
 
 
-def web_llm_logged_in(use_shared_browser=False):
-    return generic_logged_in("Yuanbao", WEB_DRIVERS["Yuanbao"], use_shared_browser=use_shared_browser)
-def login_web_flow(timeout=300): return generic_login("Yuanbao", timeout)
+web_llm_logged_in, login_web_flow = account_entrypoints(YuanbaoDriver.provider_name)

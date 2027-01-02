@@ -178,7 +178,7 @@ class BusyIsNotLoggedOutTest(unittest.TestCase):
         from automation import executor
         bp.acquire_profile(0, purpose="login-guide")
         try:
-            with mock.patch("webui.browser_tasks.browser_busy", lambda: []):
+            with mock.patch("workflows.browser_tasks.browser_busy", lambda: []):
                 with self.assertRaises(executor.BrowserBusy):
                     executor._full_chain({"type": "full_chain", "params": {}})
         finally:

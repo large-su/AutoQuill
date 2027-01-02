@@ -1,41 +1,24 @@
-# ============================================================
-# core/recent_names.py — 跨篇人名防撞（纯本地，零网络、零模型调用）
-#
-# 从本账号近期已生成的稿件里提取高置信虚构人名，供下一次生成 prompt
-# 追加「近期已用过的名字，本篇尽量换新」提示，避免主页连篇撞名。
-# 只做保守的本地启发式：宁少提，不把普通词/称谓提成名字。
-# ============================================================
+"""从本地近期稿件提取高置信人名，为写作提示提供避重复名单。"""
 
 from __future__ import annotations
 
 import re
 from collections import Counter
 from pathlib import Path
+from stat import S_ISREG
 
 from core import paths
 
 
-# 常见中文单字姓氏（剔除高频虚词/代词/动词陷阱字，如 那/干/都/和/于/向/后/全/经/解/通/步/云/水/山/车 等）
+# 只匹配单字姓，已排除大量兼作动词、介词或常用名词的字。
 _SURNAMES = (
     "赵钱孙李周吴郑王冯陈卫蒋沈韩杨朱秦许何吕施张孔曹严华金魏陶姜"
-    "戚谢邹喻柏窦章苏潘葛范彭鲁韦马方俞任袁柳史唐费"
-    "廉薛雷贺倪汤殷罗毕郝安傅齐康伍余顾孟黄"
-    "穆萧尹姚邵湛汪祁狄戴宋庞熊纪舒屈项祝董梁杜阮"
-    "蓝闵季贾路娄江郭梅盛林钟徐邱骆高夏蔡田樊胡凌霍虞"
-    "柯卢莫裘干邓郁洪左石崔吉龚程邢裴陆"
-    "翁荀惠甄曲芮储靳段巫焦巴侯秋伊"
-    "宁仇厉刘詹叶黎薄宿白怀索卓屠蒙池乔"
-    "胥苍闻翟谭贡姬申冉雍桑桂牛扈燕冀浦尚温"
-    "庄晏柴阎慕连艾向楚霍厉祁季薄"
+    "戚谢邹喻柏窦章苏潘葛范彭鲁韦马方俞任袁柳史唐费廉薛雷贺倪汤殷"
+    "罗毕郝安傅齐康伍余顾孟黄穆萧尹姚邵汪祁狄戴宋庞熊纪舒董梁杜阮"
+    "闵贾娄江郭梅盛林钟徐邱骆高夏蔡田樊胡凌霍虞柯卢裘邓郁崔吉龚程"
+    "邢裴陆靳侯宁厉刘詹叶黎薄白乔谭申燕浦温庄晏慕楚"
 )
-# 移除仍可能造成误伤的高频单字动词/介词（干/向/连/尚/闻/路/江/白/高/金/黄等保留真实大姓，仅去除 干/向/连/尚/闻/路/马/牛/水/山 等超高歧义词头）
-_SURNAMES = "".join(
-    ch for ch in dict.fromkeys(_SURNAMES)
-    if ch not in frozenset("干向连尚闻路牛巴曲段焦湛屈祝项蓝季麻莫洪左石翁荀惠甄芮储巫秋伊仇宿怀索卓屠蒙池胥苍翟贡姬冉雍桑桂扈冀艾柴阎")
-)
-_SURNAME_SET = frozenset(_SURNAMES)
-_SURNAME_RE = re.compile("[" + "".join(sorted(_SURNAME_SET)) + "]")
-_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_SURNAME_RE = re.compile("[" + _SURNAMES + "]")
 
 # 人名中几乎不会出现的虚词/助词/量词/时间陷阱字（首字为姓氏，只检查后续字）
 _BAD_NAME_CHARS = frozenset(
@@ -49,48 +32,23 @@ _TRAILING_NOISE_CHARS = frozenset(
     "说道问答笑哭笑看听想望盯瞧瞥走跑跳来去回站坐躺起转点摇叹愣沉默喊叫骂念读低轻忙把被"
     "眼手脸心身嘴头脚肩背")
 
-# 明确不是人名的普通词、称谓、时间/地点/官职词（含需求清单里的全部示例）
+# 以匹配范围内的姓氏开头的普通词。三字候选也要核对前两个字。
 _NON_NAME_WORDS = frozenset({
-    # —— 需求明确列出的排除词 ——
-    "我们", "你们", "他们", "她们", "它们", "咱们", "自己", "什么", "时候",
-    "姑娘", "小姐", "夫人", "公子", "先生", "医生", "老师", "老板", "父母",
-    "父亲", "母亲", "哥哥", "姐姐", "弟弟", "妹妹", "婆婆", "老公", "老婆",
-    "男主", "女主", "大家", "别人", "今天", "明天", "昨天", "如今", "现在",
-    "然后", "可是", "但是", "因为", "所以", "如果", "虽然", "或者", "怎么",
-    "为什么", "知道", "觉得", "看见", "听到", "说道", "问道", "笑道", "看着",
-    "起身", "转身", "点头", "摇头", "沉默",
-    # —— 姓氏开头的高频普通词 ——
-    "明白", "明显", "明亮", "明明", "明月", "明日", "周岁", "周围", "周末",
-    "周年", "周期", "周边", "周身", "周旋", "张开", "张望", "张罗", "马上",
-    "马车", "马路", "白天", "白色", "白白", "白发", "石头", "石桥", "石灰",
-    "叶子", "叶片", "文字", "文章", "文明", "文书", "文人", "关于", "关系",
-    "关注", "关心", "关键", "关上", "关门", "向来", "向前", "向后", "向往",
-    "后来", "后面", "后悔", "后代", "古人", "古代", "古老", "容易", "容器",
-    "安静", "安全", "安排", "安慰", "安心", "康复", "健康", "快乐", "乐于",
-    "乐园", "和平", "和气", "和好", "平静", "平常", "平时", "平凡", "平分",
-    "黄色", "黄昏", "黄金", "高兴", "高声", "高大", "高级", "高处", "高山",
-    "林中", "林子", "林间", "林场", "江边", "江水", "江南", "江面", "河边",
-    "河南", "河北", "河东", "山脚", "山顶", "山谷", "山间", "水边", "水声",
-    "水汽", "水杯", "车门", "车灯", "车窗", "房租", "房间", "房门", "房东",
-    "严肃", "严厉", "严重", "严密", "白雾", "白光", "白云", "蓝天", "蓝色",
-    "雷声", "雷雨", "雪白", "雪花", "头发", "头上", "头皮", "肩膀", "身边",
-    "身上", "身后", "身前", "眼中", "眼睛", "眼里", "眼泪", "嘴角", "嘴上",
-    "脸上", "脸色", "心里", "心中", "心情", "心底", "名声", "名字", "名片",
-    "命运", "命中", "许多", "许可", "许诺", "何必", "何况", "何时", "何处",
-    "何事", "李子", "西瓜", "东西", "东风", "东方", "东南", "东北", "王府",
-    "王宫", "王子", "王牌", "王位", "王国", "王朝", "王国", "谢意", "谢谢",
-    "毛病", "毛毯", "白色", "白纸", "白饭", "白酒", "白水", "黄金", "黄了",
-    "金光", "金色", "金钱", "金额", "石头", "石桌", "石子", "余下", "余地",
-    "余光", "余光", "方可", "方案", "方法", "方向", "方式", "方便", "方面",
-    "高处", "高手", "高兴", "高烧", "高温", "高速", "高跟", "夏装", "夏天",
-    "秋季", "秋天", "春风", "春天", "春秋", "阳光", "阳台", "阴天", "阴间",
-    "钟声", "钟表", "铃声", "雷同", "雾气", "雾水", "林外", "齐国", "楚国",
-    "燕国", "秦国", "韩国", "赵国", "魏国", "吴国", "越国", "宋国", "唐朝",
-    "汉代", "苏醒", "苏州", "苏打", "茅台", "茅台", "常常", "常年", "常事",
-    "常常", "黄泉", "黑板", "黑暗", "黑色", "黑夜", "阶段", "段落", "措施",
-    "故事", "故意", "故乡", "顾及", "顾客", "顾不", "白领", "白金", "白银",
-    "明说", "胡说", "胡闹", "胡来", "胡扯", "陈述", "陈旧", "陈列", "陈设",
-    "王法", "王道", "白色", "银白", "金黄", "黄土", "高原", "高手", "高个",
+    "周岁", "周围", "周末", "周年", "周期", "周边", "周身", "周旋", "张开",
+    "张望", "张罗", "马上", "马车", "马路", "白天", "白色", "白白", "白发",
+    "叶子", "叶片", "安静", "安全", "安排", "安慰", "安心", "康复", "黄色",
+    "黄昏", "黄金", "高兴", "高声", "高大", "高级", "高处", "高山", "林中",
+    "林子", "林间", "林场", "江边", "江水", "江南", "江面", "严肃", "严厉",
+    "严重", "严密", "白雾", "白光", "白云", "雷声", "雷雨", "许多", "许可",
+    "许诺", "何必", "何况", "何时", "何处", "何事", "李子", "王府", "王宫",
+    "王子", "王牌", "王位", "王国", "王朝", "谢意", "谢谢", "白纸", "白饭",
+    "白酒", "白水", "黄了", "金光", "金色", "金钱", "金额", "余下", "余地",
+    "余光", "方可", "方案", "方法", "方向", "方式", "方便", "方面", "高手",
+    "高烧", "高温", "高速", "高跟", "夏装", "夏天", "钟声", "钟表", "雷同",
+    "林外", "齐国", "楚国", "燕国", "秦国", "韩国", "赵国", "魏国", "吴国",
+    "宋国", "唐朝", "苏醒", "苏州", "苏打", "黄泉", "顾及", "顾客", "顾不",
+    "白领", "白金", "白银", "胡说", "胡闹", "胡来", "胡扯", "陈述", "陈旧",
+    "陈列", "陈设", "王法", "王道", "金黄", "黄土", "高原", "高个",
 })
 
 # 人名前一个字若是汉字，通常出现在动词/介词/助词之后（避免「行李」里
@@ -134,128 +92,91 @@ def _is_cjk(ch):
     return bool(ch) and "\u4e00" <= ch <= "\u9fff"
 
 
-def _candidate_ok(token):
-    """筛掉普通词、称谓词和明显不是人名的候选。"""
-    if len(token) not in (2, 3) or token[0] not in _SURNAME_SET:
-        return False
-    if not all(_is_cjk(ch) for ch in token):
-        return False
-    if any(ch in _BAD_NAME_CHARS for ch in token[1:]):
-        return False
-    if len(token) == 3 and token[-1] in _TRAILING_NOISE_CHARS:
-        return False
-    if token in _NON_NAME_WORDS or token[:2] in _NON_NAME_WORDS:
-        return False
-    if token.endswith(_NON_NAME_SUFFIXES):
-        return False
-    return True
-
-
-def _in_name_context(text, start, end):
-    """候选出现的位置是否像人名：对话前、动作主语/宾语或称谓位置。"""
-    after = text[end] if end < len(text) else ""
-    if not after or not _is_cjk(after):
-        return True
-    return after in _NAME_FOLLOWERS
+def _candidates(text):
+    """至少一次有合适的前置语境才纳入统计。"""
+    for match in _SURNAME_RE.finditer(text):
+        start = match.start()
+        if start and _is_cjk(text[start - 1]) and text[start - 1] not in _NAME_BEFORE_CHARS:
+            continue
+        for width in (2, 3):
+            token = text[start:start + width]
+            if len(token) < width or any(not _is_cjk(c) or c in _BAD_NAME_CHARS for c in token[1:]):
+                break
+            if token in _NON_NAME_WORDS or (width == 3 and token[-1] in _TRAILING_NOISE_CHARS):
+                break
+            if not token.endswith(_NON_NAME_SUFFIXES):
+                yield token
 
 
 def _extract_name_counts(text):
-    """返回 {人名: 出现次数}，只保留高置信人名。"""
-    if not isinstance(text, str) or not text.strip():
+    """两遍扫描。候选入选后统计全文的不重叠命中，包括第一次符合语境之前的。"""
+    if not isinstance(text, str) or not text:
         return {}
-    candidates = set()
+    candidates = set(_candidates(text))
+    if not candidates:
+        return {}
+    counts, strong, organizations = Counter(), Counter(), Counter()
+    last_end = {}
     for match in _SURNAME_RE.finditer(text):
         start = match.start()
-        if (start > 0 and _is_cjk(text[start - 1])
-                and text[start - 1] not in _NAME_BEFORE_CHARS):
-            continue
-        for length in (2, 3):
-            token = text[start:start + length]
-            if len(token) == length and _candidate_ok(token):
-                candidates.add(token)
-    counts = {}
-    for token in candidates:
-        occurrences = list(re.finditer(re.escape(token), text))
-        if len(occurrences) < 2:
-            continue
-        # 若多数出现位置紧接机构/地名后缀（如「云创科技」），不视为人名
-        org_hits = sum(
-            1 for item in occurrences
-            if any(text[item.end():item.end() + len(w)] == w
-                   for w in _ORG_FOLLOW_WORDS)
-        )
-        if org_hits * 2 >= len(occurrences):
-            continue
-        strong = sum(
-            1 for item in occurrences
-            if _in_name_context(text, item.start(), item.end())
-        )
-        if strong < 2:
-            continue
-        counts[token] = len(occurrences)
-    # 若 2 字候选是同篇某个 3 字人名的前缀且大多数出现都落在该 3 字人名内，
-    # 剔除截断的 2 字残片（例如同时存在「陆明舟」和「陆明」时只保留「陆明舟」）。
-    three_char_names = [n for n in counts if len(n) == 3]
-    for short_name in list(counts):
-        if len(short_name) != 2:
-            continue
-        super_sum = sum(counts[long_name] for long_name in three_char_names
-                        if long_name.startswith(short_name))
-        if super_sum and super_sum >= counts[short_name] * 0.7:
-            counts.pop(short_name, None)
-    return counts
+        for end in (start + 2, start + 3):
+            if end > len(text):
+                break
+            token = text[start:end]
+            if token not in candidates or start < last_end.get(token, 0):
+                continue
+            last_end[token] = end
+            counts[token] += 1
+            if text.startswith(_ORG_FOLLOW_WORDS, end):
+                organizations[token] += 1
+            if end == len(text) or not _is_cjk(text[end]) or text[end] in _NAME_FOLLOWERS:
+                strong[token] += 1
+
+    people = {name: n for name, n in counts.items()
+              if strong[name] >= 2 and organizations[name] * 2 < n}
+    # 例如「陆明」的七成以上出现都在「陆明舟」等三字名中，则剔除截断的前缀。
+    prefixes = Counter()
+    for name, n in people.items():
+        if len(name) == 3:
+            prefixes[name[:2]] += n
+    return {name: n for name, n in people.items() if prefixes[name] < n * 0.7}
 
 
 def extract_character_names(text):
-    """从单篇中文故事提取高置信虚构人名（出现 >=2 次且位于人名语境）。
-
-    返回按频次降序（同频按首次出现位置）排列的字符串列表；无则返回 []。
-    """
+    """按频次降序。同频沿用首次出现顺序，位置相同时短名在先。"""
     counts = _extract_name_counts(text)
-    if not counts:
-        return []
-    return sorted(counts, key=lambda name: (-counts[name], text.find(name), name))
+    return sorted(counts, key=counts.get, reverse=True)
 
 
 def recent_character_names(output_dir=None, max_files=12, limit=8):
-    """读取最近稿件的核心人名，按出现篇数、总频次、时间新近度排序。
-
-    output_dir 为 None 时读取 ``core.paths.data("output")`` 下最近的
-    ``story_*.md``；目录不存在或读取异常静默返回 ``[]``。纯本地零调用。
-    """
+    """取最近稿件的核心人名，依次按出现篇数、总频次、时间新近度排序。"""
     try:
-        max_files = int(max_files)
-        limit = int(limit)
-    except (TypeError, ValueError):
-        return []
-    if max_files <= 0 or limit <= 0:
-        return []
-    try:
-        if output_dir is None:
-            output_dir = paths.data("output")
-        base = Path(output_dir)
-        files = [p for p in base.glob("story_*.md") if p.is_file()]
-        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        files = files[:max_files]
-    except Exception:
+        max_files, limit = int(max_files), int(limit)
+        if max_files <= 0 or limit <= 0:
+            return []
+        base = Path(paths.data("output") if output_dir is None else output_dir)
+        files = []
+        for path in base.glob("story_*.md"):
+            try:
+                info = path.stat()
+            except OSError:  # 枚举后另一任务移走了这一个文件
+                continue
+            if S_ISREG(info.st_mode):
+                files.append((info.st_mtime, path))
+        files.sort(key=lambda pair: pair[0], reverse=True)
+    except (TypeError, ValueError, OverflowError, OSError):
         return []
 
-    file_counts = Counter()
-    total_freq = Counter()
-    first_seen = {}
-    for index, path in enumerate(files):
+    file_counts, total_freq, first_seen = Counter(), Counter(), {}
+    for index, (_, path) in enumerate(files[:max_files]):
         try:
             text = path.read_text(encoding="utf-8", errors="ignore")
-        except Exception:
+        except OSError:
             continue
-        counts = _extract_name_counts(text)
-        for name, count in counts.items():
+        for name, count in _extract_name_counts(text).items():
             file_counts[name] += 1
             total_freq[name] += count
             first_seen.setdefault(name, index)
-    ranked = sorted(
-        file_counts,
-        key=lambda name: (-file_counts[name], -total_freq[name],
-                          first_seen[name], name),
-    )
-    return ranked[:limit]
+    return sorted(file_counts, key=lambda name: (
+        -file_counts[name], -total_freq[name], first_seen[name], name,
+    ))[:limit]

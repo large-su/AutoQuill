@@ -5,8 +5,8 @@
 #   - 本包只做「什么时候做什么、做多少、做完记账」——纯编排与状态，
 #     不认识知乎，也不直接操作 DOM；
 #   - 具体动作仍归 applications/zhihu_story/（DOM 能力）与 workflows/（全链路）；
-#   - 执行统一交给 webui.run_manager.TaskRunner，浏览器互斥沿用
-#     webui.browser_tasks.browser_busy()（手动操作优先，自动化排队）。
+#   - 执行统一交给 workflows.runner.TaskRunner，浏览器互斥沿用
+#     workflows.browser_tasks.browser_busy()（手动操作优先，自动化排队）。
 #
 # 模块划分：
 #   model.py      任务类型契约 + 计划默认值 + 校验/归一

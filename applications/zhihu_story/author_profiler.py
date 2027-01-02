@@ -1,25 +1,7 @@
-# ============================================================
-# applications/zhihu_story/author_profiler.py — 作者写作技能提炼
-#
-# 从已采集的作者故事文本中提炼"写作技能签名"，存为
-# data/authors/{作者名}.json，供生成链路注入（--author 模式）。
-#
-# 两步走：
-#   1. 确定性文本统计（纯文本计算，无需 LLM）
-#   2. LLM 剖析（统计信号 + 故事片段 → 结构化技能签名）
-#
-# 对外接口：
-#   profile_author(author)      → 完整流程，产出并保存技能签名
-#   load_author_profile(author) → 读取已保存签名（生成链路用）
-#   load_author_stories(...)    → 从采集库读取某作者的故事
-#   compute_text_stats(...)     → 确定性文本统计（可单测）
-#
-# 架构位置：Layer 5 (Applications) — 作者维度技能库
-# ============================================================
+"""按原文计算文风特征，提炼并加载个人或跨作者签名。"""
 
 import argparse
 import datetime
-import json
 import logging
 import math
 import os
@@ -29,8 +11,9 @@ import time
 
 log = logging.getLogger(__name__)
 
-from core.paths import data as _data_path, sanitize_filename
-from core.story_text import extract_json_block, strip_json_fences
+from core.atomic_file import atomic_write_json, read_json_dict
+from core.paths import data as _data_path, program, sanitize_filename
+from core.story_text import extract_json_block
 from applications.zhihu_story.collector import iter_collected_stories
 
 AUTHORS_DIR = _data_path("data", "authors")
@@ -61,7 +44,7 @@ _RECENCY_FLOOR = 0.3
 
 def parse_publish_date(footer):
     """从 footer 解析发表日期，无法解析返回 None。"""
-    pt = (footer or {}).get("publish_time") or ""
+    pt = str((footer or {}).get("publish_time") or "")
     m = _PUBLISH_TIME_RE.search(pt)
     if not m:
         return None
@@ -71,6 +54,11 @@ def parse_publish_date(footer):
         return None
 
 
+def _likes(footer):
+    count = footer.get("likes")
+    return count if isinstance(count, (int, float)) and count >= 0 else 0
+
+
 def story_weight(footer, today=None):
     """经验权重 = 点赞对数 × 发表新鲜度（高质量经验优先）。
 
@@ -78,10 +66,7 @@ def story_weight(footer, today=None):
     - 新鲜度：近 FRESH_DAYS 天内发表权重满值，之后线性衰减
     - 无发表时间按中等新鲜度（0.6）计，无点赞按 0
     """
-    likes = (footer or {}).get("likes")
-    if not isinstance(likes, (int, float)) or likes < 0:
-        likes = 0
-    w_likes = math.log1p(likes)
+    w_likes = math.log1p(_likes(footer or {}))
     if w_likes <= 0:
         return 0.0
     today = today or datetime.date.today()
@@ -99,52 +84,39 @@ def story_weight(footer, today=None):
     return round(w_likes * w_recency, 3)
 
 
-def load_author_stories(author, min_likes=0, source=None):
-    """从采集库读取某作者的故事，按经验权重降序。
+GENERAL_PROFILE_FILE = "_general.json"
 
-    参数：
-        author:    作者名（精确匹配 record.author）
-        min_likes: 只保留赞同数 >= 此值的故事（无互动数据的视为 0）
-        source:    采集库 JSONL 路径（默认 data/collected_stories.jsonl）
 
-    返回：
-        [{title, answer, footer, chars, weight, publish_date}]，
-        无正文或过短记录被剔除；weight 为点赞×新鲜度的经验权重。
-    """
-    source = source or STORY_LIB
-    if not os.path.exists(source):
-        log.warning("author_profiler: 采集库不存在：%s", source)
-        return []
-
+def _samples(source, min_likes, authors, *, include_author):
     stories = []
-    for rec in iter_collected_stories(source):
-        if rec.get("author") != author:
+    for record in iter_collected_stories(source or STORY_LIB):
+        author = str(record.get("author") or "")
+        if authors is not None and author not in authors:
             continue
-        answer = (rec.get("answer") or "").strip()
-        if len(answer) < 100:
+        answer = record.get("answer")
+        if not isinstance(answer, str) or len(answer.strip()) < 100:
             continue
-        footer = rec.get("footer") or {}
-        likes = footer.get("likes")
-        if not isinstance(likes, (int, float)) or likes < 0:
-            likes = 0
-        if likes < min_likes:
+        answer = answer.strip()
+        footer = record.get("footer")
+        if not isinstance(footer, dict):
+            footer = {}
+        if _likes(footer) < min_likes:
             continue
-        stories.append({
-            "title": (rec.get("title") or "").strip(),
-            "answer": answer,
-            "footer": footer,
-            "chars": len(answer),
-            "weight": story_weight(footer),
-            "publish_date": parse_publish_date(footer),
-        })
-
-    stories.sort(key=lambda s: s["weight"], reverse=True)
-    return stories
+        item = dict(title=str(record.get("title") or "").strip(), answer=answer, footer=footer,
+                    chars=len(answer), weight=story_weight(footer), publish_date=parse_publish_date(footer))
+        if include_author:
+            item["author"] = author
+        stories.append(item)
+    return sorted(stories, key=lambda story: story["weight"], reverse=True)
 
 
-# ============================================================
-# 2. 确定性文本统计
-# ============================================================
+def load_author_stories(author, min_likes=0, source=None):
+    return _samples(source, min_likes, (author,), include_author=False)
+
+
+def load_general_stories(min_likes=0, source=None, authors=None):
+    return _samples(source, min_likes, authors, include_author=True)
+
 
 _SENT_SPLIT = re.compile(r"[。！？…]+")
 
@@ -237,6 +209,23 @@ def _has_cliffhanger(text):
     return any(m in text[-40:] for m in _CLIFFHANGER_MARKERS)
 
 
+def _sample_stats(s, ss):
+    pub = s.get("publish_date")
+    return {
+        "title": s.get("title", "未命名"),
+        "likes": (s.get("footer") or {}).get("likes") or 0,
+        "chars": s["chars"],
+        "weight": s.get("weight") or 0,
+        "publish_date": pub.strftime("%Y-%m-%d") if pub else None,
+        "short_sentence_ratio": round(
+            sum(1 for x in ss if len(x) <= 20) / len(ss), 2) if ss else 0,
+        "dialogue_ratio": round(
+            sum(1 for x in ss if _has_dialogue(x)) / len(ss), 2) if ss else 0,
+        "numbered_sections": _count_numbered_sections(s["answer"]),
+        "has_cliffhanger": _has_cliffhanger(s["answer"]),
+    }
+
+
 def compute_text_stats(stories):
     """计算故事集合的确定性文本特征（全文计算，不截断）。
 
@@ -257,9 +246,12 @@ def compute_text_stats(stories):
     metaphor_total = 0
     tag_total = {}
 
+    per_story = []
     for s in stories:
         text = s["answer"]
-        sentences += [seg for seg in _SENT_SPLIT.split(text) if seg.strip()]
+        ss = [seg for seg in _SENT_SPLIT.split(text) if seg.strip()]
+        sentences.extend(ss)
+        per_story.append(_sample_stats(s, ss))
         exclamations += text.count("！")
         questions += text.count("？")
         first_person += text.count("我")
@@ -270,26 +262,10 @@ def compute_text_stats(stories):
         for tag, n in _count_dialogue_tags(text).items():
             tag_total[tag] = tag_total.get(tag, 0) + n
 
-    per_1000 = lambda n: round(n * 1000.0 / total_chars, 1)
+    def per_1000(n):
+        return round(n * 1000.0 / total_chars, 1) if total_chars else 0
 
     sentence_lens = sorted(len(s) for s in sentences)
-    per_story = []
-    for s in stories:
-        ss = [seg for seg in _SENT_SPLIT.split(s["answer"]) if seg.strip()]
-        pub = s.get("publish_date")
-        per_story.append({
-            "title": s.get("title", "未命名"),
-            "likes": (s.get("footer") or {}).get("likes") or 0,
-            "chars": s["chars"],
-            "weight": s.get("weight") or 0,
-            "publish_date": pub.strftime("%Y-%m-%d") if pub else None,
-            "short_sentence_ratio": round(
-                sum(1 for x in ss if len(x) <= 20) / len(ss), 2) if ss else 0,
-            "dialogue_ratio": round(
-                sum(1 for x in ss if _has_dialogue(x)) / len(ss), 2) if ss else 0,
-            "numbered_sections": _count_numbered_sections(s["answer"]),
-            "has_cliffhanger": _has_cliffhanger(s["answer"]),
-        })
     with_sections = [p for p in per_story if p["numbered_sections"] > 0]
     with_hook = [p for p in per_story if p["has_cliffhanger"]]
 
@@ -564,242 +540,80 @@ def _report(progress, text, pct=None):
 
 
 def profile_author(author, min_likes=0, out_dir=None, progress=None):
-    """完整流程：读故事 → 统计 → LLM 剖析 → 保存 → 返回 profile。
-
-    参数：
-        progress: 可选回调 progress(text, pct)；pct=None 表示不确定
-        进度（剖析中，无法给出完成百分比）。
-
-    返回：
-        dict（含 text_stats / signature / source_stories）
-        故事不足或剖析失败时返回 None
-    """
-    from applications.zhihu_story.prompts import AUTHOR_PROFILE_PROMPT
-
     _report(progress, f"读取作者「{author}」的采集样本…")
     stories = load_author_stories(author, min_likes=min_likes)
-    if len(stories) < 2:
-        log.warning("author_profiler: 作者「%s」可用故事不足（%d 篇），"
-                    "至少需要 2 篇", author, len(stories))
-        return None
-    # 聚焦代表作：只取权重最高的前 N 篇，避免 prompt 过大导致 LLM
-    # 输出残缺 JSON、解析失败（历史 bug：35 篇 → 108KB prompt，两连败）。
-    if len(stories) > MAX_PROFILE_STORIES:
-        stories = stories[:MAX_PROFILE_STORIES]
-
-    _report(progress, f"已读取 {len(stories)} 篇样本，正在做文本统计…", 15)
-    stats = compute_text_stats(stories)
-    prompt = AUTHOR_PROFILE_PROMPT.format(
-        author=author,
-        text_stats=_format_stats_for_prompt(stats),
-        consistency=_format_consistency_for_prompt(stats),
-        stories=_format_stories_for_prompt(stories),
-    )
-
-    log.info("author_profiler: 剖析「%s」（%d 篇，共 %d 字）...",
-             author, len(stories), stats["total_chars"])
-    start = time.time()
-    _report(progress, "大模型剖析中（分析文风与技法，通常 1-3 分钟）…")
-    signature = _call_profile_llm(prompt)
-    if not signature:
-        log.error("author_profiler: 剖析失败（LLM 未返回有效 JSON）")
-        return None
-    log.info("author_profiler: 剖析完成（%.1fs）", time.time() - start)
-
-    profile = {
-        "author": author,
-        "profiled_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "source_stories": [
-            {"title": s["title"], "likes": s["footer"].get("likes"),
-             "chars": s["chars"]}
-            for s in stories
-        ],
-        "text_stats": stats,
-        "signature": signature,
-    }
-
-    _report(progress, "剖析完成，正在保存签名…", 95)
-    path = save_profile(profile, out_dir=out_dir)
-    _report(progress, f"签名已保存 → {os.path.basename(path)}", 100)
-    log.info("author_profiler: 技能签名已保存 → %s", path)
-    return profile
+    return _profile(stories[:MAX_PROFILE_STORIES], author, out_dir, progress, general=False)
 
 
-# ============================================================
-# 3b. 通用写作风格（顶层，跨作者）
-# ============================================================
-
-GENERAL_PROFILE_FILE = "_general.json"
-
-
-def load_general_stories(min_likes=0, source=None, authors=None):
-    """读取采集库全部作者的精华故事（用于提炼通用写作风格）。
-
-    min_likes 过滤低质样本（无互动数据的视为 0）；authors 为 None 时
-    跨全部作者，否则仅限列出的作者。返回 [{author, title, answer,
-    footer, chars, weight, publish_date}]，按经验权重降序。
-    """
-    source = source or STORY_LIB
-    if not os.path.exists(source):
-        log.warning("author_profiler: 采集库不存在：%s", source)
-        return []
-
-    stories = []
-    for rec in iter_collected_stories(source):
-        author = rec.get("author") or ""
-        if authors is not None and author not in authors:
-            continue
-        answer = (rec.get("answer") or "").strip()
-        if len(answer) < 100:
-            continue
-        footer = rec.get("footer") or {}
-        likes = footer.get("likes")
-        if not isinstance(likes, (int, float)) or likes < 0:
-            likes = 0
-        if likes < min_likes:
-            continue
-        stories.append({
-            "author": author,
-            "title": (rec.get("title") or "").strip(),
-            "answer": answer,
-            "footer": footer,
-            "chars": len(answer),
-            "weight": story_weight(footer),
-            "publish_date": parse_publish_date(footer),
-        })
-
-    stories.sort(key=lambda s: s["weight"], reverse=True)
-    return stories
-
-
-def profile_general(min_likes=0, out_dir=None, authors=None, max_stories=30,
-                    progress=None):
-    """提炼【通用写作风格签名】（顶层）：跨作者的精华作品共同技法。
-
-    与 profile_author 的差异：样本来自多位作者，提炼的是知乎高赞
-    故事的通用写作规律（开局/节奏/对话/收尾的行业级共性），供
-    生成链路在注入作者专用签名之前先注入。
-
-    返回 dict（author="通用"）或 None。
-    """
-    from applications.zhihu_story.prompts import GENERAL_PROFILE_PROMPT
-
+def profile_general(min_likes=0, out_dir=None, authors=None, max_stories=30, progress=None):
     _report(progress, "读取采集库样本（跨全部作者）…")
-    stories = load_general_stories(
-        min_likes=min_likes, source=None, authors=authors)
-    stories = stories[:max_stories] if max_stories else stories
-    if len(stories) < 3:
-        log.warning("author_profiler: 通用风格样本不足（%d 篇，"
-                    "至少 3 篇），跳过", len(stories))
+    stories = load_general_stories(min_likes=min_likes, source=None, authors=authors)
+    if max_stories:
+        stories = stories[:max_stories]
+    return _profile(stories, "通用", out_dir, progress, general=True)
+
+
+def _profile(stories, author, out_dir, progress, *, general):
+    from applications.zhihu_story.prompts import AUTHOR_PROFILE_PROMPT, GENERAL_PROFILE_PROMPT
+
+    minimum = 3 if general else 2
+    if len(stories) < minimum:
+        log.warning("作者「%s」可用故事 %d 篇，至少需要 %d 篇", author, len(stories), minimum)
         return None
-
     _report(progress, f"已读取 {len(stories)} 篇样本，正在做文本统计…", 15)
-    # 通用统计需要 author 字段参与，compute_text_stats 不关心作者名
     stats = compute_text_stats(stories)
-    prompt = GENERAL_PROFILE_PROMPT.format(
-        authors="、".join(sorted({s["author"] for s in stories})),
-        text_stats=_format_stats_for_prompt(stats),
-        consistency=_format_consistency_for_prompt(stats),
-        stories=_format_stories_for_prompt(stories),
-    )
-
-    log.info("author_profiler: 提炼通用写作风格（%d 位作者，%d 篇，"
-             "共 %d 字）...", len({s["author"] for s in stories}),
-             len(stories), stats["total_chars"])
-    start = time.time()
-    _report(progress, "大模型剖析中（分析高赞故事共性，通常 1-3 分钟）…")
+    template = GENERAL_PROFILE_PROMPT if general else AUTHOR_PROFILE_PROMPT
+    authors = "、".join(sorted({s["author"] for s in stories})) if general else author
+    prompt = template.format(author=author, authors=authors, text_stats=_format_stats_for_prompt(stats),
+                             consistency=_format_consistency_for_prompt(stats),
+                             stories=_format_stories_for_prompt(stories))
+    log.info("剖析「%s」的写作风格（%d 篇，共 %d 字）", author, len(stories), stats["total_chars"])
+    subject = "高赞故事共性" if general else "文风与技法"
+    _report(progress, f"大模型剖析中（分析{subject}，通常 1-3 分钟）…")
     signature = _call_profile_llm(prompt)
     if not signature:
-        log.error("author_profiler: 通用风格剖析失败（LLM 未返回有效 JSON）")
+        log.error("文风剖析失败，模型未返回有效 JSON")
         return None
-    log.info("author_profiler: 通用风格提炼完成（%.1fs）", time.time() - start)
-
-    profile = {
-        "author": "通用",
-        "profiled_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "source_stories": [
-            {"author": s["author"], "title": s["title"],
-             "likes": s["footer"].get("likes"), "chars": s["chars"]}
-            for s in stories
-        ],
-        "text_stats": stats,
-        "signature": signature,
-    }
-
+    sources = []
+    for story in stories:
+        row = {"author": story["author"]} if general else {}
+        row.update(title=story["title"], likes=story["footer"].get("likes"), chars=story["chars"])
+        sources.append(row)
+    profile = dict(author=author, profiled_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+                   source_stories=sources, text_stats=stats, signature=signature)
     _report(progress, "剖析完成，正在保存签名…", 95)
-    path = save_profile(profile, out_dir=out_dir, filename=GENERAL_PROFILE_FILE)
-    _report(progress, "签名已保存", 100)
-    log.info("author_profiler: 通用技能签名已保存 → %s", path)
+    filename = GENERAL_PROFILE_FILE if general else None
+    path = save_profile(profile, out_dir=out_dir, filename=filename)
+    _report(progress, "签名已保存" if general else f"签名已保存 → {os.path.basename(path)}", 100)
+    log.info("技能签名已保存 → %s", path)
     return profile
 
 
 def load_general_profile(out_dir=None):
-    """读取通用写作风格签名；本地未提炼时回退内置通用规则。
-
-    优先读 data/authors/_general.json（提炼产物）；不存在或解析失败
-    时回退 config/builtin_general_profile.json（随安装包分发，保证
-    新环境开箱即有可用的通用文风）。仍失败返回 None。
-    """
-    profile = load_author_profile(
-        GENERAL_PROFILE_FILE.rstrip(".json"), out_dir=out_dir,
-        filename=GENERAL_PROFILE_FILE)
+    """本地通用签名优先，缺失或损坏时读内置规则。"""
+    profile = load_author_profile("通用", out_dir=out_dir, filename=GENERAL_PROFILE_FILE)
     if profile:
         return profile
-    try:
-        from core.paths import program as _program_path
-        path = _program_path("config", "builtin_general_profile.json")
-        with open(path, encoding="utf-8") as f:
-            profile = json.load(f)
-        if isinstance(profile, dict) and profile.get("signature"):
-            log.info("author_profiler: 使用内置通用写作规则（%s）", path)
-            return profile
-    except Exception as exc:
-        log.warning("author_profiler: 读取内置通用规则失败：%s", exc)
-    return None
+    fallback = read_json_dict(program("config", "builtin_general_profile.json"))
+    return fallback if fallback.get("signature") else None
 
 
-# ============================================================
-# 4. 存取
-# ============================================================
+def profile_path(author, out_dir=None, filename=None):
+    return os.path.join(out_dir or AUTHORS_DIR, filename or f"{sanitize_filename(author)}.json")
+
 
 def save_profile(profile, out_dir=None, filename=None):
-    """保存技能签名到 data/authors/{作者名}.json，返回路径。"""
-    out_dir = out_dir or AUTHORS_DIR
-    os.makedirs(out_dir, exist_ok=True)
-    if filename is None:
-        name = profile.get("author") or "unknown"
-        filename = sanitize_filename(name) + ".json"
-    path = os.path.join(out_dir, filename)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(profile, f, ensure_ascii=False, indent=2)
+    """新签名写完后再替换旧文件，避免分析中断破坏已有风格。"""
+    path = profile_path(profile.get("author") or "unknown", out_dir, filename)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    atomic_write_json(path, profile)
     return path
 
 
 def load_author_profile(author, out_dir=None, filename=None):
-    """读取已保存的作者技能签名；不存在或解析失败返回 None。
+    profile = read_json_dict(profile_path(author, out_dir, filename))
+    return profile if "signature" in profile else None
 
-    返回 dict（含 signature / text_stats / source_stories）。
-    """
-    out_dir = out_dir or AUTHORS_DIR
-    if filename is None:
-        filename = f"{sanitize_filename(author)}.json"
-    path = os.path.join(out_dir, filename)
-    if not os.path.exists(path):
-        return None
-    try:
-        with open(path, encoding="utf-8") as f:
-            profile = json.load(f)
-    except (json.JSONDecodeError, OSError) as exc:
-        log.warning("author_profiler: 读取技能签名失败 %s：%s", path, exc)
-        return None
-    if not isinstance(profile, dict) or "signature" not in profile:
-        return None
-    return profile
-
-
-# ============================================================
-# 5. 注入渲染（生成链路用）
-# ============================================================
 
 def render_general_section(profile):
     """把通用写作风格签名渲染为注入节（置于作者签名之前）。
@@ -839,7 +653,7 @@ _SIGNATURE_META_RE = re.compile(
 def render_style_section(profile):
     """把作者技能签名渲染为注入生成 prompt 的风格节文本。
 
-    由 llm_api.build_story_prompt 在 author_profile 模式下追加。
+    由 story_prompt.build_story_prompt 在 author_profile 模式下追加。
     缺失或值为"（未提炼）"的可选段落渲染时省略空小节，旧签名照常兼容。
     """
     sig = profile.get("signature") or {}
@@ -848,39 +662,21 @@ def render_style_section(profile):
         text = "" if value is None else str(value).strip()
         return "" if not text or text == "（未提炼）" else text
 
-    def bullets(items):
+    def bullets(items, *, taboos=False):
         if isinstance(items, str):
             items = [items]
         if not isinstance(items, (list, tuple)):
-            return clean_scalar(items)
+            return "" if taboos else clean_scalar(items)
         lines = []
         for item in items:
+            source = ""
             if isinstance(item, dict):
-                item = item.get("rule", "")
-            text = "" if item is None else str(item).strip()
-            if text and text != "（未提炼）":
-                lines.append(f"- {text}")
-        return "\n".join(lines)
-
-    def taboos(items):
-        """禁忌清单渲染：dict 形式带来源分级，字符串列表兼容旧版。"""
-        if isinstance(items, str):
-            items = [items]
-        if not isinstance(items, (list, tuple)):
-            return ""
-        lines = []
-        for item in items:
-            if isinstance(item, dict):
-                rule = "" if item.get("rule") is None else str(item.get("rule")).strip()
-                if not rule or rule == "（未提炼）":
-                    continue
-                source = "" if item.get("source") is None else str(item.get("source")).strip()
-                tag = f" [{source}]" if source else ""
-                lines.append(f"- {rule}{tag}")
-            else:
-                text = "" if item is None else str(item).strip()
-                if text and text != "（未提炼）":
-                    lines.append(f"- {text}")
+                if taboos and item.get("source") is not None:
+                    source = str(item["source"]).strip()
+                item = item.get("rule")
+            text = clean_scalar(item)
+            if text:
+                lines.append(f"- {text}" + (f" [{source}]" if source else ""))
         return "\n".join(lines)
 
     raw_phrases = sig.get("signature_phrases") or []
@@ -906,30 +702,16 @@ def render_style_section(profile):
     )
 
     from applications.zhihu_story.prompts import AUTHOR_STYLE_INJECT_SECTION
+    scalars = ("style", "sentence_rhythm", "sensory_preference", "metaphor_fingerprint",
+               "dialogue_tag_style", "dialogue_style", "tone", "cross_story_consistency",
+               "voice_signature", "info_control", "reader_promises")
+    lists = ("opening_patterns", "narrative_techniques", "character_patterns", "tension_conflicts",
+             "avoid", "satisfaction_mechanics", "chapter_hooks")
     rendered = AUTHOR_STYLE_INJECT_SECTION.format(
-        author=profile.get("author", "未知作者"),
-        style=clean_scalar(sig.get("style")),
-        sentence_rhythm=clean_scalar(sig.get("sentence_rhythm")),
-        sensory_preference=clean_scalar(sig.get("sensory_preference")),
-        metaphor_fingerprint=clean_scalar(sig.get("metaphor_fingerprint")),
-        dialogue_tag_style=clean_scalar(sig.get("dialogue_tag_style")),
-        opening_patterns=bullets(sig.get("opening_patterns")),
-        narrative_techniques=bullets(sig.get("narrative_techniques")),
-        character_patterns=bullets(sig.get("character_patterns")),
-        dialogue_style=clean_scalar(sig.get("dialogue_style")),
-        tone=clean_scalar(sig.get("tone")),
-        signature_phrases=bullets(signature_phrases),
-        taboo_list=taboos(sig.get("taboo_list")),
-        tension_conflicts=bullets(sig.get("tension_conflicts")),
-        cross_story_consistency=clean_scalar(sig.get("cross_story_consistency")),
-        avoid=bullets(sig.get("avoid")),
-        voice_signature=clean_scalar(sig.get("voice_signature")),
-        info_control=clean_scalar(sig.get("info_control")),
-        satisfaction_mechanics=bullets(sig.get("satisfaction_mechanics")),
-        chapter_hooks=bullets(sig.get("chapter_hooks")),
-        reader_promises=clean_scalar(sig.get("reader_promises")),
-        excerpts=excerpt_text,
-    )
+        author=profile.get("author", "未知作者"), excerpts=excerpt_text,
+        signature_phrases=bullets(signature_phrases), taboo_list=bullets(sig.get("taboo_list"), taboos=True),
+        **{key: clean_scalar(sig.get(key)) for key in scalars},
+        **{key: bullets(sig.get(key)) for key in lists})
     # 省略没有内容或仍为占位符的空小节，避免把空标题塞进 prompt。
     parts = rendered.split("\n### ")
     kept = [parts[0]]

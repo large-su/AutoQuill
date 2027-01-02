@@ -617,17 +617,6 @@ def _ascii_safe_path(path):
     return text
 
 
-def _ascii_safe_command(cmdline):
-    """命令行整体转 ASCII 安全：对其中每个"看起来像路径"的片段取短路径。"""
-    import re
-    def repl(m):
-        return _ascii_safe_path(m.group(0))
-    # 引号包起来的片段，或形如 X:\\... 的裸路径
-    out = re.sub(r'"[^"]*"', lambda m: '"%s"' % _ascii_safe_path(m.group(0)[1:-1]),
-                 cmdline)
-    return re.sub(r'[A-Za-z]:\\[^\s"]+', repl, out)
-
-
 def vbs_detach_launcher(command, log_path="", env=None):
     """Create a hidden process outside the launcher's kill-on-close Job Object.
 

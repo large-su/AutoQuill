@@ -1,37 +1,26 @@
-"""Local deduplicated reference story corpus (Yanxuan member works & Zhihu high-upvote answers).
+"""严选和知乎高赞参考库。按来源及去空白正文分别去重，离线写入节奏指标。
 
-Stores clean full-text reference works and deterministic rhythm metrics in a
-local SQLite database under ``data/reference_corpus/reference_corpus.sqlite3``
-(outside Git, scoped via ``core.paths.data`` so tests overriding ``AQ_DATA_DIR``
-stay isolated).
-
-Goals:
-1. Never re-read the same Yanxuan member story twice (``has_source`` / dedup by
-   ``(kind, source_key)`` and ``(kind, content_sha256)``).
-2. Silently archive qualifying high-upvote Zhihu reference answers collected
-   during daily automation or manual relay preparation (zero extra network or
-   LLM calls, never blocks or raises into the main workflow).
-3. Preserve structured full texts and deterministic metrics for future offline
-   re-distillation as foundation models improve.
+创作检索只读已有的 SQLite 库，不创建空库，不截断原文。最近命中只保留匿名哈希。
 """
 
 from __future__ import annotations
 
+from contextlib import closing, contextmanager
 from datetime import date, datetime
 import glob
 import hashlib
 import json
 import logging
-import os
 from pathlib import Path
 import re
 import sqlite3
 import statistics
-import tempfile
 import threading
 
 from core import paths, topic_ledger
+from core.atomic_file import atomic_write_json, read_json_dict
 from core.detectors import check_avoided_theme, classify_genre
+from core.file_lock import exclusive_file_lock
 from core.story_text import is_chapter_heading_line
 
 log = logging.getLogger(__name__)
@@ -77,134 +66,118 @@ def corpus_db_path() -> Path:
     return Path(paths.data("data", "reference_corpus", "reference_corpus.sqlite3"))
 
 
-def _now() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+def _decode_text(raw):
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
-def _connect(db_path: Path | str | None = None) -> sqlite3.Connection:
+@contextmanager
+def _database(db_path):
     path = Path(db_path) if db_path else corpus_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(str(path), timeout=10.0)
-    con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
-    con.executescript(_SCHEMA_SQL)
-    return con
+    with _LOCK, closing(sqlite3.connect(path, timeout=10.0)) as con:
+        con.row_factory = sqlite3.Row
+        con.text_factory = _decode_text
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError as exc:
+            # 多个进程首次建库时，切换日志模式可能不等 busy_timeout 就返回 BUSY。
+            # 此时沿用数据库已有模式，建表与写事务仍由 SQLite 正常等锁、报错。
+            if getattr(exc, "sqlite_errorname", str(exc)) not in ("SQLITE_BUSY", "database is locked"):
+                raise
+        con.executescript(_SCHEMA_SQL)
+        with con:
+            yield con
 
 
-def _normalized_sha256(text: str) -> str:
-    compact = re.sub(r"\s+", "", str(text or ""))
-    return hashlib.sha256(compact.encode("utf-8")).hexdigest()
+def _safe_int(value):
+    """损坏的赞评不能让整批 SQLite 导入失败。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if -(2**63) <= number < 2**63 else None
 
 
 def strip_yanxuan_header(text: str) -> tuple[str, dict]:
-    """Strip leading study metadata header lines and extract structured metadata."""
-    lines = [ln.strip() for ln in str(text or "").splitlines()]
-    meta: dict = {}
+    """去掉前十行内的学习资料头。首行无标点的短句可作为标题。"""
+    lines = [line.strip() for line in str(text or "").splitlines()]
+    meta = {}
     start = 0
-    while start < min(10, len(lines)):
-        ln = lines[start]
-        if not ln:
-            start += 1
-            continue
-        if ln.startswith("#"):
-            meta.setdefault("title", ln.lstrip("# ").strip())
-            start += 1
-            continue
-        if ln.startswith(("作者:", "作者：")):
-            m_a = re.search(r"作者[:：]\s*([^|｜\n]+)", ln)
-            if m_a:
-                meta["author"] = m_a.group(1).strip()
-            m_l = re.search(r"赞同[:：]\s*(\d+)", ln)
-            if m_l:
-                meta["likes"] = int(m_l.group(1))
-            m_c = re.search(r"评论[:：]\s*(\d+)", ln)
-            if m_c:
-                meta["comments"] = int(m_c.group(1))
-            start += 1
-            continue
-        if ln.startswith(("来源:", "来源：", "URL:", "URL：")):
-            m_u = re.search(r"(https?://\S+)", ln)
-            if m_u:
-                meta["url"] = m_u.group(1).strip()
-            start += 1
-            continue
-        if ln.startswith(_META_START_PREFIXES):
-            start += 1
-            continue
-        if start == 0 and len(ln) <= 22 and not any(c in ln for c in "。！？，：「“"):
-            meta.setdefault("title", ln)
-            start += 1
-            continue
-        break
-    body = "\n".join(lines[start:]).strip()
-    return body, meta
+    for line in lines[:10]:
+        if line.startswith("#"):
+            meta.setdefault("title", line.lstrip("# ").strip())
+        elif line.startswith(("作者:", "作者：")):
+            if author := re.search(r"作者[:：]\s*([^|｜\n]+)", line):
+                meta["author"] = author[1].strip()
+            for label, key in (("赞同", "likes"), ("评论", "comments")):
+                if match := re.search(label + r"[:：]\s*(\d+)", line):
+                    meta[key] = _safe_int(match[1])
+        elif line.startswith(("来源:", "来源：", "URL:", "URL：")):
+            if url := re.search(r"https?://\S+", line):
+                meta["url"] = url[0]
+        elif line and not line.startswith(_META_START_PREFIXES):
+            if start or len(line) > 22 or any(c in line for c in "。！？，：「“"):
+                break
+            meta.setdefault("title", line)
+        start += 1
+    return "\n".join(lines[start:]).strip(), meta
+
+
+def _compact(text):
+    return "".join(text.split())
 
 
 def compute_rhythm_metrics(text: str) -> dict:
-    """Compute zero-LLM deterministic rhythm & density metrics for offline analysis."""
-    raw = str(text or "").strip()
-    if not raw:
-        return {}
-    paras = [
-        ln.strip() for ln in raw.splitlines()
-        if ln.strip() and not is_chapter_heading_line(ln.strip())
-    ]
-    if not paras:
-        return {}
-    sents = []
-    for p in paras:
-        for sp in _SENT_SPLIT_RE.split(p):
-            c = re.sub(r"\s+", "", sp)
-            if len(c) >= 2:
-                sents.append(c)
+    """一次统计段长、句长和对话，避免重复存储全文和句子正文。"""
+    paras, sents = [], []
+    head_chars = head_count = dialogue = 0
+    for line in str(text or "").strip().splitlines():
+        p = line.strip()
+        if not p or is_chapter_heading_line(p):
+            continue
+        length = len(_compact(p))
+        paras.append(length)
+        if head_chars < 150:
+            head_chars += length
+            head_count += 1
+        if any(q in p for q in ('「', '“', '"', '『')):
+            dialogue += 1
+        for part in _SENT_SPLIT_RE.split(p):
+            size = len(_compact(part))
+            if size >= 2:
+                sents.append(size)
     if not sents:
         return {}
-    acc = 0
-    head_paras = []
-    for p in paras:
-        head_paras.append(p)
-        acc += len(re.sub(r"\s+", "", p))
-        if acc >= 150:
-            break
-    para_lens = sorted(len(re.sub(r"\s+", "", p)) for p in paras)
-    sent_lens = sorted(len(s) for s in sents)
-    dial_paras = sum(1 for p in paras if any(q in p for q in ("「", "“", '"', "『")))
 
-    def _pct(arr, q):
-        idx = min(len(arr) - 1, max(0, int(round((len(arr) - 1) * q))))
-        return arr[idx]
+    first_para, first_sent = paras[0], sents[0]
+    head_avg = statistics.mean(paras[:head_count])
+    paras.sort()
+    sents.sort()
+
+    def pct(values, q):
+        return values[round((len(values) - 1) * q)]
 
     return {
-        "first_para": len(re.sub(r"\s+", "", paras[0])),
-        "first_sent": len(sents[0]),
-        "head150_paras": len(head_paras),
-        "head150_avg": round(
-            statistics.mean(len(re.sub(r"\s+", "", p)) for p in head_paras), 1
-        ),
-        "avg_para": round(statistics.mean(para_lens), 1),
-        "p50_para": _pct(para_lens, 0.50),
-        "p90_para": _pct(para_lens, 0.90),
-        "short_para_le20_pct": round(
-            sum(1 for x in para_lens if x <= 20) / len(para_lens) * 100, 1
-        ),
-        "avg_sent": round(statistics.mean(sent_lens), 1),
-        "p50_sent": _pct(sent_lens, 0.50),
-        "p90_sent": _pct(sent_lens, 0.90),
-        "sent_std": round(statistics.stdev(sent_lens), 1) if len(sent_lens) > 1 else 0.0,
-        "long_sent_ge35_pct": round(
-            sum(1 for x in sent_lens if x >= 35) / len(sent_lens) * 100, 1
-        ),
-        "dial_pct": round(dial_paras / len(paras) * 100, 1),
+        "first_para": first_para,
+        "first_sent": first_sent,
+        "head150_paras": head_count,
+        "head150_avg": round(head_avg, 1),
+        "avg_para": round(statistics.mean(paras), 1),
+        "p50_para": pct(paras, 0.50),
+        "p90_para": pct(paras, 0.90),
+        "short_para_le20_pct": round(sum(x <= 20 for x in paras) / len(paras) * 100, 1),
+        "avg_sent": round(statistics.mean(sents), 1),
+        "p50_sent": pct(sents, 0.50),
+        "p90_sent": pct(sents, 0.90),
+        "sent_std": round(statistics.stdev(sents), 1) if len(sents) > 1 else 0.0,
+        "long_sent_ge35_pct": round(sum(x >= 35 for x in sents) / len(sents) * 100, 1),
+        "dial_pct": round(dialogue / len(paras) * 100, 1),
     }
-
-
-def _safe_int(val):
-    if isinstance(val, bool) or val is None:
-        return None
-    try:
-        return int(val)
-    except (TypeError, ValueError):
-        return None
 
 
 def _derive_source_key(kind: str, title: str, url: str, qid: str, sha: str) -> str:
@@ -212,11 +185,10 @@ def _derive_source_key(kind: str, title: str, url: str, qid: str, sha: str) -> s
         m = _PAID_COL_RE.search(str(url or ""))
         if m:
             return f"yanxuan:{m.group(1)}:{m.group(2) or 'main'}"
-        clean_title = re.sub(r"\s+", "", str(title or ""))[:40]
+        clean_title = _compact(title)[:40]
         return f"yanxuan:title:{clean_title or sha[:16]}"
-    clean_qid = str(qid or "").strip()
-    if clean_qid:
-        return f"zhihu:{clean_qid}:{sha[:16]}"
+    if qid:
+        return f"zhihu:{qid}:{sha[:16]}"
     return f"zhihu:{sha[:24]}"
 
 
@@ -242,68 +214,55 @@ def record_reference_story(
     if not body:
         return {"inserted": False, "deduplicated": False, "reason": "empty"}
     clean_title = str(title or "").strip() or "未命名"
-    sha = _normalized_sha256(body)
+    compact = _compact(body)
+    sha = hashlib.sha256(compact.encode("utf-8")).hexdigest()
     clean_qid = str(qid or "").strip() or (topic_ledger.canonical_qid(url) if url else "")
     key = str(source_key or "").strip() or _derive_source_key(
         clean_kind, clean_title, url, clean_qid, sha
     )
-    chars = len(re.sub(r"\s+", "", body))
-    genre = classify_genre(f"{clean_title}\n{body[:800]}")
-    metrics = compute_rhythm_metrics(body)
-    now = _now()
-    likes_i = _safe_int(likes)
-    comments_i = _safe_int(comments)
-
-    with _LOCK:
-        con = _connect(db_path)
-        try:
-            existing = con.execute(
-                "SELECT id, likes, comments, url, author FROM reference_stories "
-                "WHERE kind = ? AND (source_key = ? OR content_sha256 = ?) LIMIT 1",
-                (clean_kind, key, sha),
-            ).fetchone()
-            if existing:
-                # Enrich missing metadata without duplicating the story row.
-                new_likes = likes_i if (likes_i is not None and (existing["likes"] is None or likes_i > existing["likes"])) else existing["likes"]
-                new_comments = comments_i if (comments_i is not None and (existing["comments"] is None or comments_i > existing["comments"])) else existing["comments"]
-                new_url = existing["url"] or str(url or "")
-                new_author = existing["author"] or str(author or "")
-                con.execute(
-                    "UPDATE reference_stories SET likes = ?, comments = ?, url = ?, author = ?, updated_at = ? "
-                    "WHERE id = ?",
-                    (new_likes, new_comments, new_url, new_author, now, existing["id"]),
-                )
-                con.commit()
-                return {
-                    "inserted": False,
-                    "deduplicated": True,
-                    "source_key": key,
-                    "chars": chars,
-                }
+    likes, comments = _safe_int(likes), _safe_int(comments)
+    author, url = str(author or ""), str(url or "")
+    with _database(db_path) as con:
+        # 在查重前拿写锁，两个进程同时导入时也不能让后写的低赞数覆盖高值。
+        con.execute("BEGIN IMMEDIATE")
+        matches = con.execute(
+            "SELECT id, likes, comments, url, author FROM reference_stories "
+            "WHERE kind = ? AND (source_key = ? OR content_sha256 = ?)",
+            (clean_kind, key, sha),
+        ).fetchall()
+        now = datetime.now().isoformat(timespec="seconds")
+        if not matches:
+            genre = classify_genre(f"{clean_title}\n{body[:800]}")
+            metrics = json.dumps(compute_rhythm_metrics(body), ensure_ascii=False)
             con.execute(
-                """
-                INSERT INTO reference_stories (
+                """INSERT INTO reference_stories (
                     kind, source_key, content_sha256, title, author, url, qid,
                     likes, comments, chars, genre_hint, rhythm_json, content,
                     source_path, collected_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    clean_kind, key, sha, clean_title, str(author or ""),
-                    str(url or ""), clean_qid, likes_i, comments_i, chars,
-                    genre, json.dumps(metrics, ensure_ascii=False), body,
-                    str(source_path or ""), now, now,
-                ),
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (clean_kind, key, sha, clean_title, author, url, clean_qid, likes,
+                 comments, len(compact), genre, metrics, body, str(source_path or ""), now, now),
             )
-            con.commit()
-            return {
-                "inserted": True,
-                "deduplicated": False,
-                "source_key": key,
-                "chars": chars,
-            }
-        finally:
-            con.close()
+        elif len(matches) == 1:
+            old = matches[0]
+
+            def higher(field, incoming):
+                previous = _safe_int(old[field])
+                if incoming is None or (previous is not None and previous >= incoming):
+                    return old[field]
+                return incoming
+
+            con.execute(
+                "UPDATE reference_stories SET likes = ?, comments = ?, url = ?, "
+                "author = ?, updated_at = ? WHERE id = ?",
+                (higher("likes", likes), higher("comments", comments), old["url"] or url,
+                 old["author"] or author, now, old["id"]),
+            )
+        # 若来源和正文分别指向两条旧记录，无法归属的元数据不写到任何一条。
+    return {
+        "inserted": not matches, "deduplicated": bool(matches),
+        "source_key": key, "chars": len(compact),
+    }
 
 
 def record_zhihu_reference(
@@ -317,190 +276,150 @@ def record_zhihu_reference(
     min_chars: int = 800,
     db_path: Path | str | None = None,
 ) -> dict | None:
-    """Silently archive a qualifying Zhihu high-upvote reference answer.
-
-    Never raises into caller workflows.
-    """
+    """复用已采集的知乎回答，不因本地归档失败阻塞创作。"""
     try:
         body = str(answer or "").strip()
-        compact_len = len(re.sub(r"\s+", "", body))
-        if compact_len < int(min_chars):
+        if len(_compact(body)) < int(min_chars):
             return None
         ft = footer if isinstance(footer, dict) else {}
-        eff_likes = _safe_int(likes if likes is not None else ft.get("likes"))
-        if eff_likes is not None and eff_likes < int(min_likes):
+        count = _safe_int(likes if likes is not None else ft.get("likes"))
+        if count is not None and count < int(min_likes):
             return None
-        eff_comments = _safe_int(ft.get("comments"))
-        eff_author = str(ft.get("author") or "").strip()
         return record_reference_story(
-            "zhihu_top_answer",
-            title,
-            body,
-            author=eff_author,
-            url=str(url or ""),
-            likes=eff_likes,
-            comments=eff_comments,
-            db_path=db_path,
+            "zhihu_top_answer", title, body, author=str(ft.get("author") or "").strip(),
+            url=str(url or ""), likes=count, comments=ft.get("comments"), db_path=db_path,
         )
     except Exception as exc:  # noqa: BLE001
         log.debug("reference_corpus 静默归档跳过：%s", exc)
         return None
 
 
-def _load_sibling_yanxuan_meta(txt_path: Path) -> dict:
-    meta: dict = {}
-    stem = txt_path.name.replace(".private.txt", "")
-    # 1. Check sibling works_summary.json (e.g. yanxuan-study-20261215)
-    summary_file = txt_path.parent / "works_summary.json"
-    if summary_file.is_file():
+def _json_rows(path, *, writing=False):
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (FileNotFoundError, ValueError, RecursionError):
+        return []
+    except OSError:
+        if writing:  # 临时读不到时不覆盖一份可能完好的记录
+            raise
+        return []
+    return rows if isinstance(rows, list) else []
+
+
+def _summary_index(directory):
+    """同一批导入中每个目录只解析一次目录表。与原扫描一致，重名取第一条。"""
+    index = {}
+    for row in _json_rows(directory / "works_summary.json"):
+        if isinstance(row, dict):
+            for name in (row.get("safe_name"), row.get("title")):
+                if isinstance(name, str):
+                    index.setdefault(name, row)
+    return index
+
+
+def _add_column_url(meta, column, section):
+    if column and section:
+        meta.setdefault("url", f"https://www.zhihu.com/market/paid_column/{column}/section/{section}")
+
+
+def _study_meta(path, summaries):
+    directory = path.parent
+    stem = path.name.replace(".private.txt", "")
+    if directory not in summaries:
+        summaries[directory] = _summary_index(directory)
+    row = summaries[directory].get(stem)
+    meta = {}
+    if row is not None:
+        meta["title"] = row.get("title") or stem
+        authors = row.get("authors")
+        if isinstance(authors, list) and authors:
+            meta["author"] = "、".join(str(a) for a in authors if a)
+        for key in ("likes", "comments"):
+            if row.get(key) is not None:
+                meta[key] = _safe_int(row[key])
+        _add_column_url(meta, row.get("col_id"), row.get("sec_id"))
+
+    for suffix in (".member.json", "-member.json"):
         try:
-            rows = json.loads(summary_file.read_text(encoding="utf-8"))
-            if isinstance(rows, list):
-                for row in rows:
-                    if isinstance(row, dict) and (
-                        row.get("safe_name") == stem or row.get("title") == stem
-                    ):
-                        meta["title"] = row.get("title") or stem
-                        authors = row.get("authors") or []
-                        if isinstance(authors, list) and authors:
-                            meta["author"] = "、".join(str(a) for a in authors if a)
-                        if row.get("likes") is not None:
-                            meta["likes"] = _safe_int(row.get("likes"))
-                        if row.get("comments") is not None:
-                            meta["comments"] = _safe_int(row.get("comments"))
-                        if row.get("col_id") and row.get("sec_id"):
-                            meta["url"] = (
-                                f"https://www.zhihu.com/market/paid_column/"
-                                f"{row['col_id']}/section/{row['sec_id']}"
-                            )
-                        break
-        except Exception:
-            pass
-    # 2. Check sibling <stem>.member.json or <stem>-member.json
-    for cand in (
-        txt_path.parent / f"{stem}.member.json",
-        txt_path.parent / f"{stem}-member.json",
-    ):
-        if not cand.is_file():
+            data = read_json_dict(directory / (stem + suffix))
+        except RecursionError:
             continue
-        try:
-            raw = json.loads(cand.read_text(encoding="utf-8"))
-            m = (
-                raw.get("appContext", {})
-                .get("__connectedAutoFetch", {})
-                .get("manuscript", {})
-                .get("data", {})
-                .get("manuscriptData", {})
-            )
-            if isinstance(m, dict) and m:
-                if m.get("title"):
-                    meta.setdefault("title", str(m["title"]).strip())
-                col = m.get("paid_column") or {}
-                if isinstance(col, dict):
-                    authors = col.get("authors") or []
-                    names = []
-                    for a in authors:
-                        if isinstance(a, dict) and a.get("name"):
-                            names.append(str(a["name"]))
-                        elif isinstance(a, str) and a:
-                            names.append(a)
-                    if names:
-                        meta.setdefault("author", "、".join(names))
-                    col_id = col.get("id") or m.get("business_id")
-                    sec_id = m.get("id")
-                    if col_id and sec_id:
-                        meta.setdefault(
-                            "url",
-                            f"https://www.zhihu.com/market/paid_column/{col_id}/section/{sec_id}",
-                        )
-        except Exception:
-            pass
+        for field in ("appContext", "__connectedAutoFetch", "manuscript", "data", "manuscriptData"):
+            data = data.get(field) if isinstance(data, dict) else None
+        if not isinstance(data, dict) or not data:
+            continue
+        if data.get("title"):
+            meta.setdefault("title", str(data["title"]).strip())
+        column = data.get("paid_column") or {}
+        if not isinstance(column, dict):
+            continue
+        authors = column.get("authors")
+        if isinstance(authors, list):
+            names = [a.get("name") if isinstance(a, dict) else a for a in authors]
+            names = [name for name in names if isinstance(name, str) and name]
+            if names:
+                meta.setdefault("author", "、".join(names))
+        _add_column_url(meta, column.get("id") or data.get("business_id"), data.get("id"))
     return meta
 
 
-def import_yanxuan_study_files(roots=None, *, db_path: Path | str | None = None) -> dict:
-    """Idempotently archive local Yanxuan member study ``*.private.txt`` files."""
+def _study_files(roots):
     if roots is None:
         base = Path(paths.PROGRAM_ROOT) / "logs"
-        patterns = (
-            str(base / "yanxuan-study-*" / "*.private.txt"),
-            str(base / "salt-study" / "*.private.txt"),
-            str(base / "growth-upgrade-*" / "*.private.txt"),
-            str(base / "writer-release-*" / "*.private.txt"),
-        )
-        files = []
-        for pat in patterns:
-            files.extend(Path(p) for p in sorted(glob.glob(pat)))
-    else:
-        files = []
-        for root in roots:
-            p = Path(root)
-            if p.is_file():
-                files.append(p)
-            elif p.is_dir():
-                files.extend(sorted(p.rglob("*.private.txt")))
+        for folder in ("yanxuan-study-*", "salt-study", "growth-upgrade-*", "writer-release-*"):
+            yield from map(Path, sorted(glob.glob(str(base / folder / "*.private.txt"))))
+        return
+    if isinstance(roots, (str, Path)):
+        roots = (roots,)
+    for root in roots:
+        path = Path(root)
+        if path.is_file():
+            yield path
+        elif path.is_dir():
+            yield from sorted(path.rglob("*.private.txt"))
 
-    imported = 0
-    deduplicated = 0
-    skipped = 0
-    for fpath in files:
-        if any(fpath.name.startswith(pre) for pre in _SYNTHETIC_PREFIXES):
-            skipped += 1
+
+def import_yanxuan_study_files(roots=None, *, db_path: Path | str | None = None) -> dict:
+    """按旧目录顺序、文件头优先的规则，幂等导入本地严选学习资料。"""
+    summaries = {}
+    counts = {"imported": 0, "deduplicated": 0, "skipped": 0}
+    for path in _study_files(roots):
+        if path.name.startswith(_SYNTHETIC_PREFIXES):
+            counts["skipped"] += 1
             continue
         try:
-            raw = fpath.read_text(encoding="utf-8").strip()
-        except OSError:
-            skipped += 1
+            body, header = strip_yanxuan_header(path.read_text(encoding="utf-8").strip())
+        except (OSError, UnicodeError):
+            counts["skipped"] += 1
             continue
-        body, header_meta = strip_yanxuan_header(raw)
-        if len(re.sub(r"\s+", "", body)) < 1200:
-            skipped += 1
+        if len(_compact(body)) < 1200:
+            counts["skipped"] += 1
             continue
-        sib_meta = _load_sibling_yanxuan_meta(fpath)
-        stem = fpath.name.replace(".private.txt", "")
-        title = header_meta.get("title") or sib_meta.get("title") or stem
-        author = header_meta.get("author") or sib_meta.get("author") or ""
-        url = header_meta.get("url") or sib_meta.get("url") or ""
-        likes = header_meta.get("likes") if header_meta.get("likes") is not None else sib_meta.get("likes")
-        comments = header_meta.get("comments") if header_meta.get("comments") is not None else sib_meta.get("comments")
-        res = record_reference_story(
-            "yanxuan_member",
-            title,
-            body,
-            author=author,
-            url=url,
-            likes=likes,
-            comments=comments,
-            source_path=str(fpath),
-            db_path=db_path,
-        )
-        if res.get("inserted"):
-            imported += 1
-        elif res.get("deduplicated"):
-            deduplicated += 1
-        else:
-            skipped += 1
+        meta = _study_meta(path, summaries)
+        meta.update((key, value) for key, value in header.items() if value or value == 0)
+        title = meta.pop("title", None) or path.name.replace(".private.txt", "")
+        try:
+            result = record_reference_story(
+                "yanxuan_member", title, body, source_path=str(path), db_path=db_path, **meta,
+            )
+        except UnicodeError:  # sidecar 中的孤立代理字符不能写入 SQLite
+            counts["skipped"] += 1
+            continue
+        counts["imported" if result["inserted"] else "deduplicated"] += 1
     stats = corpus_stats(db_path=db_path)
     return {
-        "imported": imported,
-        "deduplicated": deduplicated,
-        "skipped": skipped,
-        "total_yanxuan": stats.get("by_kind", {}).get("yanxuan_member", 0),
-        "total": stats.get("total", 0),
+        **counts,
+        "total_yanxuan": stats["by_kind"].get("yanxuan_member", 0),
+        "total": stats["total"],
     }
 
 
 def has_source(kind: str, source_key: str, *, db_path: Path | str | None = None) -> bool:
-    with _LOCK:
-        con = _connect(db_path)
-        try:
-            row = con.execute(
-                "SELECT 1 FROM reference_stories WHERE kind = ? AND source_key = ? LIMIT 1",
-                (str(kind or ""), str(source_key or "")),
-            ).fetchone()
-            return row is not None
-        finally:
-            con.close()
+    with _database(db_path) as con:
+        return con.execute(
+            "SELECT 1 FROM reference_stories WHERE kind = ? AND source_key = ?",
+            (str(kind or ""), str(source_key or "")),
+        ).fetchone() is not None
 
 
 def list_sources(
@@ -509,73 +428,40 @@ def list_sources(
     limit: int = 200,
     db_path: Path | str | None = None,
 ) -> list[dict]:
-    with _LOCK:
-        con = _connect(db_path)
-        try:
-            if kind:
-                rows = con.execute(
-                    "SELECT kind, source_key, title, author, url, qid, likes, comments, "
-                    "chars, genre_hint, rhythm_json, collected_at "
-                    "FROM reference_stories WHERE kind = ? "
-                    "ORDER BY COALESCE(likes, -1) DESC, id DESC LIMIT ?",
-                    (kind, int(limit)),
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    "SELECT kind, source_key, title, author, url, qid, likes, comments, "
-                    "chars, genre_hint, rhythm_json, collected_at "
-                    "FROM reference_stories "
-                    "ORDER BY COALESCE(likes, -1) DESC, id DESC LIMIT ?",
-                    (int(limit),),
-                ).fetchall()
-            out = []
-            for r in rows:
-                d = dict(r)
-                try:
-                    d["rhythm"] = json.loads(d.pop("rhythm_json") or "{}")
-                except ValueError:
-                    d["rhythm"] = {}
-                out.append(d)
-            return out
-        finally:
-            con.close()
+    where = "WHERE kind = ?" if kind else ""
+    params = (kind, int(limit)) if kind else (int(limit),)
+    with _database(db_path) as con:
+        rows = con.execute(
+            "SELECT kind, source_key, title, author, url, qid, likes, comments, "
+            f"chars, genre_hint, rhythm_json, collected_at FROM reference_stories {where} "
+            "ORDER BY COALESCE(likes, -1) DESC, id DESC LIMIT ?", params,
+        )
+        out = []
+        for row in rows:
+            item = dict(row)
+            try:
+                item["rhythm"] = json.loads(item.pop("rhythm_json") or "{}")
+            except (ValueError, TypeError, RecursionError):
+                item["rhythm"] = {}
+            out.append(item)
+        return out
 
 
 def corpus_stats(*, db_path: Path | str | None = None) -> dict:
-    with _LOCK:
-        con = _connect(db_path)
-        try:
-            rows = con.execute(
-                "SELECT kind, COUNT(*) AS cnt, SUM(chars) AS total_chars "
-                "FROM reference_stories GROUP BY kind"
-            ).fetchall()
-            by_kind = {r["kind"]: int(r["cnt"]) for r in rows}
-            chars_by_kind = {r["kind"]: int(r["total_chars"] or 0) for r in rows}
-            return {
-                "total": sum(by_kind.values()),
-                "by_kind": by_kind,
-                "chars_by_kind": chars_by_kind,
-                "db_path": str(Path(db_path) if db_path else corpus_db_path()),
-            }
-        finally:
-            con.close()
+    with _database(db_path) as con:
+        rows = con.execute(
+            "SELECT kind, COUNT(*) AS cnt, SUM(chars) AS total_chars "
+            "FROM reference_stories GROUP BY kind"
+        ).fetchall()
+    by_kind = {r["kind"]: int(r["cnt"]) for r in rows}
+    return {
+        "total": sum(by_kind.values()),
+        "by_kind": by_kind,
+        "chars_by_kind": {r["kind"]: int(r["total_chars"] or 0) for r in rows},
+        "db_path": str(Path(db_path) if db_path else corpus_db_path()),
+    }
 
 
-# ============================================================
-# 网页和 API 统一匹配完整原作。
-# ============================================================
-
-_EXEMPLAR_ANCIENT_RE = re.compile(
-    r"古言|古代|宫斗|宅斗|权谋|侯府|王爷|世子|将军|皇上|皇帝|太后|娘娘|贵妃|"
-    r"嫡女|庶女|修仙|仙侠|宗门|奴婢|衙门|嫁妆|和离|进宫|陛下|朕|本宫|朝堂|"
-    r"王妃|殿下|皇子|丫鬟|嬷嬷|公公|龙族|驯龙|灵根|师尊|剑尊|宗主|江湖|武林|"
-    r"圣旨|府邸|花轿|银子|铜板|郎君|夫君|妾室|庶妹"
-)
-_EXEMPLAR_MODERN_RE = re.compile(
-    r"现代|现言|职场|都市|校园|豪门|霸总|社畜|公司|老板|地铁|手机|微信|相亲|"
-    r"加班|大学|宿舍|高中|影帝|综艺|朋友圈|快递|外卖|奶茶|电梯|电脑|咖啡|"
-    r"出租车|公寓|别墅|面试|工资|房租|信用卡|医院|班群|教室"
-)
 _EXEMPLAR_TAG_BUCKETS = (
     ("甜哭治愈", r"甜哭|甜宠|甜文|小甜文|超甜|撒娇|青梅竹马|先婚后爱|救赎|团宠|HE|破镜重圆|没人接|星光|桂子|桃李|被爱"),
     ("搞笑沙雕", r"搞笑|沙雕|爆笑|喜剧|轻喜|发疯|大病|穿书|拼好家|太后|瓜瓜|男妈妈|乐子|路人甲"),
@@ -602,6 +488,12 @@ _EXEMPLAR_EXPLICIT_MODERN_RE = re.compile(
     r"加班|大学|宿舍|高中|影帝|综艺|朋友圈|快递|外卖|奶茶|电梯|电脑|咖啡|"
     r"出租车|公寓|面试|工资|房租|信用卡|医院|班群|教室"
 )
+# 题目只用明确的时代信号，正文可额外采信语境。两者共用相同的平局规则。
+_EXEMPLAR_ANCIENT_RE = re.compile(
+    _EXEMPLAR_EXPLICIT_ANCIENT_RE.pattern
+    + r"|丫鬟|嬷嬷|公公|龙族|驯龙|灵根|师尊|剑尊|宗主|江湖|武林|银子|铜板"
+)
+_EXEMPLAR_MODERN_RE = re.compile(_EXEMPLAR_EXPLICIT_MODERN_RE.pattern + "|别墅")
 _OPAQUE_KEY_RE = re.compile(r"^ex:[0-9a-f]{16}$")
 
 
@@ -617,56 +509,155 @@ def exemplar_recent_path(state_path: Path | str | None = None) -> Path:
     return Path(state_path) if state_path else Path(paths.data("data", "state", "exemplar_recent.json"))
 
 
+@contextmanager
+def _cooldown_lock(path, *, writing):
+    # Windows 不允许替换仍在被读的文件。已有锁时读写共用它，但纯检索不创建状态文件。
+    lock = path.with_name(path.name + ".lock")
+    with _EXEMPLAR_COOLDOWN_LOCK:
+        if writing or lock.is_file():
+            with exclusive_file_lock(lock):
+                yield
+        else:
+            yield
+
+
+def _recent_entries(path, count, *, writing=False):
+    for row in _json_rows(path, writing=writing)[-count:]:
+        if not isinstance(row, dict):
+            continue
+        key = row.get("key_hash")
+        if isinstance(key, str) and _OPAQUE_KEY_RE.fullmatch(key.strip()):
+            yield str(row.get("date") or "").strip(), key.strip()
+
+
 def _read_recent_exemplar_hashes(limit: int = 15, *, state_path: Path | str | None = None) -> list[str]:
     if limit <= 0:
         return []
     path = exemplar_recent_path(state_path)
+
+    def hashes():
+        return [key for _, key in _recent_entries(path, 2 * limit)][-limit:]
+
     try:
-        rows = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    if not isinstance(rows, list):
-        return []
-    valid = []
-    for r in rows[-max(limit * 2, 1):]:
-        if not isinstance(r, dict):
-            continue
-        kh = r.get("key_hash")
-        if isinstance(kh, str) and _OPAQUE_KEY_RE.fullmatch(kh.strip()):
-            valid.append(kh.strip())
-    return valid[-limit:]
+        with _cooldown_lock(path, writing=False):
+            return hashes()
+    except OSError:  # 只读目录无法以写入模式打开锁文件时，仍可读取已有记录。
+        return hashes()
 
 
 def record_exemplar_used(source_key: str, *, state_path: Path | str | None = None) -> None:
-    """Persist strictly whitelisted {date, key_hash} in a bounded local cooldown file (zero PII/titles)."""
+    """跨进程串行更新最近 30 条记录，只允许日期与匿名哈希落盘。"""
     key = str(source_key or "").strip()
     if not key or key == "ref_answer":
         return
-    key_hash = _opaque_exemplar_id(key)
     path = exemplar_recent_path(state_path)
-    with _EXEMPLAR_COOLDOWN_LOCK:
-        clean_rows = []
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(raw, list):
-                for r in raw[-29:]:
-                    if not isinstance(r, dict):
-                        continue
-                    d = str(r.get("date") or "").strip()
-                    kh = r.get("key_hash")
-                    if re.fullmatch(r"\d{4}-\d\d-\d\d", d) and isinstance(kh, str) and _OPAQUE_KEY_RE.fullmatch(kh.strip()):
-                        clean_rows.append({"date": d, "key_hash": kh.strip()})
-        except (OSError, ValueError):
-            clean_rows = []
-        clean_rows.append({"date": date.today().isoformat(), "key_hash": key_hash})
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = tempfile.NamedTemporaryFile(dir=path.parent, encoding="utf-8", mode="w", delete=False)
-        try:
-            with tmp:
-                json.dump(clean_rows[-30:], tmp, ensure_ascii=False)
-            os.replace(tmp.name, path)
-        finally:
-            Path(tmp.name).unlink(missing_ok=True)
+    with _cooldown_lock(path, writing=True):
+        rows = [
+            {"date": day, "key_hash": digest}
+            for day, digest in _recent_entries(path, 29, writing=True)
+            if re.fullmatch(r"\d{4}-\d\d-\d\d", day)
+        ]
+        rows.append({"date": date.today().isoformat(), "key_hash": _opaque_exemplar_id(key)})
+        atomic_write_json(path, rows, indent=None)
+
+
+def _era(text, *, question=False):
+    ancient = _EXEMPLAR_EXPLICIT_ANCIENT_RE if question else _EXEMPLAR_ANCIENT_RE
+    modern = _EXEMPLAR_EXPLICIT_MODERN_RE if question else _EXEMPLAR_MODERN_RE
+    difference = len(ancient.findall(text)) - len(modern.findall(text))
+    if difference:
+        return "ancient" if difference > 0 else "modern"
+    return "" if question else "unknown"
+
+
+def _infer_exemplar_buckets(text: str) -> set[str]:
+    return {name for name, pat in _EXEMPLAR_TAG_BUCKETS if re.search(pat, text)}
+
+
+def _clean_exemplar(text):
+    if not isinstance(text, str):
+        return ""
+    clean = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("作者：", "作者:", "来源：", "来源:", "====", "备案号:", "备案号：", "署名：")):
+            continue
+        if (not clean and re.fullmatch(r"《[^》]+》", line)) or _EXEMPLAR_TRAIL_RE.match(line):
+            continue
+        clean.append(line)
+    return "\n\n".join(clean)
+
+
+def _load_body(con, row_id):
+    # 正文不进入 SQLite 排序临时表。按主键只读取当前需要清洗、检查的那篇。
+    row = con.execute("SELECT content FROM reference_stories WHERE id = ?", (row_id,)).fetchone()
+    return _clean_exemplar(row[0])
+
+
+def _rank_candidates(con, query, recent):
+    wanted = _era(query, question=True)
+    buckets = _infer_exemplar_buckets(query)
+    rows = con.execute(
+        "SELECT id, source_key, title, likes, genre_hint FROM reference_stories "
+        "WHERE kind = 'yanxuan_member' AND content IS NOT NULL "
+        "ORDER BY COALESCE(likes, 0) DESC, id DESC LIMIT 500"
+    )
+    for row in rows:
+        key = row["source_key"]
+        genre = str(row["genre_hint"] or "").strip()
+        if not isinstance(key, str) or not key.strip() or "历史留档" in genre:
+            continue
+        body = _load_body(con, row["id"])
+        if len(_compact(body)) < 1200:
+            continue
+        title = str(row["title"] or "").strip()
+        era = _era(f"{title} {genre} {body[:1500]}")
+        if wanted and era not in (wanted, "unknown"):
+            continue
+        tags = re.split(r"[/·、,，\s|｜]+", genre)
+        hits = sum(1 for tag in tags if len(tag) >= 2 and tag in query)
+        if buckets:
+            hits += len(buckets & _infer_exemplar_buckets(f"{title} {genre} {body[:1200]}"))
+            if not hits and era != wanted:
+                continue
+        key = key.strip()
+        likes = _safe_int(row["likes"]) or 0
+        # 先选有题材命中的组，再选该组中未冷却的子集。两层均有空池回退。
+        group = (bool(hits), _opaque_exemplar_id(key) not in recent)
+        rank = (group, era == wanted, 4000 <= len(body) <= 15000, hits, likes)
+        yield rank, row["id"], {
+            "source": "local_yanxuan", "source_key": key, "title": title,
+            "genre": genre, "likes": likes, "era": era,
+        }
+
+
+def _local_pair(path, query, recent):
+    # 只为排序保存元数据。按排名在同一个只读快照中取回全文，逐篇检查到篇尾。
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3.0)) as con:
+        con.row_factory = sqlite3.Row
+        con.text_factory = _decode_text
+        con.execute("BEGIN")
+        ranked = sorted(_rank_candidates(con, query, recent), key=lambda item: item[0], reverse=True)
+        pair = []
+        chosen_group = None
+        for rank, row_id, item in ranked:
+            if pair:
+                if rank[0] != chosen_group:
+                    break
+                era = pair[0]["era"]
+                if era != "unknown" and item["era"] not in ("unknown", era):
+                    continue
+            body = _load_body(con, row_id)
+            if pair and body == pair[0]["full_content"]:
+                continue
+            if check_avoided_theme(f"{item['title']}\n{body}").get("flagged"):
+                continue
+            chosen_group = rank[0]
+            item["full_content"] = body
+            pair.append(item)
+            if len(pair) == 2:
+                break
+        return pair
 
 
 def select_story_references(
@@ -679,148 +670,33 @@ def select_story_references(
     db_path: Path | str | None = None,
     state_path: Path | str | None = None,
 ) -> list[dict]:
-    """Select up to two complete, suitable story references.
-
-    The corpus is opened read-only.  Local Yanxuan works take precedence: when
-    one or two suitable works exist, only those works are returned.  The current
-    question's Zhihu answer is used only when no local work is suitable.  The
-    returned ``full_content`` is the complete cleaned body; this selector never
-    emits a clipped sample or writes story text to logs/state.
-    """
+    """优先使用一到两篇完整严选原作；没有合适原作时才使用同题知乎回答。"""
     from config import story as settings
 
-    eff_mode = str(
-        mode if mode is not None else getattr(settings, "STORY_API_EXEMPLAR_MODE", "corpus_first")
-    ).strip().lower()
-    if eff_mode == "off":
+    if mode is None:
+        mode = getattr(settings, "STORY_API_EXEMPLAR_MODE", "corpus_first")
+    mode = str(mode).strip().lower()
+    if mode == "off":
         return []
-    if eff_mode not in {"corpus_first", "ref_only"}:
-        eff_mode = "corpus_first"
-
-    recent_limit = int(
-        cooldown if cooldown is not None else getattr(settings, "STORY_API_EXEMPLAR_COOLDOWN", 15)
-    )
-    recent_hashes = set(_read_recent_exemplar_hashes(recent_limit, state_path=state_path))
-    query = f"{title or ''} {' '.join(str(t) for t in (topic_tags or ()) if t)}".strip()
-    query_buckets = _infer_exemplar_buckets(query)
-    ancient_hits = len(_EXEMPLAR_EXPLICIT_ANCIENT_RE.findall(query))
-    modern_hits = len(_EXEMPLAR_EXPLICIT_MODERN_RE.findall(query))
-    wanted_era = "ancient" if ancient_hits > modern_hits and ancient_hits else (
-        "modern" if modern_hits > ancient_hits and modern_hits else ""
-    )
-
-    if eff_mode == "corpus_first":
+    if mode != "ref_only":
         path = Path(db_path) if db_path else corpus_db_path()
         if path.is_file():
-            rows = []
+            if cooldown is None:
+                cooldown = getattr(settings, "STORY_API_EXEMPLAR_COOLDOWN", 15)
+            recent = set(_read_recent_exemplar_hashes(int(cooldown), state_path=state_path))
+            tags = " ".join(str(t) for t in (topic_tags or ()) if t)
             try:
-                # URI mode=ro is intentional: selection must not create or mutate
-                # the user's corpus, including when the configured path is absent.
-                con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3.0)
-                con.row_factory = sqlite3.Row
-                try:
-                    rows = con.execute(
-                        "SELECT source_key, title, likes, "
-                        "genre_hint, content FROM reference_stories "
-                        "WHERE kind = 'yanxuan_member' AND content IS NOT NULL "
-                        "ORDER BY COALESCE(likes, 0) DESC, id DESC LIMIT 500"
-                    ).fetchall()
-                finally:
-                    con.close()
-            except Exception as exc:  # noqa: BLE001
+                pair = _local_pair(path, f"{title or ''} {tags}".strip(), recent)
+                if pair:
+                    return pair
+            except (OSError, sqlite3.Error) as exc:
                 log.debug("reference_corpus 范文检索跳过：%s", exc)
 
-            scored = []
-            for row in rows:
-                key = str(row["source_key"] or "").strip()
-                if not key:
-                    continue
-                raw = str(row["content"] or "").strip()
-                clean = "\n\n".join(_clean_exemplar_lines(raw)).strip()
-                if len(re.sub(r"\s+", "", clean)) < 1200:
-                    continue
-                ex_title = str(row["title"] or "").strip()
-                genre = str(row["genre_hint"] or "").strip()
-                if "历史留档" in genre or check_avoided_theme(f"{ex_title}\n{clean}").get("flagged"):
-                    continue
-                era = _classify_exemplar_era(ex_title, genre, clean)
-                if wanted_era and era not in (wanted_era, "unknown"):
-                    continue
-                ex_buckets = _infer_exemplar_buckets(f"{ex_title} {genre} {clean[:1200]}")
-                tag_words = [x for x in re.split(r"[/·、,，\s|｜]+", genre) if len(x) >= 2]
-                title_hits = sum(1 for x in tag_words if x and x in query)
-                overlap = len(query_buckets & ex_buckets)
-                if query_buckets and not (overlap or title_hits or (wanted_era and era == wanted_era)):
-                    continue
-                # Prefer a full short story over a much longer novella. Never clip a work.
-                rank = (
-                    bool(overlap or title_hits),
-                    int(era == wanted_era and bool(wanted_era)),
-                    int(4000 <= len(clean) <= 15000),
-                    overlap + title_hits,
-                    _safe_int(row["likes"]) or 0,
-                )
-                scored.append((rank, {
-                    "source": "local_yanxuan", "source_key": key, "title": ex_title,
-                    "genre": genre, "likes": rank[-1], "era": era, "full_content": clean,
-                }))
-
-            if scored:
-                scored.sort(key=lambda item: item[0], reverse=True)
-                matched = [item for score, item in scored if score[0]]
-                pool = matched or [item for _, item in scored]
-                fresh = [item for item in pool if _opaque_exemplar_id(item["source_key"]) not in recent_hashes]
-                ranked = fresh or pool
-                first = ranked[0]
-                # For an open-ended question, keep both examples in the same period.
-                pair = [first]
-                for item in ranked[1:]:
-                    if first["era"] != "unknown" and item["era"] not in ("unknown", first["era"]):
-                        continue
-                    if item["full_content"] != first["full_content"]:
-                        pair.append(item)
-                        break
-                return pair
-
-    ref = "\n\n".join(_clean_exemplar_lines(str(ref_answer or "")))
-    if len(re.sub(r"\s+", "", ref)) >= 1200 and not check_avoided_theme(ref).get("flagged"):
-        return [{
-            "source": "zhihu_ref_answer", "source_key": "ref_answer", "title": str(title or ""),
-            "genre": "", "likes": None, "era": _classify_exemplar_era(title, "", ref),
-            "full_content": ref,
-        }]
-    return []
-
-
-def _classify_exemplar_era(title: str, genre: str, body: str) -> str:
-    sample = f"{title or ''} {genre or ''} {(body or '')[:1500]}"
-    anc = len(_EXEMPLAR_ANCIENT_RE.findall(sample))
-    mod = len(_EXEMPLAR_MODERN_RE.findall(sample))
-    if mod >= 3 and anc <= 1:
-        return "modern"
-    if anc >= 3 and mod == 0:
-        return "ancient"
-    if anc > mod:
-        return "ancient"
-    if mod > anc:
-        return "modern"
-    return "unknown"
-
-
-def _infer_exemplar_buckets(text: str) -> set[str]:
-    s = str(text or "")
-    return {name for name, pat in _EXEMPLAR_TAG_BUCKETS if re.search(pat, s)}
-
-
-def _clean_exemplar_lines(full_text: str) -> list[str]:
-    clean = []
-    for raw in str(full_text or "").splitlines():
-        ln = raw.strip()
-        if not ln:
-            continue
-        if ln.startswith(("作者：", "作者:", "来源：", "来源:", "====", "备案号:", "备案号：", "署名：")):
-            continue
-        if (not clean and re.fullmatch(r"《[^》]+》", ln)) or _EXEMPLAR_TRAIL_RE.match(ln):
-            continue
-        clean.append(ln)
-    return clean
+    body = _clean_exemplar(str(ref_answer or ""))
+    if len(_compact(body)) < 1200 or check_avoided_theme(body).get("flagged"):
+        return []
+    return [{
+        "source": "zhihu_ref_answer", "source_key": "ref_answer", "title": str(title or ""),
+        "genre": "", "likes": None, "era": _era(f"{title or ''}  {body[:1500]}"),
+        "full_content": body,
+    }]

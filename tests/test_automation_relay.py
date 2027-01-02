@@ -51,7 +51,7 @@ class RelayPlanTest(unittest.TestCase):
 
 class RelayExecutorTest(unittest.TestCase):
     def setUp(self):
-        from webui.browser_tasks import _RELAY_PREPARE
+        from workflows.browser_tasks import _RELAY_PREPARE
         restore = mock.patch.dict(_RELAY_PREPARE)
         restore.start()
         self.addCleanup(restore.stop)
@@ -59,7 +59,7 @@ class RelayExecutorTest(unittest.TestCase):
                     "params": {"count": 3}, "key": "relay-test"}
 
     def test_dry_run_never_creates_cards(self):
-        with mock.patch("core.prompt_relay.prepare_relay_tasks") as prep:
+        with mock.patch("workflows.prompt_relay.prepare_relay_tasks") as prep:
             result = executor.execute({**self.job, "dry_run": True})
         self.assertEqual(result["status"], planner.STATUS_SKIPPED)
         prep.assert_not_called()
@@ -73,9 +73,9 @@ class RelayExecutorTest(unittest.TestCase):
         ]
         result_data = {"ok": True, "count": 2,
                        "created": [{"id": "a"}, {"id": "b"}]}
-        from webui import browser_tasks
-        with mock.patch("core.prompt_relay.list_relay_tasks", return_value=cards), \
-                mock.patch("core.prompt_relay.prepare_relay_tasks", return_value=result_data) as prep, \
+        from workflows import browser_tasks
+        with mock.patch("workflows.prompt_relay.list_relay_tasks", return_value=cards), \
+                mock.patch("workflows.prompt_relay.prepare_relay_tasks", return_value=result_data) as prep, \
                 mock.patch.object(browser_tasks, "try_acquire_browser_task", return_value=(True, "")), \
                 mock.patch.object(browser_tasks, "release_browser_task"):
             result = executor.execute(self.job)
@@ -86,24 +86,24 @@ class RelayExecutorTest(unittest.TestCase):
         self.assertEqual(prep.call_args.kwargs["prepared_by"], "automation")
 
     def test_busy_admission_becomes_browser_busy(self):
-        from webui import browser_tasks
-        with mock.patch("core.prompt_relay.list_relay_tasks", return_value=[]), \
+        from workflows import browser_tasks
+        with mock.patch("workflows.prompt_relay.list_relay_tasks", return_value=[]), \
                 mock.patch.object(browser_tasks, "try_acquire_browser_task", return_value=(False, "busy")):
             with self.assertRaises(executor.BrowserBusy):
                 executor._prepare_relay(self.job)
 
     def test_explicit_zero_count_never_creates_cards(self):
-        with mock.patch("core.prompt_relay.list_relay_tasks", return_value=[]), \
-                mock.patch("core.prompt_relay.prepare_relay_tasks") as prep:
+        with mock.patch("workflows.prompt_relay.list_relay_tasks", return_value=[]), \
+                mock.patch("workflows.prompt_relay.prepare_relay_tasks") as prep:
             result = executor._prepare_relay({**self.job, "params": {"count": 0}})
         self.assertEqual(result["status"], planner.STATUS_SKIPPED)
         prep.assert_not_called()
 
     def test_direct_cancellation_is_a_skipped_job(self):
         from web_drivers.browser_pool import WorkflowCancelled
-        from webui import browser_tasks
-        with mock.patch("core.prompt_relay.list_relay_tasks", return_value=[]), \
-                mock.patch("core.prompt_relay.prepare_relay_tasks",
+        from workflows import browser_tasks
+        with mock.patch("workflows.prompt_relay.list_relay_tasks", return_value=[]), \
+                mock.patch("workflows.prompt_relay.prepare_relay_tasks",
                            side_effect=WorkflowCancelled("stop")), \
                 mock.patch.object(browser_tasks, "try_acquire_browser_task",
                                   return_value=(True, "")), \
@@ -114,10 +114,10 @@ class RelayExecutorTest(unittest.TestCase):
     def test_profile_login_and_partial_success_release_slot(self):
         from applications.zhihu_story.browser_adapter import ZhihuLoginRequired
         from web_drivers.browser_pool import ProfileBusy
-        from webui.browser_tasks import _RELAY_PREPARE
+        from workflows.browser_tasks import _RELAY_PREPARE
         partial = {"ok": True, "count": 1, "created": [{"id": "first"}], "error": "后续选题失败"}
-        with mock.patch("core.prompt_relay.list_relay_tasks", return_value=[]), \
-                mock.patch("core.prompt_relay.prepare_relay_tasks", side_effect=[
+        with mock.patch("workflows.prompt_relay.list_relay_tasks", return_value=[]), \
+                mock.patch("workflows.prompt_relay.prepare_relay_tasks", side_effect=[
                     ProfileBusy("busy"), ZhihuLoginRequired("login"), partial]):
             with self.assertRaises(executor.BrowserBusy):
                 executor.execute(self.job)
@@ -131,9 +131,8 @@ class RelayExecutorTest(unittest.TestCase):
     def test_existing_pending_cards_can_satisfy_entire_quota(self):
         today = datetime.date.today().isoformat()
         cards = [dict(status=s, created_at=today) for s in ("checked", "needs_review", "prepared")]
-        with mock.patch("core.prompt_relay.list_relay_tasks", return_value=cards), \
-                mock.patch("core.prompt_relay.prepare_relay_tasks") as prepare:
+        with mock.patch("workflows.prompt_relay.list_relay_tasks", return_value=cards), \
+                mock.patch("workflows.prompt_relay.prepare_relay_tasks") as prepare:
             result = executor.execute(self.job)
         prepare.assert_not_called()
         self.assertEqual((result["status"], result["units"]), (planner.STATUS_DONE, 0))
-

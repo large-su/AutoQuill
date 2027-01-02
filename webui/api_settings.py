@@ -1,29 +1,20 @@
-# ============================================================
-# webui/api_settings.py — 设置域：参数调优/模型/模式/浏览器/问题源/作者档案
-# P0 拆分自 server.py；处理函数逐字搬运，仅装饰器前缀 app->router。
-# 行为守护：tests/test_webui_server 全量端点断言。
-# ============================================================
+"""设置入口。配置的验证、持久化和重启恢复由 config 负责。"""
 
-import json
 import logging
 import os
-import threading
-import time
 
-from fastapi import APIRouter, HTTPException, Request
-from starlette.responses import StreamingResponse
-from pathlib import Path
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from workflows import browser_tasks as tasks
 from .api_setup import _web_llm_logged_in_cached
-from .common import (_llm_configured, _require_llm_ready,
-                     _require_zhihu_url, _current_log_file)
-from .run_manager import runner
+from .common import _require_llm_ready
+from workflows.runner import runner
 from core import paths
 
 log = logging.getLogger(__name__)
-
 router = APIRouter()
+
 
 @router.get("/api/config")
 def api_config():
@@ -53,18 +44,6 @@ def api_config():
     return cfg
 
 
-# 允许前端通过「设置」面板修改的选题参数（其余 key 一律拒绝）
-_TUNABLE_KEYS = {
-    # key: (类型, 最小值, 最大值)
-    "MAX_TOPIC_RETRY": (int, 0, 10),
-    "MIN_ANSWER_LENGTH": (int, 100, 5000),
-    "MATERIAL_MIN_LIKES": (int, 0, 100000),
-    "STORY_GENERATE_MAX_ATTEMPTS": (int, 1, 10),
-    "CLEAN_MAX_GEN_ATTEMPTS": (int, 1, 10),
-    "STORY_EDITOR_ENABLE": (bool, 0, 1),
-}
-
-
 class _TunableSpec(BaseModel):
     key: str
     value: int
@@ -74,15 +53,11 @@ class _TunableSpec(BaseModel):
 def api_set_tunable(spec: _TunableSpec):
     """运行时修改创作参数（含生成尝试与可选全文精审），持久化到 webui_model.json
     （story_tunables 字段），下次启动自动恢复。"""
-    from config import story
-    if spec.key not in _TUNABLE_KEYS:
-        raise HTTPException(400, f"不可修改的参数：{spec.key}")
-    typ, lo, hi = _TUNABLE_KEYS[spec.key]
-    val = typ(max(lo, min(hi, spec.value)))
-    setattr(story, spec.key, val)
-    from config import _save_webui_state
-    _save_webui_state(story_tunables={
-        k: getattr(story, k) for k in _TUNABLE_KEYS})
+    from config import set_story_tunable
+    try:
+        val = set_story_tunable(spec.key, spec.value)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     log.info("Web 控制台修改选题参数 %s → %s", spec.key, val)
     return {"ok": True, "key": spec.key, "value": val}
 
@@ -105,15 +80,11 @@ def api_set_question_source(spec: _QuestionSourceSpec):
     """切换选题来源（立即生效，持久化到 webui_model.json）。
 
     custom 模式需要同时带上具体问题链接（运行时还会再做一次校验）。"""
-    from config import set_runtime_question_source, \
-        set_runtime_custom_question_url
+    from config import set_runtime_question_source
     try:
-        eff = set_runtime_question_source(spec.source)
+        eff = set_runtime_question_source(spec.source, custom_url=spec.custom_url or "")
     except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    if spec.source == "custom":
-        url_eff = set_runtime_custom_question_url(spec.custom_url)
-        eff.update(url_eff)
+        raise HTTPException(400, str(exc)) from exc
     log.info("Web 控制台切换选题来源 → %s", eff)
     return {"ok": True, "effective": eff}
 
@@ -121,20 +92,11 @@ def api_set_question_source(spec: _QuestionSourceSpec):
 @router.get("/api/models")
 def api_models():
     """列出可切换的服务商与模型（不含任何密钥）。"""
-    from config import _PROVIDERS_FILE, LLM_PROVIDER, LLM_MODEL_ID
+    from config import model_options
     try:
-        with open(_PROVIDERS_FILE, "r", encoding="utf-8") as f:
-            providers = json.load(f)
-    except OSError:
-        raise HTTPException(500, "llm_providers.json 读取失败")
-    return {
-        "current": {"provider": LLM_PROVIDER, "model_id": LLM_MODEL_ID},
-        "providers": [
-            {"name": p["name"],
-             "models": [{"id": m["id"]} for m in p.get("models", [])]}
-            for p in providers
-        ],
-    }
+        return model_options()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(500, "llm_providers.json 读取失败") from exc
 
 
 class _ModelSpec(BaseModel):
@@ -170,21 +132,18 @@ class _WebPreferencesSpec(BaseModel):
     options: dict = {}
 
 
-def _web_preferences_busy():
-    """Return a user-facing busy reason, or None when selection is safe."""
-    status = runner.status()
-    if status.get("worker_alive") or status.get("state") in ("running", "stopping"):
-        return "任务正在运行，完成后再修改网页模型设置"
-    from webui import api_setup
-    if api_setup._login_thread is not None and api_setup._login_thread.is_alive():
-        return "登录引导正在运行，完成后再修改网页模型设置"
-    from webui.browser_tasks import browser_busy
-    busy = browser_busy()
-    if busy:
-        return "「%s」正在占用浏览器，完成后再修改网页模型设置" % busy[0]
+def _web_preferences_busy(action="修改网页模型设置"):
     from web_drivers.browser_pool import live_browsers, profile_in_use
+    from webui import api_setup
+    if tasks.runner_active(runner):
+        return f"任务正在运行，完成后再{action}"
+    if api_setup._login_thread is not None and api_setup._login_thread.is_alive():
+        return f"登录引导正在运行，完成后再{action}"
+    busy = tasks.browser_busy()
+    if busy:
+        return f"「{busy[0]}」正在占用浏览器，完成后再{action}"
     if profile_in_use() or live_browsers():
-        return "浏览器正在使用中，完成后再修改网页模型设置"
+        return f"浏览器正被占用，完成后再{action}"
     return None
 
 
@@ -208,17 +167,18 @@ def api_set_web_preferences(spec: _WebPreferencesSpec):
     from config import WEB_DRIVERS
     if spec.name not in WEB_DRIVERS:
         raise HTTPException(400, f"未知网页版大模型：{spec.name}")
-    busy = _web_preferences_busy()
-    if busy:
-        raise HTTPException(409, busy)
-    from web_drivers.capabilities import save_provider_selection
-    try:
-        return save_provider_selection(spec.name, spec.model, dict(spec.options or {}))
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    except Exception as exc:
-        log.warning("保存网页模型设置失败：%s", exc)
-        raise HTTPException(503, "网页模型设置暂时不可用") from exc
+    with tasks._ADMISSION_LOCK:
+        busy = _web_preferences_busy()
+        if busy:
+            raise HTTPException(409, busy)
+        from web_drivers.capabilities import save_provider_selection
+        try:
+            return save_provider_selection(spec.name, spec.model, dict(spec.options or {}))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            log.warning("保存网页模型设置失败：%s", exc)
+            raise HTTPException(503, "网页模型设置暂时不可用") from exc
 
 
 @router.post("/api/web-driver")
@@ -233,29 +193,16 @@ def api_set_web_driver(spec: _WebDriverSpec):
         raise HTTPException(400, f"未知网页版大模型：{spec.name}")
     if spec.name == WEB_DRIVER_NAME:
         return {"ok": True, "effective": {"web_driver": WEB_DRIVER_NAME}}
-    status = runner.status()
-    if status.get("worker_alive") or status.get("state") in ("running", "stopping"):
-        raise HTTPException(409, "任务正在运行，完成后再切换网页版大模型")
-    from webui import api_setup
-    if api_setup._login_thread is not None and api_setup._login_thread.is_alive():
-        raise HTTPException(409, "登录引导正在运行，完成后再切换网页版大模型")
-    from webui.browser_tasks import browser_busy
-    busy = browser_busy()
-    if busy:
-        raise HTTPException(409, "「%s」正在占用浏览器，完成后再切换网页版大模型" % busy[0])
-    try:
-        from web_drivers.browser_pool import live_browsers, profile_in_use
-        if profile_in_use() or live_browsers() > 0:
-            raise HTTPException(409, "浏览器正被占用，完成后再切换网页版大模型")
-    except ImportError:
-        pass
-    # 空闲时先关闭旧 driver，再持久化新的选择；目标未登录由后续任务/登录按钮处理。
-    try:
-        from web_drivers import reset_driver
-        reset_driver()
-    except Exception as exc:
-        raise HTTPException(409, "当前网页版会话仍在关闭，请稍后重试") from exc
-    eff = set_runtime_web_driver(spec.name)
+    with tasks._ADMISSION_LOCK:
+        busy = _web_preferences_busy("切换网页版大模型")
+        if busy:
+            raise HTTPException(409, busy)
+        try:
+            from web_drivers import reset_driver
+            reset_driver()
+        except Exception as exc:
+            raise HTTPException(409, "当前网页版会话仍在关闭，请稍后重试") from exc
+        eff = set_runtime_web_driver(spec.name)
     log.info("Web 控制台切换网页版大模型 → %s", eff["web_driver"])
     return {"ok": True, "effective": eff}
 
@@ -271,12 +218,13 @@ class _StrategySpec(BaseModel):
 @router.post("/api/writing-strategy")
 def api_writing_strategy(spec: _StrategySpec):
     import config
-    if runner.status().get("worker_alive"):
-        raise HTTPException(409, "任务结束后可切换写法")
-    try:
-        return {"ok": True, "strategy": config.set_writing_strategy(spec.strategy)}
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+    with tasks._ADMISSION_LOCK:
+        if tasks.runner_active(runner):
+            raise HTTPException(409, "任务结束后可切换写法")
+        try:
+            return {"ok": True, "strategy": config.set_writing_strategy(spec.strategy)}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 class _BrowserSpec(BaseModel):
@@ -289,8 +237,8 @@ def api_set_model(spec: _ModelSpec):
     from config import set_runtime_model
     try:
         eff = set_runtime_model(spec.provider, spec.model_id)
-    except Exception as exc:
-        raise HTTPException(400, f"模型切换失败：{exc}")
+    except (OSError, ValueError, TypeError) as exc:
+        raise HTTPException(400, f"模型切换失败：{exc}") from exc
     log.info("Web 控制台切换模型 → %s / %s", eff["provider"], eff["model_id"])
     return {"ok": True, "effective": eff}
 
@@ -316,11 +264,9 @@ def api_set_mode(spec: _ModeSpec):
     try:
         if spec.mode not in ("api", "web", "random"):
             raise HTTPException(400, f"未知生成通道：{spec.mode}")
-        from config import LLM_MODE
         if spec.mode == api_mode()["mode"]:
             return {"ok": True, "effective": {"mode": spec.mode}}
-        status = runner.status()
-        if status.get("worker_alive") or status.get("state") in ("running", "stopping"):
+        if tasks.runner_active(runner):
             raise HTTPException(409, "任务正在运行，完成后再切换生成通道")
         if spec.mode in ("web", "random"):
             # 走 15s 缓存：登录成功回调会立即清缓存（ts=0），登录刚完成
@@ -338,7 +284,10 @@ def api_set_mode(spec: _ModeSpec):
                           "请在设置中填写有效的 API Key 后重试。",
                 "needs": "api_key",
             })
-        eff = set_runtime_mode(spec.mode)
+        with tasks._ADMISSION_LOCK:
+            if tasks.runner_active(runner):
+                raise HTTPException(409, "任务正在运行，完成后再切换生成通道")
+            eff = set_runtime_mode(spec.mode)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     log.info("Web 控制台切换生成通道 → %s", eff["mode"])
@@ -435,7 +384,7 @@ def _storylib_authors(records):
     from applications.zhihu_story.author_profiler import AUTHORS_DIR
     seen = {}
     for rec in records:
-        a = (rec.get("author") or "").strip()
+        a = str(rec.get("author") or "").strip()
         if a:
             seen[a] = seen.get(a, 0) + 1
     authors = []
@@ -455,18 +404,18 @@ def api_storylib(author: str = ""):
     """采集库管理数据：不带 author 按作者聚合（含签名存在标记）；
     带 author 返回该作者的记录详情（单条删除用）。"""
     from applications.zhihu_story.collector import iter_collected_stories
-    records = list(iter_collected_stories())
+    records = iter_collected_stories()
     if author:
         details = []
         for rec in records:
-            if (rec.get("author") or "").strip() != author:
+            if str(rec.get("author") or "").strip() != author:
                 continue
-            footer = rec.get("footer") or {}
+            footer = rec.get("footer") if isinstance(rec.get("footer"), dict) else {}
             details.append({
-                "title": (rec.get("title") or "（无标题）")[:60],
+                "title": str(rec.get("title") or "（无标题）")[:60],
                 "collected_at": rec.get("collected_at", ""),
-                "answer_url": footer.get("answer_url", ""),
-                "chars": len(rec.get("answer") or ""),
+                "answer_url": footer.get("answer_url") or rec.get("answer_url") or "",
+                "chars": len(str(rec.get("answer") or "")),
             })
         return {"author": author, "records": details}
     return {"authors": _storylib_authors(records)}
@@ -486,36 +435,14 @@ def api_storylib_delete(spec: _StoryLibDelSpec):
         raise HTTPException(409, "任务运行中，请先停止任务再清理采集库")
     if not spec.author and not spec.url:
         raise HTTPException(400, "须指定 author（整删）或 url（单条删）")
-    from applications.zhihu_story.collector import (
-        _norm_url, iter_collected_stories, STORY_LIB)
+    from applications.zhihu_story.collector import STORY_LIB, delete_stories, iter_collected_stories
     if not os.path.exists(STORY_LIB):
         return {"ok": True, "removed": 0, "authors": []}
-
-    target = _norm_url(spec.url)
-    kept, removed = [], 0
-    for rec in iter_collected_stories():
-        if spec.author:
-            if (rec.get("author") or "").strip() == spec.author:
-                removed += 1
-                continue
-        elif target:
-            if _norm_url(
-                    (rec.get("footer") or {}).get("answer_url") or "") == target:
-                removed += 1
-                continue
-        kept.append(rec)
+    removed = delete_stories(author=spec.author, url=spec.url)
     if not removed:
         raise HTTPException(404, "未找到要删除的记录")
-
-    tmp = STORY_LIB + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        for rec in kept:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    os.replace(tmp, STORY_LIB)
-    log.info("采集库清理：删除 %d 条记录（author=%r url=%r），"
-             "剩余 %d 条", removed, spec.author, spec.url, len(kept))
-    return {"ok": True, "removed": removed,
-            "authors": _storylib_authors(kept)}
+    log.info("采集库清理：删除 %d 条记录", removed)
+    return {"ok": True, "removed": removed, "authors": _storylib_authors(iter_collected_stories())}
 
 
 @router.get("/api/profile-sources")

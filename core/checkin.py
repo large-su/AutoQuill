@@ -26,7 +26,9 @@ import re
 from datetime import datetime
 from threading import local
 
-from core.atomic_file import atomic_write_text
+from collections import deque
+from core.atomic_file import atomic_write_text, read_json_dict
+from core.jsonl import append_row, iter_rows
 
 log = logging.getLogger(__name__)
 
@@ -131,15 +133,7 @@ def fresh_state(now=None, campaign_url=''):
 def load_state(now=None, campaign_url=''):
     '''读当日快照；文件缺失/损坏/跨天 → 返回全新快照（永不抛错）。'''
     day = today_key(now)
-    path = state_path()
-    raw = {}
-    if os.path.exists(path):
-        try:
-            with open(path, encoding='utf-8') as f:
-                raw = json.load(f) or {}
-        except Exception as exc:            # noqa: BLE001
-            log.warning('打卡状态读取失败，按新的一天处理：%s', exc)
-            raw = {}
+    raw = read_json_dict(state_path())
     if raw.get('date') != day:
         state = fresh_state(now, campaign_url)
         if raw.get('campaign_url') and not campaign_url:
@@ -149,11 +143,15 @@ def load_state(now=None, campaign_url=''):
     state = fresh_state(now, campaign_url)
     state.update(raw)
     state['date'] = day
-    done = state.get('done') or {}
+    done = state.get('done')
+    if not isinstance(done, dict):
+        done = {}
     state['done'] = {k: bool(done.get(k)) for k in TRACKED}
-    state.setdefault('tasks', {})
-    state.setdefault('tried', [])
-    state.setdefault('result', {})
+    for key in ('tasks', 'result', 'reader_comments', 'reference_story'):
+        if not isinstance(state.get(key), dict):
+            state[key] = {}
+    if not isinstance(state.get('tried'), list):
+        state['tried'] = []
     return state
 
 
@@ -357,25 +355,17 @@ def heal_from_ledger(state, now=None):
 # ------------------------------------------------------------
 # 评论回复台账（同一条评论永不回第二次）
 # ------------------------------------------------------------
-def load_replies(limit=0):
-    path = replies_path()
-    if not os.path.exists(path):
-        return []
-    rows = []
+def _reply_rows(path, day='', limit=0):
     try:
-        with open(path, encoding='utf-8') as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rows.append(json.loads(line))
-                except Exception:           # noqa: BLE001
-                    continue
-    except Exception as exc:                # noqa: BLE001
-        log.warning('评论回复台账读取失败：%s', exc)
+        rows = (row for row in iter_rows(path) if not day or str(row.get('at', '')).startswith(day))
+        return list(deque(rows, maxlen=limit)) if limit and limit > 0 else list(rows)
+    except OSError as exc:
+        log.warning('回复台账读取失败（%s）：%s', os.path.basename(path), exc)
         return []
-    return rows[-limit:] if limit and limit > 0 else rows
+
+
+def load_replies(limit=0):
+    return _reply_rows(replies_path(), limit=limit)
 
 
 def replied_keys():
@@ -410,72 +400,38 @@ def is_replied(key):
     return bool(key) and key in replied_keys()
 
 
-def append_reply(record, now=None):
-    '''记一条回复（草稿/已发都记，sent 字段区分）。'''
+def _append_reply_row(path, record, now=None):
     row = dict(record or {})
     row.setdefault('at', now_str(now))
     try:
-        with open(replies_path(), 'a', encoding='utf-8') as f:
-            f.write(json.dumps(row, ensure_ascii=False) + chr(10))
+        append_row(path, row)
         return True
-    except Exception as exc:                # noqa: BLE001
-        log.warning('评论回复台账写入失败（不影响发送）：%s', exc)
+    except (OSError, ValueError, TypeError) as exc:
+        log.warning('回复台账写入失败（%s）：%s', os.path.basename(path), exc)
         return False
 
 
-def replies_today(now=None):
-    day = today_key(now)
-    return [r for r in load_replies() if str(r.get('at') or '').startswith(day)]
+def append_reply(record, now=None):
+    """发送成功、尝试和演练都需记录，保留原 sent 标志。"""
+    return _append_reply_row(replies_path(), record, now)
 
-# ------------------------------------------------------------
-# 评论回复「每次运行」的概览（UI 的「今天抓了什么」看这里）
-# ------------------------------------------------------------
+
+def replies_today(now=None):
+    return _reply_rows(replies_path(), day=today_key(now))
+
+
 def reply_runs_path():
     return os.path.join(_state_dir(), 'reply_runs.jsonl')
 
 
 def append_reply_run(record):
-    '''记一次评论回复运行的概览：抓了多少条 / 过滤掉什么 / 回了几个。'''
-    row = dict(record or {})
-    row.setdefault('at', now_str())
-    try:
-        with open(reply_runs_path(), 'a', encoding='utf-8') as f:
-            f.write(json.dumps(row, ensure_ascii=False) + chr(10))
-        return True
-    except Exception as exc:                # noqa: BLE001
-        log.warning('回复运行统计写入失败（不影响回复）：%s', exc)
-        return False
+    return _append_reply_row(reply_runs_path(), record)
 
 
 def load_reply_runs(day='', limit=0):
-    '''读回复运行统计；给了 day 只返回那一天的。'''
-    path = reply_runs_path()
-    if not os.path.exists(path):
-        return []
-    rows = []
-    try:
-        with open(path, encoding='utf-8') as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except Exception:           # noqa: BLE001
-                    continue
-                if day and not str(row.get('at', '')).startswith(day):
-                    continue
-                rows.append(row)
-    except Exception as exc:                # noqa: BLE001
-        log.warning('回复运行统计读取失败：%s', exc)
-        return []
-    return rows[-limit:] if limit and limit > 0 else rows
+    return _reply_rows(reply_runs_path(), day, limit)
 
 
-# ------------------------------------------------------------
-# 写草稿顺带互动的上下文
-# ------------------------------------------------------------
-# 调度器把授权随任务交给 TaskRunner，运行器只在已接受的工作线程中设置和清理。
 _context = local()
 CONTEXT_TTL_MINUTES = 120
 
@@ -513,4 +469,3 @@ def context_age_minutes(now=None):
 
 def clear_context():
     _context.current = None
-

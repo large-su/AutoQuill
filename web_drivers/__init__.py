@@ -9,7 +9,10 @@
 # 主链路仅剩 DOM 驱动。
 # ============================================================
 
+import logging
 import threading
+
+from core.compat import call_compatible
 
 _driver_instance = None
 _driver_owner_thread = None
@@ -53,12 +56,8 @@ def web_llm_logged_in(use_shared_browser=False):
     """
     try:
         mod = _current_driver_module()
-        if use_shared_browser:
-            try:
-                return bool(mod.web_llm_logged_in(use_shared_browser=True))
-            except TypeError:
-                return bool(mod.web_llm_logged_in())
-        return bool(mod.web_llm_logged_in())
+        options = {"use_shared_browser": True} if use_shared_browser else {}
+        return bool(call_compatible(mod.web_llm_logged_in, **options))
     except Exception as exc:
         # 无法启动浏览器、导航失败等只能说明本次未能判定，不能伪装成
         # "已登出"；所有显式网站状态（含 WebRateLimited / WebAccountRestricted /
@@ -158,3 +157,19 @@ def reset_driver(delete_session=False, only_if_owner=True):
     finally:
         _driver_instance = None
         _driver_owner_thread = None
+
+
+def release_owned_browser(*, web, browser=True):
+    """仅释放本任务持有的资源。清会话失败仍尝试关浏览器，不删除远端历史。"""
+    log = logging.getLogger(__name__)
+    if web:
+        try:
+            reset_driver(delete_session=False)
+        except Exception:
+            log.exception("任务会话清理失败")
+    if browser:
+        try:
+            from .browser_pool import close_shared_browser
+            call_compatible(close_shared_browser, only_if_owner=True)
+        except Exception:
+            log.exception("任务浏览器清理失败")

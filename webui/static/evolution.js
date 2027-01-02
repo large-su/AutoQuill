@@ -4,12 +4,11 @@
 window.AutoQuillEvolution = (() => {
   const PAGE_SIZE = 50;
   let data = null, archive = null, view = "release", selected = null, distribution = null;
-  let requestNumber = 0, archiveLoadedAt = 0, evoPage = 1;
-  let lastQueryKey = "", lastLoadedAt = 0, loadAbort = null;
+  let archiveLoadedAt = 0, evoPage = 1;
+  const feedbackQuery = createListQuery();
   const metricNames = {likes: "赞同", reads: "阅读", comments: "评论", collects: "收藏", favors: "喜欢"};
   const reasons = {daily_release_window: "按发布日推定", time_window: "按发布时间推定", boundary_ambiguous: "处于版本边界", before_history: "早于可用版本历史", missing_publish_time: "缺少发布时间", missing_public_snapshot: "缺少公开快照", verified_chain: "证据已确认", manual: "人工确认", manual_clear: "人工清除", missing_content_evidence: "缺少正文一致性证据", missing_generation: "缺少生成记录", ambiguous_generation: "生成记录有歧义", conflicting_receipt: "发布回执冲突"};
-  const el = (id) => document.getElementById(id);
-  const h = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const el = $, h = esc;
   const num = (v) => v == null ? "—" : Number(v).toLocaleString("zh-CN", {maximumFractionDigits: 1});
   const key = () => data?.metric || el("evoMetric").value || "likes";
   const name = () => metricNames[key()] || "赞同";
@@ -34,7 +33,10 @@ window.AutoQuillEvolution = (() => {
     const stateCount = a.state_import_count ? " · 旧台账归档 " + num(a.state_import_count) + " 条" : "";
     return state + " · " + num(a.snapshot_count || 0) + " 份快照 · " + num(a.day_count || 0) + " 个记录日 · 最近成功 " + (a.last_success_date || "暂无") + " · 连续 " + num(a.consecutive_days || 0) + " 天" + stateCount + gaps;
   }
-  function renderArchive() {
+  function renderArchive(next) {
+    if (!next) return;
+    archive = next;
+    archiveLoadedAt = Date.now();
     [el("evoArchiveSummary"), el("autoArchiveStatus")].forEach((box) => { if (box) box.textContent = archiveText(archive); });
     const state = el("evoArchiveState"); if (state) state.textContent = archive ? (archive.today_status === "recorded" ? "已记录" : archive.today_status === "missing" ? "今日缺失" : "待记录") : "";
     const warnings = [];
@@ -47,21 +49,52 @@ window.AutoQuillEvolution = (() => {
     const success = archive?.refreshes?.last_success;
     if (success) warnings.push("最近成功：" + String(success.finished_at || success.observed_at || "").replace("T", " ").slice(0, 19) + " · " + num(success.count || 0) + " 条");
     if (latest && ["error", "failed", "interrupted", "stopped"].includes(latest.status)) warnings.push("最近失败：" + String(latest.finished_at || latest.started_at || "").replace("T", " ").slice(0, 19) + " · " + (latest.message || latest.error || "未完成"));
-    const text = warnings.join("\n") || "未发现校验异常。缺口只表示当天没有可用快照，不代表当天没有发表内容。";
+    if (!warnings.length) warnings.push("未发现校验异常。");
+    if (archive.missing_dates?.length) warnings.push("缺口只表示当天没有可用快照，不代表当天没有发表内容。");
+    const text = warnings.join("\n");
     [el("evoArchiveWarnings"), el("autoArchiveWarnings")].forEach((box) => { if (box) box.textContent = text; });
     [el("evoArchive"), el("autoArchiveGaps")].forEach((box) => { if (box) box.hidden = false; });
   }
+  // 两个页面共用一份快照，反馈页或重建操作可能先于慢查询返回。
+  let archiveLoading = false;
   async function loadArchive(force) {
-    if (!force && archiveLoadedAt && Date.now() - archiveLoadedAt < 60000) return archive;
-    try { const r = await fetch("/api/evolution/archive"); if (!r.ok) throw new Error("HTTP " + r.status); archive = await r.json(); archiveLoadedAt = Date.now(); renderArchive(); }
-    catch (error) { const box = el("evoArchiveSummary"); if (box) box.textContent = "本地快照状态读取失败：" + error.message; }
+    if (archiveLoading || (!force && archive && Date.now() - archiveLoadedAt < 60000)) return archive;
+    archiveLoading = true;
+    const previous = archive;
+    try {
+      const result = await getJson("/api/evolution/archive");
+      if (archive === previous) renderArchive(result);
+    } catch (error) {
+      if (archive === previous) {
+        for (const id of ["evoArchiveSummary", "autoArchiveStatus"]) {
+          if (el(id)) el(id).textContent = "本地快照状态读取失败：" + error.message;
+        }
+      }
+    } finally {
+      archiveLoading = false;
+    }
     return archive;
   }
+
   async function rebuildArchive(button) {
-    if (button) { button.disabled = true; button.textContent = "重建中…"; }
-    try { const r = await fetch("/api/evolution/rebuild", {method:"POST", headers:{"Content-Type":"application/json"}, body:"{}"}); const v = await r.json(); if (!r.ok || !v.ok) throw new Error(v.message || "本地重建未完成"); archive = v.archive || archive; archiveLoadedAt = Date.now(); renderArchive(); if (!await load(true)) throw new Error("归档已保存，但演进结果读取失败，请重试"); const box = button?.id === "autoArchiveRebuild" ? el("autoArchiveStatus") : el("evoStatus"); if (box) box.textContent = "本地快照更新完成。" + (archiveText(archive) || ""); }
-    catch (error) { const box = button?.id === "autoArchiveRebuild" ? el("autoArchiveStatus") : el("evoStatus"); if (box) { box.textContent = "本地快照更新未完成：" + error.message; box.classList.add("evo-error"); } }
-    finally { if (button) { button.disabled = false; button.textContent = "从本地快照更新"; } }
+    const box = el(button.id === "autoArchiveRebuild" ? "autoArchiveStatus" : "evoStatus");
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = "重建中…";
+    box.classList.remove("evo-error");
+    try {
+      const result = await postJson("/api/evolution/rebuild", {});
+      if (!result.ok) throw new Error(result.message || "本地重建未完成");
+      renderArchive(result.archive);
+      if (!await load(true)) throw new Error("归档已保存，但演进结果读取失败，请重试");
+      box.textContent = "本地快照更新完成。" + archiveText(archive);
+    } catch (error) {
+      box.textContent = "本地快照更新未完成：" + error.message;
+      box.classList.add("evo-error");
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
   }
 
   async function load(force) {
@@ -73,8 +106,8 @@ window.AutoQuillEvolution = (() => {
       attribution_basis: "publication",
       compact: "1",
     });
-    const qKey = q.toString();
-    if (!force && data && lastQueryKey === qKey && Date.now() - lastLoadedAt < 60000) {
+    const query = feedbackQuery("/api/evolution/feedback?" + q);
+    if (!force && data && query.fresh) {
       if (distribution) {
         requestAnimationFrame(() => {
           if (!el("pane-evolution").hidden && distribution) distribution.resize();
@@ -82,28 +115,20 @@ window.AutoQuillEvolution = (() => {
       }
       return true;
     }
-    const request = ++requestNumber;
-    if (loadAbort) { try { loadAbort.abort(); } catch (_) {} }
-    loadAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
     el("evoStatus").textContent = "正在读取本地版本、时间窗和反馈记录…";
     el("evoStatus").classList.remove("evo-error");
     try {
-      const response = await fetch("/api/evolution/feedback?" + qKey, loadAbort ? { signal: loadAbort.signal } : undefined);
-      if (!response.ok) throw new Error("读取失败（HTTP " + response.status + "）");
-      const result = await response.json();
-      if (request !== requestNumber) return false;
+      const result = await query.read();
+      if (result === undefined) return false;
       data = result;
-      lastQueryKey = qKey;
-      lastLoadedAt = Date.now();
       evoPage = 1;
-      archive = result.archive || archive;
-      if (archive) { archiveLoadedAt = Date.now(); renderArchive(); }
+      renderArchive(result.archive);
       const ids = (view === "release" ? releases() : nodes()).map((x) => view === "release" ? x.tag : x.id);
       if (!ids.includes(selected)) selected = ids.at(-1) || null;
       render(); return true;
     } catch (error) {
-      if (error && error.name === "AbortError") return false;
-      if (request === requestNumber) { el("evoStatus").textContent = "读取未完成：" + error.message + "。可点击从本地快照更新重试。"; el("evoStatus").classList.add("evo-error"); }
+      el("evoStatus").textContent = "读取未完成：" + error.message + "。可点击从本地快照更新重试。";
+      el("evoStatus").classList.add("evo-error");
       return false;
     }
   }
@@ -299,7 +324,7 @@ window.AutoQuillEvolution = (() => {
     if (!select) return;
     button.disabled = true; button.textContent = "保存中…";
     try {
-      const r = await fetch("/api/evolution/assign", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({aid, node_id: select.value || null})});
+      const r = await sendJson("/api/evolution/assign", { aid, node_id: select.value || null });
       const result = await r.json();
       if (!r.ok) throw new Error(result.detail || "保存失败");
       await load(true);
@@ -315,7 +340,25 @@ window.AutoQuillEvolution = (() => {
   ["evoHorizon","evoMetric","evoSince","evoUntil"].forEach((id) => el(id).addEventListener("change", () => load(true)));
   el("evoOnlySelected").addEventListener("change", () => { evoPage = 1; if (data) articles(); });
   el("evoReleaseRefresh").addEventListener("click", async () => { const b = el("evoReleaseRefresh"); b.disabled = true; b.textContent = "同步中…"; try { const r = await fetch("/api/evolution/releases/refresh", {method:"POST"}), v = await r.json(); if (!r.ok || !v.ok) throw new Error(v.message || "同步未完成"); await load(true); } catch (e) { el("evoSyncStatus").textContent = "版本时间同步未完成：" + e.message; } finally { b.disabled = false; b.textContent = "同步版本时间"; } });
-  el("evoFeedbackRefresh").addEventListener("click", async () => { const b = el("evoFeedbackRefresh"); b.disabled = true; try { const r = await fetch("/api/dashboard/refresh", {method:"POST"}), v = await r.json(); if (!r.ok || !v.ok) throw new Error(v.message || "刷新未启动"); el("evoFeedbackStatus").textContent = "正在从知乎采集反馈，可离开此页；完成后会保存新的观测节点。"; while (true) { await new Promise((ok) => setTimeout(ok, 3000)); const s = await (await fetch("/api/dashboard/refresh/status")).json(); if (s.status === "running") { el("evoFeedbackStatus").textContent = s.progress || "正在采集…"; continue; } if (!await load(true) || s.status !== "done") throw new Error(s.error || "本次采集未完成，已有观测仍保留"); break; } } catch (e) { el("evoFeedbackStatus").textContent = "反馈采集未完成：" + e.message; } finally { b.disabled = false; } });
+  onClick("evoFeedbackRefresh", async event => {
+    const button = event.currentTarget;
+    const status = el("evoFeedbackStatus");
+    button.disabled = true;
+    try {
+      const result = await runListJob("/api/dashboard/refresh", null, s => {
+        status.textContent = s.status === "started"
+          ? "正在从知乎采集反馈，可离开此页；完成后会保存新的观测节点。"
+          : (s.progress || "正在采集…");
+      });
+      if (!await load(true) || result.status !== "done") {
+        throw new Error(result.error || "本次采集未完成，已有观测仍保留");
+      }
+    } catch (error) {
+      status.textContent = "反馈采集未完成：" + error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
   el("evoViewSwitch").addEventListener("click", (e) => { const b = e.target.closest("[data-evo-view]"); if (!b) return; view = b.dataset.evoView; evoPage = 1; el("evoViewSwitch").querySelectorAll("button").forEach((x) => { x.classList.toggle("sel", x === b); x.setAttribute("aria-selected", String(x === b)); }); el("evoOnlySelected").parentElement.lastChild.textContent = "只看所选" + (view === "release" ? "版本" : "方案"); selected = null; if (data) { selected = (view === "release" ? releases().at(-1)?.tag : nodes().at(-1)?.id) || null; render(); } });
   el("evoNodeList").addEventListener("click", (e) => { const b = e.target.closest("[data-evo-node]"); if (b) { selected = b.dataset.evoNode; evoPage = 1; timeline(); detail(); articles(); } });
   el("evoArticles").addEventListener("click", (e) => {

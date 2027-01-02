@@ -54,7 +54,7 @@ class InventoryCheckTest(unittest.TestCase):
             enter(patch("web_drivers.browser_pool.close_shared_browser"))
             check = enter(patch.object(runner, "_inventory_skip", return_value="库存满"))
             dispatch = enter(patch.object(runner, "_dispatch"))
-            configured = enter(patch("webui.run_manager._llm_configured"))
+            configured = enter(patch("workflows.runner._llm_configured"))
             runner._run_task(_RunSpec(mode="single", stock_limit=4))
             check.assert_called_once_with(4)
             configured.assert_not_called()
@@ -62,7 +62,7 @@ class InventoryCheckTest(unittest.TestCase):
             self.assertEqual(runner.status()["context"]["skipped"], "库存满")
 
     def test_skipped_write_spends_no_quota(self):
-        with patch("webui.run_manager.runner") as runner, \
+        with patch("workflows.runner.runner") as runner, \
                 patch("automation.executor._browser_busy", return_value=[]), \
                 patch("web_drivers.browser_pool.profile_in_use", return_value=False), \
                 patch("automation.executor._checkin_context", return_value=None):

@@ -1,5 +1,5 @@
-from config import WEB_DRIVERS
-from web_drivers.text_chat import ConfiguredTextChatDriver, generic_logged_in, generic_login
+from web_drivers.account_status import account_entrypoints
+from web_drivers.text_chat import ConfiguredTextChatDriver
 
 
 class ChatGLMDriver(ConfiguredTextChatDriver):
@@ -17,6 +17,4 @@ class ChatGLMDriver(ConfiguredTextChatDriver):
     copy_owner_selector = ".answer"
 
 
-def web_llm_logged_in(use_shared_browser=False):
-    return generic_logged_in("ChatGLM", WEB_DRIVERS["ChatGLM"], use_shared_browser=use_shared_browser)
-def login_web_flow(timeout=300): return generic_login("ChatGLM", timeout)
+web_llm_logged_in, login_web_flow = account_entrypoints(ChatGLMDriver.provider_name)

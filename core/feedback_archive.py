@@ -8,12 +8,12 @@ import re
 import tempfile
 import threading
 from collections import OrderedDict
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from core import paths
+from core.release_windows import ZH_TZ as TZ, timestamp as _time
 
-TZ = timezone(timedelta(hours=8))
 SCHEMA_VERSION = 1
 _NAME = re.compile(r"^snapshot-([0-9a-f]{64})\.json$")
 _LEGACY_NAME = re.compile(r"^published_answers_(\d{4}-\d{2}-\d{2})\.json$")
@@ -45,16 +45,6 @@ def clear_cache():
 
 def _root(archive_dir=None):
     return Path(archive_dir) if archive_dir is not None else Path(paths.data('data', 'feedback_archive'))
-
-
-def _time(value):
-    try:
-        stamp = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
-        if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=TZ)
-        return stamp.astimezone(TZ)
-    except (TypeError, ValueError, OverflowError):
-        return None
 
 
 def _canonical(value):
@@ -127,11 +117,28 @@ def _envelope(rows, observed_at, *, source, precision, completeness, legacy_file
     return _validate(env)
 
 
-def _read(path):
+def _create_once(target, value):
+    """不可变证据只新增。并发写入时由已存在的文件获胜，再由调用方复核。"""
+    if target.exists():
+        return False
+    fd, name = tempfile.mkstemp(prefix='.' + target.stem.split('-')[0] + '-',
+                                suffix='.tmp', dir=target.parent)
     try:
-        return _validate(json.loads(path.read_text(encoding='utf-8')), path=path)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-        return '无效归档 %s：%s' % (path, exc)
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as stream:
+            json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(name, str(target))
+        except FileExistsError:
+            return False
+        _invalidate(target)
+        return True
+    finally:
+        try:
+            Path(name).unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def save(rows, observed_at, *, source='capture', precision='second', completeness='complete', legacy_file=None, archive_dir=None):
@@ -142,29 +149,16 @@ def save(rows, observed_at, *, source='capture', precision='second', completenes
     directory.mkdir(parents=True, exist_ok=True)
     target = directory / ('snapshot-' + env['sha256'] + '.json')
 
-    def existing():
-        item = _read(target)
-        if isinstance(item, str) or _canonical(item) != _canonical(env):
-            raise ValueError('同名归档已损坏或与当前内容不一致，未覆盖')
-        return {'ok': True, 'path': str(target), 'sha256': env['sha256'], 'count': env['count'], 'idempotent': True}
-
-    if target.exists():
-        return existing()
-    fd, name = tempfile.mkstemp(prefix='.snapshot-', suffix='.tmp', dir=str(directory))
-    temporary = Path(name)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as stream:
-            json.dump(env, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            stream.flush(); os.fsync(stream.fileno())
+    created = _create_once(target, env)
+    if not created:
         try:
-            os.link(str(temporary), str(target))
-        except FileExistsError:
-            return existing()
-        _invalidate(target)
-        return {'ok': True, 'path': str(target), 'sha256': env['sha256'], 'count': env['count'], 'idempotent': False}
-    finally:
-        try: temporary.unlink(missing_ok=True)
-        except OSError: pass
+            item = _validate(json.loads(target.read_text(encoding='utf-8')), path=target)
+            if _canonical(item) != _canonical(env):
+                raise ValueError('归档内容不一致')
+        except (OSError, ValueError, TypeError) as exc:
+            raise ValueError('同名归档已损坏或与当前内容不一致，未覆盖') from exc
+    return {'ok': True, 'path': str(target), 'sha256': env['sha256'],
+            'count': env['count'], 'idempotent': not created}
 
 
 def _tracking_path(root):
@@ -187,7 +181,8 @@ def _read_tracking(root):
 
 def initialize(observed_at=None, archive_dir=None):
     """Record when daily capture began, even if that first capture later fails."""
-    root = _root(archive_dir); root.mkdir(parents=True, exist_ok=True)
+    root = _root(archive_dir)
+    root.mkdir(parents=True, exist_ok=True)
     current, warnings = _read_tracking(root)
     if current:
         return {'ok': True, 'tracking_since': current['tracking_since'], 'idempotent': True}
@@ -196,24 +191,12 @@ def initialize(observed_at=None, archive_dir=None):
     item = {'schema_version': SCHEMA_VERSION,
             'tracking_since': _normalized_time(observed_at or datetime.now(TZ).isoformat())}
     item['sha256'] = _digest(item)
-    target = _tracking_path(root)
-    fd, name = tempfile.mkstemp(prefix='.tracking-', suffix='.tmp', dir=str(root)); temporary = Path(name)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as stream:
-            json.dump(item, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            stream.flush(); os.fsync(stream.fileno())
-        try:
-            os.link(str(temporary), str(target))
-        except FileExistsError:
-            current, warnings = _read_tracking(root)
-            if warnings or not current:
-                raise ValueError(warnings[0] if warnings else '归档追踪记录无效')
-            return {'ok': True, 'tracking_since': current['tracking_since'], 'idempotent': True}
-        _invalidate(target)
-        return {'ok': True, 'tracking_since': item['tracking_since'], 'idempotent': False}
-    finally:
-        try: temporary.unlink(missing_ok=True)
-        except OSError: pass
+    created = _create_once(_tracking_path(root), item)
+    if not created:
+        item, warnings = _read_tracking(root)
+        if warnings or not item:
+            raise ValueError(warnings[0] if warnings else '归档追踪记录无效')
+    return {'ok': True, 'tracking_since': item['tracking_since'], 'idempotent': not created}
 
 
 def _read_verified(path, raw_bytes):
@@ -226,7 +209,7 @@ def _read_verified(path, raw_bytes):
         return '无效归档 %s：%s' % (path, exc)
 
 
-def _scan(root):
+def archive_files(root):
     # Resolve the root once. Keep the actual directory and file names for
     # _validate, which checks both against the signed envelope.
     files = []
@@ -252,6 +235,23 @@ def _scan(root):
     return tuple(sorted(files))
 
 
+def mirror_files(directory):
+    """看板及演进页共用本地镜像清单。Windows 可直接复用目录项的文件属性。"""
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not (entry.name.startswith("published_answers_") and
+                        entry.name.endswith(".json") and entry.is_file()):
+                    continue
+                try:
+                    stat = entry.stat()
+                except FileNotFoundError:
+                    continue
+                yield entry.path, stat.st_mtime_ns, stat.st_size
+    except FileNotFoundError:
+        return
+
+
 def _file_digest(path_str):
     try:
         with open(path_str, 'rb') as stream:
@@ -263,13 +263,13 @@ def _file_digest(path_str):
 def fingerprint(archive_dir=None):
     root = _root(archive_dir)
     with _CACHE_LOCK:
-        return _revision, tuple((entry[0], _file_digest(entry[0])) for entry in _scan(root))
+        return _revision, tuple((entry[0], _file_digest(entry[0])) for entry in archive_files(root))
 
 
 def _load_entries(archive_dir=None, *, include_rows=True, verify=False):
     entries, warnings = [], []
     with _CACHE_LOCK:
-        for file_entry in _scan(_root(archive_dir)):
+        for file_entry in archive_files(_root(archive_dir)):
             path = Path(file_entry[0])
             if not _NAME.fullmatch(path.name):
                 warnings.append('无效归档文件名 %s' % path)
@@ -303,7 +303,8 @@ def load(archive_dir=None, *, verify=False):
 
 
 def import_legacy(archive_dir=None, data_dir=None):
-    root = _root(archive_dir); entries, warnings = load(root)
+    root = _root(archive_dir)
+    entries, warnings = _load_entries(root, include_rows=False)
     imported = skipped = 0
     existing_files = {entry.get('legacy_file') for entry in entries if entry.get('legacy_file')}
     capture_days = {_time(entry['observed_at']).date().isoformat() for entry in entries if entry.get('source') == 'capture'}

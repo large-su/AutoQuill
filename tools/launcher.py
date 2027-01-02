@@ -1282,10 +1282,8 @@ def main():
     _log_diag("启动器开始启动")
 
     # --service：打包态服务子进程入口（启动器拉起自身后进入服务本体）。
-    # 先做数据目录 bootstrap，再走 main.py 主入口（与 --web 等价，
-    # 含日志 FileHandler / 取消钩子 / uvicorn）。
+    # 数据准备和服务初始化都由 main 负责，与源码 --web 一致。
     if '--service' in sys.argv:
-        migrate_legacy_data()
         import main
         main.main()
         return 0

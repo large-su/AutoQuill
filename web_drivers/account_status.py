@@ -4,6 +4,7 @@ import time
 from urllib.parse import urlsplit
 
 from web_drivers import browser_pool as pool
+from web_drivers.base import page_polls
 
 _states = {}
 _lock = threading.Lock()
@@ -106,21 +107,20 @@ def _validate(name):
     return WEB_DRIVERS[name]["url"]
 
 
+# 匿名跟踪 cookie 与 passport_csrf_token 在未登录时也会出现，不算登录凭据。
+_AUTH_COOKIES = {
+    "Doubao": ({"sessionid", "sessionid_ss", "sid_guard", "sid_token", "passport_auth"},
+               {"doubao.com", "www.doubao.com"}),
+    "ChatGLM": ({"chatglm_token"}, {"chatglm.cn"}),
+}
+
+
 def _auth_cookie(context, name):
-    # Doubao's auth cookie names are verified by its existing adapter. An
-    # arbitrary tracking cookie is never sufficient login evidence.
-    if name not in ("Doubao", "ChatGLM"):
+    if name not in _AUTH_COOKIES:
         return False
-    if name == "Doubao":
-        from web_drivers.doubao import _DOUBAO_AUTH_COOKIE_NAMES
-        names = set(_DOUBAO_AUTH_COOKIE_NAMES)
-        domains = ("doubao.com", "www.doubao.com")
-    else:
-        # Official ChatGLM token helper writes these cookies after authentication.
-        names = {"chatglm_token"}
-        domains = ("chatglm.cn",)
+    names, domains = _AUTH_COOKIES[name]
     return any(c.get("name") in names and c.get("value")
-               and (c.get("expires", -1) <= 0 or c["expires"] > time.time())
+               and ((c.get("expires") or -1) <= 0 or c["expires"] > time.time())
                and c.get("domain", "").lstrip(".") in domains
                for c in context.cookies())
 
@@ -136,7 +136,25 @@ def observe_account(name, page, login=False):
     return None
 
 
-def inspect_account(name, context, page):
+_ACCOUNT_ERRORS = {
+    "restricted": pool.WebAccountRestricted,
+    "rate_limited": pool.WebRateLimited,
+    "challenge": pool.WebVerificationRequired,
+    "logged_out": pool.WebLoginRequired,
+}
+
+
+def rejection_status(exc):
+    return next((code for code, error in _ACCOUNT_ERRORS.items() if isinstance(exc, error)), None)
+
+
+def _remember_rejection(name, exc):
+    # 先匹配子类。账号受限继承登录失效，不能引导用户反复登录。
+    status = rejection_status(exc)
+    return remember_status(name, status, str(exc) if status != "logged_out" else None)
+
+
+def inspect_account(name, context, page, *, require_token=False):
     """Inspect an already-open page without navigation or changing selection."""
     _validate(name)
     url = urlsplit(page.url if isinstance(page.url, str) else "")
@@ -150,166 +168,119 @@ def inspect_account(name, context, page):
     if observer:
         try:
             observer.raise_if_rejected()
-        except pool.WebVerificationRequired as exc:
-            return remember_status(name, "challenge", str(exc))
-        except pool.WebRateLimited as exc:
-            return remember_status(name, "rate_limited", str(exc))
-        except pool.WebAccountRestricted as exc:
-            return remember_status(name, "restricted", str(exc))
-        except pool.WebLoginRequired:
-            return remember_status(name, "logged_out")
+        except tuple(_ACCOUNT_ERRORS.values()) as exc:
+            return _remember_rejection(name, exc)
     if name == "DeepSeek" and url.path.rstrip("/") == "/banned":
         return remember_status(name, "restricted")
     if any(p in ("login", "signin", "sign_in", "sign-in") for p in url.path.lower().split("/")):
         return remember_status(name, "logged_out")
+    if require_token and name == "DeepSeek":
+        # 任务预检需同时确认输入框和有效 userToken，不能只凭设置页的账号图标。
+        from web_drivers.deepseek import _deepseek_login_state
+        ready = _deepseek_login_state(page)
+        status = "unknown" if ready is None else "ready" if ready else "logged_out"
+        return remember_status(name, status)
     facts = pool.safe_evaluate(page, _STATE_JS, name)
     if not isinstance(facts, dict):
         return remember_status(name, "unknown")
-    if facts.get("restricted"):
-        return remember_status(name, "restricted")
-    if facts.get("rateLimited"):
-        return remember_status(name, "rate_limited")
-    if facts.get("challenge"):
-        return remember_status(name, "challenge")
-    if facts.get("login"):
-        return remember_status(name, "logged_out")
+    for key, status in (("restricted", "restricted"), ("rateLimited", "rate_limited"),
+                        ("challenge", "challenge"), ("login", "logged_out")):
+        if facts.get(key):
+            return remember_status(name, status)
     if facts.get("composer") and (facts.get("credential") or facts.get("account")
                                   or _auth_cookie(context, name)):
         return remember_status(name, "ready")
     return remember_status(name, "unknown")
 
 
-def _visit(name, login, timeout, discover=False):
-    url = _validate(name)
-    if pool.profile_in_use() or pool.live_browsers() or not pool._browser_lock.acquire(blocking=False):
-        return remember_status(name, "busy")
-    visited = False
-    outcome = None
+def _record_visit(name, login, status):
+    """检查与引导各记一次，DeepSeek 的限流统计由响应观察器负责。"""
     try:
-        # Recheck under the launch lock; browser.start also holds the profile lease.
-        if pool.profile_in_use() or pool.live_browsers():
-            return remember_status(name, "busy")
-        with pool.create_browser(headless=not login) as browser:
-            visited = True
-            page = browser.context.new_page()
-            try:
-                observe_account(name, page, login=login)
-                from playwright.sync_api import TimeoutError as NavigationTimeout
-                try:
-                    if name != "Aizex":
-                        page.goto(url, wait_until="domcontentloaded", timeout=20000)
-                except NavigationTimeout:
-                    pass  # A usable SPA may render before navigation finishes.
-                if name == "Aizex":
-                    from web_drivers.aizex import enter_chat
-                    chat = enter_chat(browser.context, page, login=login,
-                                      timeout=timeout if login else 10)
-                    if chat is not page:
-                        page.close()
-                        page = chat
-                deadline = time.monotonic() + timeout
-                result = get_account_status(name)
-                while time.monotonic() < deadline:
-                    pool._check_cancel()
-                    result = inspect_account(name, browser.context, page)
-                    if result["status"] in ("ready", "restricted", "rate_limited"):
-                        if login and result["status"] == "ready":
-                            browser.save_storage_state()
-                        if discover and result["status"] == "ready":
-                            from web_drivers.capabilities import refresh_capabilities
-                            result["capabilities"] = refresh_capabilities(name, page)
-                            with _lock:
-                                _states[name] = dict(result)
-                        outcome = result
-                        return result
-                    if not login and result["status"] in ("logged_out", "challenge"):
-                        outcome = result
-                        return result
-                    page.wait_for_timeout(500)
-                outcome = result
-                return result
-            finally:
-                page.close()
-    except pool.WorkflowCancelled:
-        raise
-    except pool.ProfileBusy:
-        return remember_status(name, "busy")
-    except pool.WebLoginRequired as exc:
-        outcome = remember_status(name, "logged_out", str(exc))
-        return outcome
+        from core import route_metrics
+        if login:
+            route_metrics.record_login_trigger(provider=name, ok=status == "ready", event="setup:login")
+        else:
+            route_metrics.record_login_check(provider=name, status=status)
+        if status == "rate_limited" and name != "DeepSeek":
+            route_metrics.record_rate_limited(provider=name)
     except Exception:
-        # Browser errors can include page content/URLs. Keep status messages static.
-        outcome = remember_status(name, "unknown")
-        return outcome
-    finally:
-        if visited:
-            try:
-                from core import route_metrics
-                st = (outcome or {}).get("status") or "unknown"
-                if login:
-                    route_metrics.record_login_trigger(
-                        provider=name, ok=(st == "ready"), event="setup:login",
-                    )
-                else:
-                    route_metrics.record_login_check(provider=name, status=st)
-                if st == "rate_limited" and name != "DeepSeek":
-                    route_metrics.record_rate_limited(provider=name)
-            except Exception:  # noqa: BLE001
-                pass
-        pool._browser_lock.release()
+        pass
 
 
-def _inspect_in_context(name, context, timeout=8):
-    """在已有浏览器上下文内开临时页完成登录态检查（不开关浏览器实例）。"""
+def _inspect_in_context(name, context, timeout=8, *, login_browser=None, discover=False):
+    """独立登录窗口和任务浏览器使用相同的站点识别、状态轮询与临时页收尾。"""
+    from playwright.sync_api import TimeoutError as NavigationTimeout
     url = _validate(name)
-    outcome = None
+    login = login_browser is not None
     page = context.new_page()
+    result = None
     try:
-        observe_account(name, page, login=False)
-        from playwright.sync_api import TimeoutError as NavigationTimeout
-        try:
-            if name != "Aizex":
-                page.goto(url, wait_until="domcontentloaded", timeout=20000)
-        except NavigationTimeout:
-            pass
+        observe_account(name, page, login=login)
         if name == "Aizex":
             from web_drivers.aizex import enter_chat
-            chat = enter_chat(context, page, login=False, timeout=10)
+            chat = enter_chat(context, page, login=login, timeout=timeout if login else 10)
             if chat is not page:
                 page.close()
                 page = chat
-        deadline = time.monotonic() + timeout
-        result = get_account_status(name)
-        while time.monotonic() < deadline:
-            pool._check_cancel()
-            result = inspect_account(name, context, page)
-            if result["status"] in ("ready", "restricted", "rate_limited", "logged_out", "challenge"):
-                outcome = result
-                return result
-            page.wait_for_timeout(500)
-        outcome = result
-        return result
+        else:
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            except NavigationTimeout:
+                pass  # 导航超时后仍可能有完整可用的聊天页面。
+
+        strict = name == "DeepSeek" and not (login or discover)
+        for _ in page_polls(page, seconds=timeout, interval_ms=250 if strict else 500):
+            result = inspect_account(name, context, page, require_token=strict)
+            status = result["status"]
+            if status == "ready":
+                if login:
+                    login_browser.save_storage_state()
+                if discover:
+                    from web_drivers.capabilities import refresh_capabilities
+                    result["capabilities"] = refresh_capabilities(name, page)
+                    with _lock:
+                        _states[name] = dict(result)
+                break
+            if status in ("restricted", "rate_limited") or (
+                    not login and status in ("logged_out", "challenge")):
+                break
+        if result is None:
+            result = remember_status(name, "unknown")
     except pool.WorkflowCancelled:
         raise
-    except pool.WebLoginRequired as exc:
-        outcome = remember_status(name, "logged_out", str(exc))
-        return outcome
+    except tuple(_ACCOUNT_ERRORS.values()) as exc:
+        result = _remember_rejection(name, exc)
     except Exception:
-        outcome = remember_status(name, "unknown")
-        return outcome
+        # 不向界面转发可能包含页面内容或网址的原始浏览器异常。
+        result = remember_status(name, "unknown")
     finally:
         try:
             page.close()
         except Exception:
             pass
-        try:
-            from core import route_metrics
-            st = (outcome or {}).get("status") or "unknown"
-            route_metrics.record_login_check(provider=name, status=st)
-            if st == "rate_limited" and name != "DeepSeek":
-                route_metrics.record_rate_limited(provider=name)
-        except Exception:  # noqa: BLE001
-            pass
+        if result is not None:
+            _record_visit(name, login, result["status"])
+    return result
+
+
+def _visit(name, login, timeout, discover=False):
+    _validate(name)
+    if pool.profile_in_use() or pool.live_browsers() or not pool._browser_lock.acquire(blocking=False):
+        return remember_status(name, "busy")
+    try:
+        if pool.profile_in_use() or pool.live_browsers():
+            return remember_status(name, "busy")
+        with pool.create_browser(headless=not login) as browser:
+            return _inspect_in_context(name, browser.context, timeout,
+                                       login_browser=browser if login else None, discover=discover)
+    except pool.WorkflowCancelled:
+        raise
+    except pool.ProfileBusy:
+        return remember_status(name, "busy")
+    except Exception:
+        return remember_status(name, "unknown")
+    finally:
+        pool._browser_lock.release()
 
 
 def check_account_in_shared(name, timeout=8):
@@ -327,18 +298,23 @@ def login_account(name, timeout=300):
     return result["status"] == "ready", result["message"]
 
 
+def require_ready(name, state, *, allow_loading=False, logout_message=None):
+    """同一状态在设置检查与生成阶段产生相同的异常类型。加载时才允许继续等。"""
+    status = state.get("status", "unknown")
+    if status == "ready" or (status == "unknown" and allow_loading):
+        return state
+    error = _ACCOUNT_ERRORS.get(status, pool.WebLoginCheckError)
+    if status == "logged_out":
+        raise error(logout_message or f"{name} 网页需要重新登录")
+    message = state.get("message") or _MESSAGES.get(status, _MESSAGES["unknown"])
+    raise error(f"{name}：{message}" if name else message)
+
+
 def _result_to_logged_in(result):
-    if result["status"] == "ready":
-        return True
     if result["status"] == "logged_out":
         return False
-    if result["status"] == "restricted":
-        raise pool.WebAccountRestricted(result["message"])
-    if result["status"] == "rate_limited":
-        raise pool.WebRateLimited(result["message"])
-    if result["status"] == "challenge":
-        raise pool.WebVerificationRequired(result["message"])
-    raise pool.WebLoginCheckError(result["message"])
+    require_ready(None, result)
+    return True
 
 
 def logged_in(name):
@@ -347,3 +323,14 @@ def logged_in(name):
 
 def logged_in_shared(name):
     return _result_to_logged_in(check_account_in_shared(name))
+
+
+def account_entrypoints(name):
+    """将模块的两个公开登录入口绑定到该站点，避免依赖用户当前选中的全局驱动。"""
+    def web_llm_logged_in(use_shared_browser=False):
+        return logged_in_shared(name) if use_shared_browser else logged_in(name)
+
+    def login_web_flow(timeout=300):
+        return login_account(name, timeout=timeout)
+
+    return web_llm_logged_in, login_web_flow

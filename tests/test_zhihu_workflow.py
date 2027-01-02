@@ -47,6 +47,18 @@ class TestZhihuWorkflowDomOnly(unittest.TestCase):
         self.assertNotIn("load_coords", src)
 
 
+def _page(*answers):
+    browser = mock.Mock()
+    browser.page.url = "https://www.zhihu.com/question/10001"
+    browser.check_answerable.return_value = (True, "")
+    browser.get_primary_answer.side_effect = answers
+    return browser
+
+
+def _answer(likes=500, text="故事" * 1500):
+    return {"title": "故事标题", "answer": text, "footer": {"likes": likes}}
+
+
 class TestMaterialLikesGate(unittest.TestCase):
     """点赞门槛共享判定（batch 与 single 同源）。"""
 
@@ -109,34 +121,45 @@ class TestMaterialLikesGate(unittest.TestCase):
             story.MATERIAL_UNKNOWN_LIKES_POLICY = orig_policy
 
     def test_extract_content_applies_gate(self):
-        # single 路径（extract_content）必须应用同一门槛并重新选题
-        src = inspect.getsource(self.wf.extract_content)
-        self.assertIn("_material_likes_pass", src)
-        self.assertIn("likes_limit = self._adaptive_min_likes(attempt)", src)
-        self.assertIn("MATERIAL_MIN_LIKES", inspect.getsource(self.wf._adaptive_min_likes))
-        self.assertIn("重新选题", src)
-        # 串行路径：DOM 成功 return 之前判定（并行分支的门槛判定在
-        # _extract_auto_parallel 内，由 TestParallelExtract 覆盖）
-        last_return = src.rfind("return title, answer, footer, final_url")
-        self.assertLess(src.index("_material_likes_pass"), last_return)
+        from config import story
+        browser = _page(_answer(5), _answer(600))
+        with mock.patch.object(self.wf, "_browser", return_value=browser), \
+                mock.patch.object(self.wf, "select_topic") as retry, \
+                mock.patch.object(story, "ENABLE_MATERIAL_LIKES_GATE", True), \
+                mock.patch.object(story, "MATERIAL_MIN_LIKES", 200), \
+                mock.patch("core.reference_corpus.record_zhihu_reference") as save:
+            actual = self.wf.extract_content(fast_mode=True)
+        self.assertEqual(actual[2]["likes"], 600)
+        retry.assert_called_once()
+        save.assert_called_once()
+        self.assertEqual(save.call_args.kwargs["footer"]["likes"], 600)
 
     def test_batch_collection_applies_gate(self):
-        # batch 路径（collect_materials_batch）走统一的回答实证 verify_question_answers
-        src = inspect.getsource(self.wf.collect_materials_batch)
-        self.assertIn("verify_question_answers", src)
-        self.assertIn("回答实证未过", src)
+        from config import story
+        browser = _page()
+        q = {"href": browser.page.url, "title": "你见过最离奇的事是什么"}
+        browser.get_recommend_questions.return_value = [q]
+        with mock.patch.object(self.wf, "_browser", return_value=browser), \
+                mock.patch.object(story, "MAX_TOTAL_ATTEMPTS", 1), \
+                mock.patch("core.topic_ledger.is_published", return_value=False), \
+                mock.patch.object(self.wf, "_extract_batch_parallel", return_value=[{
+                    "q": q, "can_answer": True, **_answer(1)}]), \
+                mock.patch("core.topic_selector.verify_question_answers",
+                           return_value={"verified": False, "reject_reason": "likes"}) as verify:
+            self.assertEqual(self.wf.collect_materials_batch(1), [])
+        self.assertEqual(verify.call_args.kwargs["min_likes"], story.MATERIAL_MIN_LIKES)
+        self.assertEqual(verify.call_args.kwargs["min_answer_length"], story.MIN_ANSWER_LENGTH)
 
     def test_degradation_log_counts_gate_rejects(self):
-        # ★ 诊断性回归：重试耗尽报错时，错误信息必须带
-        #   点赞门槛拒绝次数（「其中 N 次被点赞门槛拒绝」），
-        #   否则用户无法区分「门槛卡死」与「答案质量问题」。
-        src = inspect.getsource(self.wf.extract_content)
-        self.assertIn("gate_reject_count = 0", src)
-        self.assertIn("gate_reject_count += 1", src)
-        self.assertIn("gate_reject_count} 次被点赞门槛拒绝", src)
-        # 计数在 DOM 重试循环内累加，重试耗尽后随错误信息抛出
-        self.assertLess(src.index("gate_reject_count += 1"),
-                        src.index("raise RuntimeError"))
+        from config import story
+        browser = _page(_answer(1), _answer(1))
+        with mock.patch.object(self.wf, "_browser", return_value=browser), \
+                mock.patch.object(self.wf, "select_topic"), \
+                mock.patch.multiple(story, MAX_TOPIC_RETRY=1, ENABLE_MATERIAL_LIKES_GATE=True, MATERIAL_MIN_LIKES=200), \
+                self.assertLogs("workflows.zhihu", level="WARNING") as logs, \
+                self.assertRaisesRegex(RuntimeError, "2 个候选被点赞门槛拒绝"):
+            self.wf.extract_content(fast_mode=True)
+        self.assertIn("2 次被点赞门槛拒绝", "\n".join(logs.output))
 
 
 class TestParallelExtract(unittest.TestCase):
@@ -155,77 +178,119 @@ class TestParallelExtract(unittest.TestCase):
         self.assertIn("PARALLEL_EXTRACT_LIMIT", __all__)
 
     def test_select_batch_opens_no_pages(self):
-        # 批量选题只召回与分配，不打开任何问题页（打开留给并行提取）
-        src = inspect.getsource(self.wf._select_batch)
-        self.assertIn("picked[:count]", src)
-        self.assertIn("recall_candidates", src)
-        self.assertIn("allocate_verify_batch", src)
-        self.assertIn("MAX_SELECT_SCREENS", src)
-        self.assertIn("RuntimeError", src)
-        self.assertNotIn("open_question", src)
-        self.assertNotIn("open_new_page", src)
-        self.assertNotIn("_pick_best(", src)  # 不调用 _pick_best（注释提及不算）
+        from core import topic_selector
+        browser = mock.Mock()
+        initial = [{"qid": "1"}, {"qid": "2"}]
+        recalled = {"live": initial}
+        with mock.patch.object(topic_selector, "recall_candidates", return_value=recalled) as recall, \
+                mock.patch.object(topic_selector, "allocate_verify_batch", return_value=initial) as allocate:
+            self.assertEqual(self.wf._select_batch(browser, count=1), initial[:1])
+        recall.assert_called_once()
+        allocate.assert_called_once_with(recalled, count=1)
+        self.assertFalse(browser.mock_calls, "分配阶段不能打开问题页或创建额外标签")
 
     def test_select_batch_filters_and_ranks(self):
-        # v6.7.0：三阶段多源召回 + 扩池滚动（不再使用标题关键词黑白名单）
-        src = inspect.getsource(self.wf._select_batch)
-        self.assertIn("recall_candidates", src)
-        self.assertIn("_dom_score", src)
-        self.assertIn("is_hot", src)
-        self.assertIn("scroll_feed", src)  # 候选不足滚动扩池
+        from config import story
+        from core import topic_selector, topic_ledger
+        browser = mock.Mock()
+        browser.get_recommend_questions.return_value = [
+            {"qid": "11", "title": "已答", "have_answer": True},
+            {"qid": "12", "title": "普通", "followers": 10000},
+            {"qid": "13", "title": "低分热门", "is_hot": True, "followers": 2},
+            {"qid": "14", "title": "高分热门", "is_hot": True, "followers": 900},
+            {"qid": "14", "title": "重复的题", "is_hot": True, "followers": 2},
+        ]
+        with mock.patch.object(topic_selector, "recall_candidates", return_value={"live": [{"qid": "11"}]}), \
+                mock.patch.object(topic_ledger, "is_published", return_value=False), \
+                mock.patch.object(story, "MAX_SELECT_SCREENS", 1):
+            batch = self.wf._select_batch(browser, count=3)
+        self.assertEqual([q["qid"] for q in batch], ["14", "13", "12"])
+        self.assertEqual(batch[0]["title"], "高分热门")
+        browser.scroll_feed.assert_called_once_with()
+        browser.open_question.assert_not_called()
 
     def test_extract_batch_parallel_uses_shared_context(self):
-        # 并行提取：共享 context 多 page + 先全部 goto 再逐个提取
-        src = inspect.getsource(self.wf._extract_batch_parallel)
-        self.assertIn("browser.context.new_page", src)
-        self.assertIn('wait_until="domcontentloaded"', src)
-        self.assertIn("browser.switch_page(p)", src)
-        self.assertIn("browser.check_answerable()", src)
-        self.assertIn("browser.get_primary_answer", src)
-        self.assertIn("p.close()", src)
-        # 结束后切回主 page，不改变调用方状态
-        self.assertIn("browser.switch_page(main_page)", src)
+        browser = _page(_answer())
+        browser.get_visible_answers = None
+        page = browser.context.new_page.return_value
+        q = dict(title="问题", href=browser.page.url)
+        result = self.wf._extract_batch_parallel(browser, [q])
+        page.goto.assert_called_once_with(q["href"], wait_until="domcontentloaded", timeout=mock.ANY)
+        self.assertEqual(browser.switch_page.call_args_list, [mock.call(page), mock.call(browser.page)])
+        browser.get_primary_answer.assert_called_once_with(min_length=1)
+        self.assertEqual(result[0]["answer"], _answer()["answer"])
+        page.close.assert_called_once()
 
     def test_extract_batch_parallel_isolates_failures(self):
-        # 单页失败只记录原因，不阻塞其他候选
-        src = inspect.getsource(self.wf._extract_batch_parallel)
-        self.assertIn("can_answer", src)
-        self.assertIn("results.append", src)
-        self.assertIn("打开失败", src)
+        browser = _page(_answer())
+        first, second, third = mock.Mock(), mock.Mock(), mock.Mock()
+        first.goto.side_effect = TimeoutError("打开失败")
+        browser.context.new_page.side_effect = [first, second, third]
+        browser.check_answerable.side_effect = [ValueError("加载失败"), (True, "")]
+        browser.get_visible_answers = None
+        questions = [dict(title="故事", href=str(i)) for i in range(3)]
+        result = self.wf._extract_batch_parallel(browser, questions)
+        self.assertEqual([r["can_answer"] for r in result], [False, True])
+        self.assertTrue(result[0]["extract_failed"])
+        for page in (first, second, third):
+            page.close.assert_called_once()
+        browser.switch_page.assert_called_with(browser.page)
 
     def test_extract_auto_parallel_uses_verify_and_single_select(self):
-        src = inspect.getsource(self.wf._extract_auto_parallel)
-        self.assertIn("_select_batch", src)
-        self.assertIn("PARALLEL_EXTRACT_LIMIT", src)
-        self.assertIn("attempted.update", src)
-        self.assertIn("verify_question_answers", src)
-        self.assertIn("select_best_verified", src)
-        self.assertIn("record_topic_decision", src)
-        # 整批全败返回 None（调用方整批重选）
-        self.assertIn("return None, gate_reject_count", src)
-        self.assertIn("normalize_question_url", src)
+        from config import story
+        browser = _page()
+        q = {"title": "标题", "href": browser.page.url}
+        attempted = set()
+        def select(items, **kwargs):
+            return items[0], {"decision_mode": "explore"}
+        with mock.patch.object(self.wf, "_select_batch", return_value=[q, q]), \
+                mock.patch.object(self.wf, "_extract_batch_parallel", return_value=[{
+                    "q": q, "can_answer": True, **_answer()}]) as extract, \
+                mock.patch.object(story, "TOPIC_MIN_VERIFIED_POOL", 1), \
+                mock.patch("core.topic_selector.verify_question_answers",
+                           return_value={"verified": True, "verification": {}, **_answer()}) as verify, \
+                mock.patch("core.topic_selector.select_best_verified", side_effect=select) as choose, \
+                mock.patch("core.topic_selector.load_recent_decision_modes", return_value=[]), \
+                mock.patch("core.topic_selector.load_recent_fingerprints", return_value=[]), \
+                mock.patch("core.topic_selector.record_topic_decision") as record:
+            result = self.wf._extract_auto_parallel(browser, attempted)
+        self.assertEqual(result[3], q["href"])
+        self.assertEqual(attempted, {q["href"]})
+        extract.assert_called_once_with(browser, [q])
+        self.assertEqual(verify.call_count, 1)
+        self.assertEqual(choose.call_count, 1)
+        self.assertTrue(record.call_args.kwargs["candidate_logs"][0]["selected"])
 
     def test_extract_content_parallel_branch_keeps_serial_path(self):
-        # auto 模式走并行批；manual/custom/fast_mode 保留原串行路径
-        src = inspect.getsource(self.wf.extract_content)
-        self.assertIn("parallel_enabled", src)
-        self.assertIn('not fast_mode and self._parallel_selection_enabled()', src)
-        self.assertIn("_extract_auto_parallel(", src)
-        self.assertIn("attempt=attempt", src)
-        self.assertIn("MAX_TOPIC_RETRY", src)
-        self.assertIn("self.select_topic(avoid=attempted)", src)
-        self.assertIn("browser.check_answerable()", src)
-        self.assertIn("browser.get_primary_answer", src)
+        browser = _page(_answer())
+        with mock.patch.object(self.wf, "_browser", return_value=browser), \
+                mock.patch.object(self.wf, "_parallel_selection_enabled", return_value=True), \
+                mock.patch.object(self.wf, "_extract_auto_parallel", return_value=("选题", "答", {}, "url", 0)) as run, \
+                mock.patch("core.topic_ledger.load_seen_urls", return_value={"已写"}), \
+                mock.patch("core.reference_corpus.record_zhihu_reference"):
+            self.assertEqual(self.wf.extract_content()[0], "选题")
+            self.assertEqual(self.wf.extract_content(fast_mode=True)[0], "故事标题")
+        run.assert_called_once_with(browser, {"已写"}, attempt=0)
+        browser.check_answerable.assert_called_once()
+        browser.get_primary_answer.assert_called_once()
 
     def test_batch_collection_uses_parallel_extract(self):
-        # 批量采集：标记全部候选后并行提取，统一走回答实证
-        src = inspect.getsource(self.wf.collect_materials_batch)
-        self.assertIn("self._extract_batch_parallel(browser, to_enter)", src)
-        self.assertIn('visited_titles.add(q["title"])', src)
-        self.assertIn("total_attempts += len(to_enter)", src)
-        self.assertIn("materials.append", src)
-        self.assertIn("MIN_ANSWER_LENGTH", src)
-        self.assertIn("verify_question_answers", src)
+        from config import story
+        browser = _page()
+        qs = [dict(href=f"https://www.zhihu.com/question/{k}", title=f"你经历过什么故事{k}") for k in (100, 200)]
+        browser.get_recommend_questions.return_value = [qs[0], *qs]
+        with mock.patch.object(self.wf, "_browser", return_value=browser), \
+                mock.patch.multiple(story, MAX_TOTAL_ATTEMPTS=2, BATCH_QUESTIONS_PER_PAGE=8), \
+                mock.patch("core.topic_ledger.is_published", return_value=False), \
+                mock.patch.object(self.wf, "_extract_batch_parallel", return_value=[
+                    {"q": q, "can_answer": True, "answer": q["title"]} for q in qs]) as extract, \
+                mock.patch("core.topic_selector.verify_question_answers", return_value={
+                    "verified": True, "verification": {"topics": ["小说"]}, **_answer()}):
+            result = self.wf.collect_materials_batch(5)
+        extract.assert_called_once_with(browser, qs)
+        self.assertEqual([m["index"] for m in result], [1, 2])
+        self.assertEqual([m["url"] for m in result], [q["href"] for q in qs])
+        self.assertEqual(result[1]["topic_meta"]["q_topics"], ["小说"])
 
 
 class TestZhihuWorkflowSemantics(unittest.TestCase):
@@ -371,35 +436,44 @@ class TestZhihuWorkflowSemantics(unittest.TestCase):
         self.assertIn("ZHIHU_RECOMMEND_URL", src)
 
     def test_extract_uses_check_answerable_and_dom_extract(self):
-        src = self._src("extract_content")
-        self.assertIn("check_answerable", src)     # DOM 检测「撤销删除」
-        self.assertIn("get_primary_answer", src)   # DOM 提取首答
-        self.assertIn("normalize_question_url", src)
+        browser = _page(_answer())
+        with mock.patch.object(self.wf, "_browser", return_value=browser), \
+                mock.patch("core.reference_corpus.record_zhihu_reference"):
+            result = self.wf.extract_content(fast_mode=True)
+        self.assertEqual(result[-1], browser.page.url)
+        browser.check_answerable.assert_called_once()
+        browser.get_primary_answer.assert_called_once_with(min_length=1)
 
     def test_extract_no_fallback_after_retry_exhausted(self):
-        src = self._src("extract_content")
-        # DOM 主通道在前；重试耗尽直接报错（无任何降级）
-        self.assertIn("get_primary_answer", src)
-        self.assertNotIn("_extract_answer_with_fallback", src)
-        self.assertIn("raise RuntimeError", src)
+        from config import story
+        browser = _page()
+        browser.check_answerable.return_value = (False, "无法回答")
+        with mock.patch.object(self.wf, "_browser", return_value=browser), \
+                mock.patch.object(story, "MAX_TOPIC_RETRY", 2), \
+                mock.patch.object(self.wf, "select_topic") as select, \
+                mock.patch.object(self.wf, "_record_unanswerable_if_permanent"), \
+                self.assertRaisesRegex(RuntimeError, "重试 3 次"):
+            self.wf.extract_content(fast_mode=True)
+        self.assertEqual(select.call_count, 2)
+        browser.get_primary_answer.assert_not_called()
 
     def test_extract_retopics_on_short_answer(self):
-        # 首答过短/不可回答时重新选题再试（MAX_TOPIC_RETRY 次），
-        # 参数来自 config.story（前端可配）
-        src = self._src("extract_content")
-        self.assertIn("select_topic", src)
-        self.assertIn("MAX_TOPIC_RETRY", src)
-        self.assertIn("MIN_ANSWER_LENGTH", src)
-        # 从 config.story 读取（单一事实来源），不硬编码次数
-        self.assertIn("from config.story import", src)
+        from config import story
+        browser = _page(_answer(text="短回答"), _answer(text="长一些的参考"))
+        with mock.patch.object(self.wf, "_browser", return_value=browser), \
+                mock.patch.multiple(story, MAX_TOPIC_RETRY=1, MIN_ANSWER_LENGTH=5, EXTRACT_ADAPTIVE_RELAX=False), \
+                mock.patch.object(self.wf, "select_topic") as select, \
+                mock.patch("core.reference_corpus.record_zhihu_reference"):
+            self.assertEqual(self.wf.extract_content(fast_mode=True)[1], "长一些的参考")
+        select.assert_called_once()
 
     def test_extract_retopic_excludes_attempted(self):
-        # ★ 回归：邀请回答/推荐页候选池固定时，重选必须排除已尝试
-        #   题目——否则每次重选同一题直到重试耗尽（用户线上复现：
-        #   「选到同一题 → 不满足 → 重选又同一题 → 选项耗尽」）。
-        src = self._src("extract_content")
-        self.assertIn("self.select_topic(avoid=attempted)", src)
-        self.assertIn("attempted.add(url)", src)
+        browser = _page(_answer(text=""), _answer())
+        with mock.patch.object(self.wf, "_browser", return_value=browser), \
+                mock.patch.object(self.wf, "select_topic") as select, \
+                mock.patch("core.reference_corpus.record_zhihu_reference"):
+            self.wf.extract_content(fast_mode=True, extra_avoid={"之前的问题"})
+        select.assert_called_once_with(avoid={browser.page.url, "之前的问题"})
 
     def test_select_topic_passes_avoid_down(self):
         # select_topic 的 avoid 必须传递到 auto/manual 两条分支
@@ -439,14 +513,18 @@ class TestZhihuWorkflowSemantics(unittest.TestCase):
         self.assertEqual(story.MAX_TOPIC_RETRY, 5)
 
     def test_extract_returns_final_url_for_publish(self):
-        # ★ 回归：不可回答重选题后，必须返回最终实际提取问题的 URL。
-        #   曾沿用首次选题 URL → 发布导航到被「撤销删除」跳过的旧题
-        #   而失败（找不到「写回答」按钮，E2E 线上事故）。
-        src = self._src("extract_content")
-        self.assertIn("final_url", src)
-        self.assertIn("normalize_question_url(browser.page.url) or url", src)
-        # 两条成功路径（DOM 成功 / 降级成功）都必须带 URL 返回
-        self.assertIn("return title, answer, footer, final_url", src)
+        browser = _page(_answer())
+        browser.check_answerable.side_effect = [(False, "已回答"), (True, "")]
+        final_url = "https://www.zhihu.com/question/20002"
+        def select(avoid):
+            self.assertIn(browser.page.url, avoid)
+            browser.page.url = final_url + "/answer/333"
+        with mock.patch.object(self.wf, "_browser", return_value=browser), \
+                mock.patch.object(self.wf, "select_topic", side_effect=select), \
+                mock.patch.object(self.wf, "_record_unanswerable_if_permanent"), \
+                mock.patch("core.reference_corpus.record_zhihu_reference") as record:
+            self.assertEqual(self.wf.extract_content(fast_mode=True)[-1], final_url)
+        self.assertEqual(record.call_args.kwargs["url"], final_url)
 
     def test_run_single_uses_extracted_url_not_initial(self):
         from workflows.base import WorkflowBase
@@ -462,28 +540,37 @@ class TestZhihuWorkflowSemantics(unittest.TestCase):
             workflow.publish.assert_called_once_with("稿件", "题", "final", "draft.md")
 
     def test_run_single_saves_draft_before_pass_decision(self):
-        # ★ 回归：故事在「判定是否达标」前就落盘 + on_story 回调。
-        #   格式校验已移入 generate_story_with_retry（反馈重试），但
-        #   契约不变：无论最终是否合格，生成结果都要先落盘并回调，
-        #   让 Web 控制台能看到（废稿也留档，用户不白等）。
         from workflows.base import WorkflowBase
-        src = inspect.getsource(WorkflowBase.run_single)
-        self.assertIn("generate_story_with_retry", src)
-        # 存盘与 on_story 回调都须先于「是否达标」判定（废稿也要进 UI）
-        self.assertLess(
-            src.index("md_path = self.save_story_file(story)"),
-            src.index("if not _pass:"))
-        self.assertLess(
-            src.index("on_story(story, md_path)"),
-            src.index("if not _pass:"))
-        # 合格才发布；不合规走废稿分支（不发布）
-        self.assertIn("self.publish(story, title, url, md_path)", src)
+
+        wf = WorkflowBase()
+        events = []
+        def save(story):
+            events.append(("save", story))
+            return "draft.md"
+
+        with mock.patch.multiple(
+            wf, _classic_material=mock.Mock(return_value=("题", "素材", {}, "最终网址")),
+            maybe_checkin_interact=mock.Mock(), generate_story_with_retry=mock.Mock(return_value=("废稿", False)),
+            save_story_file=save, publish=mock.Mock(),
+        ):
+            self.assertFalse(wf.run_single(on_story=lambda *args: events.append(args)))
+            wf.generate_story_with_retry.assert_called_once_with("题", "素材")
+            wf.publish.assert_not_called()
+        self.assertEqual(events, [("save", "废稿"), ("废稿", "draft.md")])
 
     def test_run_single_publish_reuses_saved_md_path(self):
-        # publish 复用已保存的 md_path，避免废稿/正稿重复落盘
         from workflows.base import WorkflowBase
-        src = inspect.getsource(WorkflowBase.run_single)
-        self.assertIn("self.publish(story, title, url, md_path)", src)
+
+        wf = WorkflowBase()
+        with mock.patch.multiple(
+            wf, _classic_material=mock.Mock(return_value=("题", "素材", {}, "最终网址")),
+            maybe_checkin_interact=mock.Mock(), generate_story_with_retry=mock.Mock(return_value=("成稿", True)),
+            save_story_file=mock.Mock(return_value="draft.md"), publish=mock.Mock(),
+            _record_diversity=mock.Mock(), _record_feedback=mock.Mock(),
+        ):
+            self.assertTrue(wf.run_single())
+            wf.save_story_file.assert_called_once_with("成稿")
+            wf.publish.assert_called_once_with("成稿", "题", "最终网址", "draft.md")
 
     def test_publish_uses_editor_write_channel(self):
         src = self._src("publish")
@@ -533,14 +620,27 @@ class TestAuthorInjectionInBase(unittest.TestCase):
         self.assertIn("author_profile", src)
         self.assertIn("_load_author_profile_or_none", src)
 
+    def _api_input(self, retry):
+        from workflows.base import WorkflowBase
+
+        workflow = WorkflowBase()
+        workflow.author = "测试作者"
+        recipe = {"genre": "测试题材"}
+        mat = {"index": 1, "title": "题", "answer": "素材", "recipe": recipe}
+        noop = lambda *_: None
+        with mock.patch("story_generation.generate_story_parallel", return_value=None) as generate, \
+                mock.patch("rich_progress.create_rich_progress", return_value=(None, None, None)):
+            if retry:
+                workflow._batch_retry_api([mat], [], noop, noop)
+            else:
+                workflow._batch_generate_api([mat], noop, noop)
+        generate.assert_called_once_with("题", "素材", 1, mock.ANY, recipe=recipe, author="测试作者")
+
     def test_batch_generate_api_passes_author(self):
-        src = self._src("_batch_generate_api")
-        self.assertIn('author=getattr(self, "author", None)', src)
+        self._api_input(False)
 
     def test_batch_retry_api_passes_author(self):
-        src = self._src("_batch_retry_api")
-        self.assertIn('author=getattr(self, "author", None)', src)
-        self.assertIn("mat.get('recipe')", src)  # 防配方参数被误改
+        self._api_input(True)
 
     def test_batch_web_serial_injects_author_profile(self):
         # DOM 化后批量生成统一走串行（旧并行已随 OCR 栈移除）；

@@ -17,12 +17,19 @@
 from __future__ import annotations
 
 import re
+from itertools import accumulate
 
 from core.story_text import (
+    _PAIR_ENDS,
+    _chapter_changes,
+    _outside_pairs,
+    count_chapter_headings,
+    fix_story_format,
     has_leading_structural_label,
     is_chapter_heading_line,
     story_content_issues,
     strip_structural_labels,
+    trim_excess_em_dashes,
 )
 
 # 可归一化的非标准章节行（仅在构成 1,2,3... 连续序列且 ≥3 节时转换）
@@ -102,31 +109,11 @@ def normalize_chapter_headings(text):
     if not text or not str(text).strip():
         return text
     lines = str(text).split("\n")
-    candidates = []
-    for idx, line in enumerate(lines):
-        parsed = _parse_chapter_candidate(line)
-        if parsed is not None:
-            candidates.append((idx, parsed[0], parsed[1]))
-    if not candidates:
-        return text
-    # 定位首个为 1 的起点并收集严格递增序列
-    start_pos = next((p for p, (_, num, _) in enumerate(candidates) if num == 1), None)
-    if start_pos is None:
-        return text
-    run = [candidates[start_pos]]
-    for item in candidates[start_pos + 1:]:
-        if item[1] == run[-1][1] + 1:
-            run.append(item)
-        else:
-            break
-    if len(run) < 3:
-        return text
-    changed = False
-    for idx, num, needs_norm in run:
-        if needs_norm:
-            lines[idx] = str(num)
-            changed = True
-    return "\n".join(lines) if changed else text
+    # 变体清理允许引言中先有其他数字，旧的裸章节恢复则要求首个数字就是 1。
+    changes = _chapter_changes(lines, _parse_chapter_candidate, seek_first=True)
+    for idx, number in changes:
+        lines[idx] = str(number)
+    return "\n".join(lines) if changes else text
 
 
 def _convert_line_quotes(line):
@@ -135,59 +122,32 @@ def _convert_line_quotes(line):
         return line
     # 先校验双弯引号 “...” 是否严格配对
     out = line
-    if "“" in out or "”" in out:
-        depth = 0
-        valid = True
+    # 先转双弯引号，再用已形成的外层「」判断单弯引号的层级。
+    # 两种引号分别校验，一种不平衡时保留该种原文，不影响另一种。
+    for opening, closing in (("“", "”"), ("‘", "’")):
+        if opening not in out or closing not in out:
+            continue
+        depth = corners = 0
+        chars = []
         for ch in out:
-            if ch == "“":
-                depth += 1
-            elif ch == "”":
+            if ch == closing:
                 depth -= 1
                 if depth < 0:
-                    valid = False
                     break
-        if valid and depth == 0:
-            chars = []
-            d = 0
-            for ch in out:
-                if ch == "“":
-                    chars.append("「" if d == 0 else "『")
-                    d += 1
-                elif ch == "”":
-                    d -= 1
-                    chars.append("」" if d == 0 else "』")
+            if ch == opening or ch == closing:
+                nested = depth > 0 if opening == "“" else corners > 0
+                if ch == opening:
+                    chars.append("『" if nested else "「")
+                    depth += 1
                 else:
-                    chars.append(ch)
-            out = "".join(chars)
-
-    # 再处理中文单弯引号 ‘...’：位于 「...」 内转 『...』，外部成对转 「...」
-    if "‘" in out or "’" in out:
-        sdepth = 0
-        valid_s = True
-        for ch in out:
-            if ch == "‘":
-                sdepth += 1
-            elif ch == "’":
-                sdepth -= 1
-                if sdepth < 0:
-                    valid_s = False
-                    break
-        if valid_s and sdepth == 0:
-            chars = []
-            outer_q = 0
-            for ch in out:
+                    chars.append("』" if nested else "」")
+            else:
                 if ch == "「":
-                    outer_q += 1
-                    chars.append(ch)
+                    corners += 1
                 elif ch == "」":
-                    outer_q = max(0, outer_q - 1)
-                    chars.append(ch)
-                elif ch == "‘":
-                    chars.append("『" if outer_q > 0 else "「")
-                elif ch == "’":
-                    chars.append("』" if outer_q > 0 else "」")
-                else:
-                    chars.append(ch)
+                    corners = max(0, corners - 1)
+                chars.append(ch)
+        if depth == 0:
             out = "".join(chars)
 
     # 同行配对的 ASCII 直双引号（仅限包裹含汉字对白且不在 HTML/JSON 标签内）
@@ -204,47 +164,6 @@ def convert_to_corner_quotes(text):
     return "\n".join(_convert_line_quotes(line) for line in str(text).split("\n"))
 
 
-def trim_excess_em_dashes(text, max_outside=3):
-    """克制正文区破折号 —— 泛滥：保留对话「」/『』/【】内打断用法，正文超出上限转为逗号。"""
-    if not text or "——" not in text:
-        return text
-    pairs = {"「": "」", "『": "』", "【": "】", "（": "）", "《": "》"}
-    # 第一遍：统计非引号正文区的 —— 次数
-    stack = []
-    outside_positions = []
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if ch in pairs:
-            stack.append(pairs[ch])
-            i += 1
-            continue
-        if stack and ch == stack[-1]:
-            stack.pop()
-            i += 1
-            continue
-        if ch == "—" and i + 1 < n and text[i + 1] == "—":
-            if not stack:
-                outside_positions.append(i)
-            i += 2
-            continue
-        i += 1
-    if len(outside_positions) <= max_outside:
-        return text
-    # 保留前 max_outside 处有节奏作用的破折号，其余正文破折号改为逗号
-    replace_set = set(outside_positions[max_outside:])
-    out = []
-    i = 0
-    while i < n:
-        if i in replace_set:
-            out.append("，")
-            i += 2
-        else:
-            out.append(text[i])
-            i += 1
-    return "".join(out)
-
-
 def _outer_split_points(para):
     """定位段落中安全的外层（嵌套深度 0）句末切分点。
 
@@ -254,43 +173,21 @@ def _outer_split_points(para):
       - 遇到 [。！？…]+[」』]（完整引号句子收尾），除非后文是紧跟的说话归属
         （如「我冲着空碑喊，『…』」或「他说。」），否则视为安全切分点（可让对话独立成段）。
     """
-    pairs = {"「": "」", "『": "』", "（": "）", "【": "】", "《": "》"}
-    closers = set(pairs.values())
-    stack = []
     points = []
-    n = len(para)
-    i = 0
-    while i < n:
-        ch = para[i]
-        if ch in pairs:
-            stack.append(pairs[ch])
-            i += 1
-            continue
-        if stack and ch == stack[-1]:
-            stack.pop()
-            if not stack and ch in ("」", "』") and i > 0 and para[i - 1] in "。！？…":
-                rest = para[i + 1:].lstrip()
-                if (rest
-                        and rest[0] not in "，,、；;：:。！？…"
-                        and not (
-                            _MID_QUOTE_BEAT_RE.match(rest)
-                            or _SPEAKER_TAG_AFTER_QUOTE_RE.match(rest)
-                        )):
-                    points.append(i + 1)
-            i += 1
-            continue
-        if not stack and ch in "。！？…":
-            j = i + 1
-            while j < n and para[j] in "。！？…":
-                j += 1
-            if j < n and para[j] in closers:
-                i = j
-                continue
-            if j < n:
-                points.append(j)
-            i = j
-            continue
-        i += 1
+    for i in _outside_pairs(para, quote_ends=True):
+        end = i + 1
+        if end == len(para):
+            break
+        if para[i] in "。！？…":
+            # 连续句末标点只取最后一个，后接闭括号则留给上层引文处理。
+            if para[end] not in "。！？…" and para[end] not in _PAIR_ENDS:
+                points.append(end)
+        elif para[i] in "」』" and i and para[i - 1] in "。！？…":
+            rest = para[end:].lstrip()
+            if (rest and rest[0] not in "，,、；;：:。！？…"
+                    and not _MID_QUOTE_BEAT_RE.match(rest)
+                    and not _SPEAKER_TAG_AFTER_QUOTE_RE.match(rest)):
+                points.append(end)
     return points
 
 
@@ -335,6 +232,12 @@ _NON_JOIN_MARKDOWN_RE = re.compile(r"^(?:#{1,6}\s+|[-*+]\s+|\d+[.)、]\s+|>\s*|`
 _DIALOGUE_LINE_START_CHARS = ("「", "『", "“", "‘", '"', "【")
 
 
+def _preserve_line_break(line):
+    """章节、分隔线、列表和引用各自独立成行。"""
+    return (is_chapter_heading_line(line) or bool(_DECORATIVE_DIVIDER_RE.fullmatch(line))
+            or bool(_NON_JOIN_MARKDOWN_RE.match(line)))
+
+
 def _merge_broken_single_newlines(raw_text):
     """保守修复明显属于同一句的逗号后/标点前单换行。
 
@@ -343,40 +246,20 @@ def _merge_broken_single_newlines(raw_text):
     blocks = re.split(r"\n[ \t\u3000]*\n+", raw_text)
     merged_blocks = []
     for block in blocks:
-        lines = [
-            ln.strip(" \t\u3000\u200b\u200c\u200d\ufeff")
-            for ln in block.split("\n")
-        ]
-        lines = [ln for ln in lines if ln]
-        if not lines:
-            continue
-        out = [lines[0]]
-        for nxt in lines[1:]:
-            prev = out[-1]
-            prev_is_meta = (
-                is_chapter_heading_line(prev)
-                or bool(_DECORATIVE_DIVIDER_RE.fullmatch(prev))
-                or bool(_NON_JOIN_MARKDOWN_RE.match(prev))
-            )
-            nxt_is_meta = (
-                is_chapter_heading_line(nxt)
-                or bool(_DECORATIVE_DIVIDER_RE.fullmatch(nxt))
-                or bool(_NON_JOIN_MARKDOWN_RE.match(nxt))
-                or nxt[0] in _DIALOGUE_LINE_START_CHARS
-            )
-            should_join = (
-                not prev_is_meta
-                and not nxt_is_meta
-                and (
-                    (prev.endswith(_CONTINUATION_TAIL_CHARS) and not prev.endswith(("」", "』", "”")))
-                    or nxt[0] in _CONTINUATION_HEAD_CHARS
-                )
-            )
-            if should_join:
-                out[-1] = prev + nxt
+        out = []
+        for raw_line in block.split("\n"):
+            line = raw_line.strip(" \t\u3000\u200b\u200c\u200d\ufeff")
+            if not line:
+                continue
+            if (out and (out[-1].endswith(_CONTINUATION_TAIL_CHARS)
+                         or line.startswith(_CONTINUATION_HEAD_CHARS))
+                    and not line.startswith(_DIALOGUE_LINE_START_CHARS)
+                    and not _preserve_line_break(out[-1]) and not _preserve_line_break(line)):
+                out[-1] += line
             else:
-                out.append(nxt)
-        merged_blocks.append("\n".join(out))
+                out.append(line)
+        if out:
+            merged_blocks.append("\n".join(out))
     return "\n\n".join(merged_blocks)
 
 
@@ -387,12 +270,8 @@ def split_zhihu_paragraphs(text, max_len=60, trigger_len=72):
     raw = str(text).replace("\r\n", "\n").replace("\r", "\n")
     raw = _merge_broken_single_newlines(raw)
     out_paras = []
-    for raw_line in raw.split("\n"):
-        # 剥离全角缩进（\u3000）与普通空格，严格顶格写
-        line = raw_line.strip(" \t\u3000\u200b\u200c\u200d\ufeff")
-        if not line:
-            continue
-        if _DECORATIVE_DIVIDER_RE.fullmatch(line):
+    for line in raw.split("\n"):
+        if not line or _DECORATIVE_DIVIDER_RE.fullmatch(line):
             continue
         out_paras.extend(_split_one_paragraph(line, max_len=max_len, trigger_len=trigger_len))
     return "\n\n".join(out_paras)
@@ -406,8 +285,6 @@ def auto_insert_section_numbers(text, *, min_chars=3000, min_sections=5, max_sec
       - 第 1 节放在前 ~100–200 字精炼导语之后，后续各节尽量落在非对话起的自然场景段边界；
       - 绝不改写任何正文文字，仅插入纯数字独占一行 1、2、3…。
     """
-    from core.story_text import count_chapter_headings
-
     if not text or not str(text).strip():
         return text
     cleaned = str(text).strip()
@@ -444,12 +321,7 @@ def auto_insert_section_numbers(text, *, min_chars=3000, min_sections=5, max_sec
     step = total_body / target_n
 
     # 2. 在每个目标字数边界附近挑选最自然的非对话起段位置
-    cum = []
-    acc = 0
-    for ln in body_lens:
-        acc += ln
-        cum.append(acc)
-
+    cum = list(accumulate(body_lens))
     cut_indices = [0]
     for sec_i in range(1, target_n):
         want = step * sec_i
@@ -495,7 +367,7 @@ def format_zhihu_story(text, *, max_para_len=60, trigger_para_len=72):
     """知乎体终稿标准化主入口（确定性、严格幂等、不掩盖元内容故障）。"""
     if not text or not str(text).strip():
         return text
-    raw = str(text).replace("\r\n", "\n").replace("\r", "\n").strip()
+    raw = fix_story_format(text)
     # 含明确模型元内容/JSON 泄漏的原样交回上游门禁拦截，绝不静默修饰掩盖
     if story_content_issues(raw):
         return raw

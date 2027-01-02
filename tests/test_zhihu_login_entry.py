@@ -12,7 +12,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 
 from applications.zhihu_story import browser_adapter as ba
-from webui import browser_tasks
+from workflows import browser_tasks
 from webui import server
 
 

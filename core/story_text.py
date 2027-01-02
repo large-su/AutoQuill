@@ -12,8 +12,7 @@ import json
 import logging
 import re
 
-# 兼容 re-export：历史调用方仍从 story_text 导入量化检测
-from core.detectors import check_quant_density  # noqa: F401
+from core import detectors as _detectors
 
 log = logging.getLogger(__name__)
 
@@ -27,16 +26,15 @@ log = logging.getLogger(__name__)
 PARA_LENGTH_THRESHOLD = 80
 
 
-# 检测器已收敛至 core/detectors.py；此处保留兼容 re-export。
-from core.detectors import (  # noqa: F401
-    check_numeric_overload,
-    check_quant_density,
-    check_scene_dump,
-    check_summary_opening,
-    QUANT_DENSITY_ARAB,
-    QUANT_DENSITY_CN,
-    QUANT_STACK_RATIO,
-)
+# 旧版工具从 story_text 读这些检测器和阈值。保留同一份函数和常量。
+check_numeric_overload = _detectors.check_numeric_overload
+check_quant_density = _detectors.check_quant_density
+check_scene_dump = _detectors.check_scene_dump
+check_summary_opening = _detectors.check_summary_opening
+is_chapter_heading_line = _detectors.is_chapter_heading_line
+QUANT_DENSITY_ARAB = _detectors.QUANT_DENSITY_ARAB
+QUANT_DENSITY_CN = _detectors.QUANT_DENSITY_CN
+QUANT_STACK_RATIO = _detectors.QUANT_STACK_RATIO
 
 # ============================================================
 # LLM 输出清洗
@@ -125,7 +123,7 @@ _MIXED_LATIN_ALLOWED = frozenset({
     "PowerPoint", "Python", "Java", "Linux", "Windows", "Dior", "Gucci",
     "Chanel", "Prada", "Hermes", "Tesla", "Nike", "Adidas", "Apple", "Google",
     "Amazon", "Uber", "Didi", "Android", "iOS", "macOS", "GitHub", "GitLab",
-    "OpenAI", "iPhone", "iPad", "Bilibili", "Taobao", "JD", "QQ", "BMW",
+    "OpenAI", "Bilibili", "Taobao", "JD", "QQ", "BMW",
     "Mercedes", "Audi", "Volvo", "Honda", "Toyota", "Nissan", "Ford", "Sony",
     "Samsung", "Huawei", "Xiaomi", "Lenovo", "Dell", "HP", "Intel", "AMD",
     "Nvidia", "Meta", "Microsoft", "Netflix", "Spotify", "Instagram",
@@ -137,6 +135,40 @@ _MIXED_LATIN_GLITCH_RE = re.compile(
 # 规则2：非引号内汉字紧夹英文词，且其后 8 字内出现明显「…不对，是」自纠错
 _MIXED_LATIN_CORRECTION_RE = re.compile(
     r'[\u4e00-\u9fff][A-Za-z]{2,}[\u4e00-\u9fff].{0,8}(?:…|\.{2,3}|——)\s*不对[，,]?\s*是')
+
+
+_STUDIO_SPINE_RE = re.compile(
+    r"^(?:===\s*(?:选定故事骨架|方案[123])\s*===|"
+    r"【(?:读者核心情绪|核心设定与人物关系|人物与声口|前135字开场画面|"
+    r"中段升温与关键转折|高潮与生活烟火余味|"
+    r"开篇强钩(?:（前150字）)?|分节局势翻转(?:（3到4次反转）)?|"
+    r"伏笔道具与高潮兑现|痛快收束与余味|"
+    r"题材底色与趣味点|前100字引子钩子|活人人设与声口|"
+    r"分节局势翻转与早爽点|核心悬念与高潮兑现|痛快收束与点赞余震)】)"
+)
+
+
+def _embedded_review_issues(text, unquoted):
+    """只认审核回执的实际结构，人物对白和故事中的普通 JSON 都放行。"""
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", unquoted):
+        start = match.start()
+        try:
+            payload, _ = decoder.raw_decode(text, start)
+        except ValueError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        verdict = payload.get("verdict")
+        scores = payload.get("scores")
+        if (isinstance(verdict, str) and verdict.strip().lower() in ("pass", "revise")
+                and isinstance(payload.get("issues"), list)):
+            yield {"code": "editor_payload", "message": "正文混入终稿审核JSON，请只保留故事正文",
+                   "offset": start}
+        elif (isinstance(scores, dict) and
+              {"feed_ctr", "emotional_craft", "continuity_logic", "ending_interact"} <= scores.keys()):
+            yield {"code": "studio_review_payload", "message": "正文混入 Studio 审稿 JSON，请只保留故事正文",
+                   "offset": start}
 
 
 def story_content_issues(text):
@@ -158,124 +190,70 @@ def story_content_issues(text):
         if isinstance(payload, (dict, list)):
             issues.append({'code': 'structured_payload',
                            'message': '返回的是模型结构化数据，请只输出故事正文', 'offset': 0})
-    lines = text.splitlines(keepends=True)
-    quoted_mask = _quoted_mask(text)
-    # 引号内的中英混排属于人物台词/设定，不按泄漏拦截；仅扫描非引号正文。
-    unquoted = "".join(
-        " " if inside else ch for ch, inside in zip(text, quoted_mask)
-    )
-    glitch_offsets = [
-        match.start() for match in _MIXED_LATIN_GLITCH_RE.finditer(unquoted)
-        if match.group(1) not in _MIXED_LATIN_ALLOWED
-    ]
-    glitch_offsets.extend(
-        match.start() for match in _MIXED_LATIN_CORRECTION_RE.finditer(unquoted)
-    )
-    if glitch_offsets:
-        issues.append({
-            "code": "mixed_latin_glitch",
-            "message": "正文疑似混入异常英文词元或中断纠错片段",
-            "offset": min(glitch_offsets),
-        })
-    # Editorial replies have a distinct schema. They must not survive when
-    # embedded between narrative paragraphs; ordinary in-world JSON and quoted
-    # dialogue remain valid. Only recognize the actual editor response schema.
-    if not issues:
-        decoder = json.JSONDecoder()
-        for candidate in re.finditer(r'\{', text):
-            start = candidate.start()
-            if quoted_mask[start]:
-                continue
-            try:
-                payload, _ = decoder.raw_decode(text, start)
-            except ValueError:
-                continue
-            if (isinstance(payload, dict)
-                    and isinstance(payload.get('verdict'), str)
-                    and payload['verdict'].strip().lower() in ('pass', 'revise')
-                    and isinstance(payload.get('issues'), list)):
-                issues.append({'code': 'editor_payload',
-                               'message': '正文混入终稿审核JSON，请只保留故事正文',
-                               'offset': start})
-            elif (isinstance(payload, dict)
-                    and isinstance(payload.get('scores'), dict)
-                    and {'feed_ctr', 'emotional_craft', 'continuity_logic',
-                         'ending_interact'} <= set(payload['scores'].keys())):
-                issues.append({'code': 'studio_review_payload',
-                               'message': '正文混入 Studio 审稿 JSON，请只保留故事正文',
-                               'offset': start})
-    _STUDIO_SPINE_RE = re.compile(
-        r"^(?:===\s*(?:选定故事骨架|方案[123])\s*===|"
-        r"【(?:读者核心情绪|核心设定与人物关系|人物与声口|前135字开场画面|"
-        r"中段升温与关键转折|高潮与生活烟火余味|"
-        r"开篇强钩(?:（前150字）)?|分节局势翻转(?:（3到4次反转）)?|"
-        r"伏笔道具与高潮兑现|痛快收束与余味|"
-        r"题材底色与趣味点|前100字引子钩子|活人人设与声口|"
-        r"分节局势翻转与早爽点|核心悬念与高潮兑现|痛快收束与点赞余震)】)"
-    )
-    offset = 0
-    for raw in lines:
-        line = raw.rstrip("\r\n")
-        stripped = line.strip()
-        unquoted = "".join(
-            " " if inside else ch
-            for ch, inside in zip(line, quoted_mask[offset:offset + len(line)])
-        )
-        unquoted_stripped = unquoted.strip()
-        unquoted_leading = len(unquoted) - len(unquoted.lstrip())
-        if stripped:
-            heading = _META_HEADING_RE.match(unquoted_stripped)
-            control_tag = _MODEL_CONTROL_TAG_RE.search(unquoted_stripped)
-            spine_tag = _STUDIO_SPINE_RE.match(unquoted_stripped)
-            if (heading or control_tag or spine_tag):
-                issues.append({"code": "meta_heading",
-                               "message": "检测到模型元标题/角色分隔符：请仅保留故事正文",
-                               "offset": offset + unquoted_leading})
-            elif (_is_meta_plan_line(unquoted_stripped)
-                  or _EXPLICIT_PLAN_RE.search(unquoted_stripped)):
-                issues.append({"code": "meta_plan",
-                               "message": "检测到未置于人物对白中的写作计划或用户要求复述",
-                               "offset": offset + unquoted_leading})
-        offset += len(raw)
 
-    # 只有全文最后一个非空行仍是说话提示才算未完成；中间的提示可由下一行对白补全。
-    last_nonempty = next((i for i in range(len(lines) - 1, -1, -1)
-                          if lines[i].strip()), None)
-    if last_nonempty is not None:
-        last_offset = sum(len(raw) for raw in lines[:last_nonempty])
-        last_line = lines[last_nonempty].rstrip("\r\n")
-        last_unquoted = "".join(
-            " " if inside else ch
-            for ch, inside in zip(
-                last_line, quoted_mask[last_offset:last_offset + len(last_line)]
-            )
-        )
-        last_stripped = last_unquoted.strip()
-        last_mask = quoted_mask[last_offset:last_offset + len(last_line)]
-        if (_TRAILING_SPEECH_RE.fullmatch(last_stripped)
-                and not any(last_mask)):
+    # 保持原字符索引。多行对白可能连换行都被遮住，只能按原文切行。
+    quoted = _quoted_mask(text)
+    unquoted = "".join(" " if inside else ch for ch, inside in zip(text, quoted))
+    first_glitch = next((m.start() for m in _MIXED_LATIN_GLITCH_RE.finditer(unquoted)
+                         if m.group(1) not in _MIXED_LATIN_ALLOWED), len(text))
+    correction = _MIXED_LATIN_CORRECTION_RE.search(unquoted)
+    if correction:
+        first_glitch = min(first_glitch, correction.start())
+    if first_glitch < len(text):
+        issues.append({"code": "mixed_latin_glitch",
+                       "message": "正文疑似混入异常英文词元或中断纠错片段",
+                       "offset": first_glitch})
+    if not issues and "{" in unquoted:
+        issues.extend(_embedded_review_issues(text, unquoted))
+
+    lines = text.splitlines(keepends=True)
+    last = next((i for i in reversed(range(len(lines))) if lines[i].strip()), None)
+    tail = _assistant_tail_start(lines)
+    tail_offset = None
+    offset = 0
+    for i, raw in enumerate(lines):
+        if i == tail:
+            tail_offset = offset
+        start, offset = offset, offset + len(raw)
+        end = start + len(raw.rstrip("\r\n"))
+        line = unquoted[start:end]
+        visible = line.strip()
+        if not visible:
+            continue
+        position = start + len(line) - len(line.lstrip())
+        if (_META_HEADING_RE.match(visible) or _MODEL_CONTROL_TAG_RE.search(visible)
+                or _STUDIO_SPINE_RE.match(visible)):
+            issues.append({"code": "meta_heading",
+                           "message": "检测到模型元标题/角色分隔符：请仅保留故事正文",
+                           "offset": position})
+        elif _is_meta_plan_line(visible) or _EXPLICIT_PLAN_RE.search(visible):
+            issues.append({"code": "meta_plan",
+                           "message": "检测到未置于人物对白中的写作计划或用户要求复述",
+                           "offset": position})
+        # 只检查原文最后一个非空行，中间的说话提示可由下一行对白补全。
+        if i == last and _TRAILING_SPEECH_RE.fullmatch(visible) and not any(quoted[start:end]):
             issues.append({"code": "unfinished_dialogue",
                            "message": "故事疑似停在人物说话提示后，缺少对白内容",
-                           "offset": last_offset + len(last_unquoted) - len(last_unquoted.lstrip())})
-
-    # 交付尾部必须对原始文本检查；清洗器只负责兼容既有已确认包装。
-    tail_index = _assistant_tail_start([line.rstrip("\r\n") for line in lines])
-    if tail_index < len(lines):
-        tail_offset = sum(len(line) for line in lines[:tail_index])
+                           "offset": position})
+    if tail_offset is not None:
         issues.append({"code": "assistant_tail",
                        "message": "检测到故事后的交付提问或续写菜单，请删除后重试",
                        "offset": tail_offset})
     return issues
 
 
+def _issue_summary(issues):
+    summary = "；".join(issue["message"] for issue in issues[:3])
+    if len(issues) > 3:
+        summary += f"（另有 {len(issues) - 3} 处）"
+    return summary
+
+
 def ensure_story_content(text):
     """无问题原样返回；存在明确元内容时抛出可重试的门禁错误。"""
     issues = story_content_issues(text)
     if issues:
-        summary = "；".join(issue["message"] for issue in issues[:3])
-        if len(issues) > 3:
-            summary += f"（另有 {len(issues) - 3} 处）"
-        raise StoryContentError("故事正文未通过内容门禁：" + summary, issues=issues)
+        raise StoryContentError("故事正文未通过内容门禁：" + _issue_summary(issues), issues=issues)
     return text
 
 
@@ -308,7 +286,14 @@ def _is_meta_plan_line(line):
 
 def _assistant_tail_start(lines):
     """定位故事之后的交付提问/快捷选项；不处理正文内的同类对白。"""
-    tail = [(i, line.strip()) for i, line in enumerate(lines) if line.strip()][-8:]
+    tail = []
+    for i in reversed(range(len(lines))):
+        line = lines[i].strip()
+        if line:
+            tail.append((i, line))
+            if len(tail) == 8:
+                break
+    tail.reverse()
     for pos, (index, line) in enumerate(tail):
         following = [value for _, value in tail[pos + 1:]]
         offer = (re.fullmatch(r'(?:还)?(?:需要|是否需要|要不要)我(?:再)?(?:帮|为)[你您].{0,160}[？?]', line)
@@ -369,12 +354,48 @@ _TRAILING_END_MARKER_RE = re.compile(
 )
 
 
+_LABEL_PADDING = " \t\u3000\u200b\ufeff"
+
+
+def _strip_opening_labels(lines, *, model_output=False):
+    """原地剥离连续的文首标签。只有模型输出清洗允许同时移除平台标签和标题。"""
+    padding = None if model_output else _LABEL_PADDING
+    following = sum(1 for raw in lines if raw.strip())
+    for idx, raw in enumerate(lines):
+        if raw.strip():
+            following -= 1
+        line = raw.strip(padding)
+        while line:
+            if model_output:
+                completed = _COMPLETION_LABEL_PREFIX_RE.match(line)
+                if completed:
+                    line = line[completed.end():].lstrip()
+                    lines[idx] = line
+                    continue
+                # 标题后至少还要有两行正文，章节编号不属于书名。
+                if following >= 2 and (_BOOK_TITLE_RE.fullmatch(line)
+                        or (_MARKDOWN_TITLE_RE.match(line) and not is_chapter_heading_line(line))):
+                    lines[idx] = ""
+                    break
+            if following and _STRUCTURAL_STANDALONE_RE.fullmatch(line):
+                lines[idx] = ""
+                break
+            prefix = _STRUCTURAL_INLINE_PREFIX_RE.match(line)
+            if not prefix:
+                return
+            rest = line[prefix.end():].lstrip()
+            if not rest and not following:  # 不能把仅剩的一行剥空。
+                return
+            lines[idx] = rest
+            line = rest.strip(padding)
+
+
 def has_leading_structural_label(text):
     """检测文首是否仍残留「导语：」「【导语】」「引子：」「正文：」等结构标签。"""
     if not text or not str(text).strip():
         return False
     for raw_line in str(text).replace('\r\n', '\n').replace('\r', '\n').split('\n'):
-        stripped = raw_line.strip(' \t\u3000\u200b\ufeff')
+        stripped = raw_line.strip(_LABEL_PADDING)
         if not stripped:
             continue
         return bool(
@@ -395,183 +416,73 @@ def strip_structural_labels(text):
     raw = str(text).replace('\r\n', '\n').replace('\r', '\n')
     lines = raw.split('\n')
 
-    # 1) 文首：剥离独立标签行或显式带冒号/括号/加粗前缀的「导语：」「引子：」「正文：」
-    idx = 0
-    n = len(lines)
-    while idx < n:
-        stripped = lines[idx].strip(' \t\u3000\u200b\ufeff')
-        if not stripped:
-            idx += 1
-            continue
-        remaining_nonempty = sum(1 for ln in lines[idx + 1:] if ln.strip())
-        if _STRUCTURAL_STANDALONE_RE.fullmatch(stripped) and remaining_nonempty >= 1:
-            lines[idx] = ''
-            idx += 1
-            continue
-        m = _STRUCTURAL_INLINE_PREFIX_RE.match(stripped)
-        if m:
-            rest = stripped[m.end():].lstrip()
-            if rest:
-                lines[idx] = rest
-                continue
-            if remaining_nonempty >= 1:
-                lines[idx] = ''
-                idx += 1
-                continue
-        break
+    _strip_opening_labels(lines)
 
-    # 2) 第 1 节标题前后：清理插在导语与第 1 节之间的独立「正文 / 正文：/【正文】」行，
-    #    以及紧跟第 1 节首行前的「正文：」前缀。
-    nonempty_idx = [i for i, ln in enumerate(lines) if ln.strip()]
-    for pos, line_i in enumerate(nonempty_idx):
-        s = lines[line_i].strip(' \t\u3000\u200b\ufeff')
-        if is_chapter_heading_line(s):
-            # 第 1 节之前紧邻的一行若是独立「正文」标签，删除
-            if pos > 0:
-                prev_i = nonempty_idx[pos - 1]
-                prev_s = lines[prev_i].strip(' \t\u3000\u200b\ufeff')
-                if _STRUCTURAL_BODY_ONLY_STANDALONE_RE.fullmatch(prev_s):
-                    lines[prev_i] = ''
-            # 第 1 节之后第一行若有「正文：」前缀，剥离前缀
-            if pos + 1 < len(nonempty_idx):
-                next_i = nonempty_idx[pos + 1]
-                next_s = lines[next_i].strip(' \t\u3000\u200b\ufeff')
-                bm = _STRUCTURAL_BODY_INLINE_PREFIX_RE.match(next_s)
-                if bm and next_s[bm.end():].lstrip():
-                    lines[next_i] = next_s[bm.end():].lstrip()
-            break
+    # 第 1 节之前仅删独占一行的「正文」，之后仅去掉带后文的「正文：」前缀。
+    nonempty = [i for i, line in enumerate(lines) if line.strip()]
+    pos = next((pos for pos, idx in enumerate(nonempty)
+                if is_chapter_heading_line(lines[idx].strip(_LABEL_PADDING))), None)
+    if pos is not None:
+        if pos + 1 < len(nonempty):
+            after = nonempty[pos + 1]
+            line = lines[after].strip(_LABEL_PADDING)
+            prefix = _STRUCTURAL_BODY_INLINE_PREFIX_RE.match(line)
+            if prefix:
+                rest = line[prefix.end():].lstrip()
+                if rest:
+                    lines[after] = rest
+        if pos:
+            before = nonempty[pos - 1]
+            if _STRUCTURAL_BODY_ONLY_STANDALONE_RE.fullmatch(lines[before].strip(_LABEL_PADDING)):
+                lines[before] = ""
+                nonempty.pop(pos - 1)
 
-    # 3) 文末独立「（完）」「【全文完】」「全文完」标签（仅在正文至少 3 个非空行时）
-    nonempty_idx = [i for i, ln in enumerate(lines) if ln.strip()]
-    if len(nonempty_idx) >= 3:
-        last_i = nonempty_idx[-1]
-        last_s = lines[last_i].strip(' \t\u3000\u200b\ufeff')
-        if _TRAILING_END_MARKER_RE.fullmatch(last_s):
-            lines[last_i] = ''
+    # 清理后至少保留两行，短文本中的「（完）」可能就是正文。
+    if len(nonempty) >= 3:
+        last = nonempty[-1]
+        if _TRAILING_END_MARKER_RE.fullmatch(lines[last].strip(_LABEL_PADDING)):
+            lines[last] = ""
 
     cleaned = '\n'.join(lines).strip()
     return cleaned if cleaned else text.strip()
 
 
+_OPENING_NOISE_RE = re.compile(
+    r"^(?:收到|好的|明白|了解|没问题|(?i:ok))[\s！!。.，,]*$"
+    r"|^(?:以下是|下面是|接下来|我来|让我|现在开始|那么|根据您|根据你|按照您|按照你)"
+    r"|(?:为您|给您|为你|给你)(?:创作|撰写|编写|写作)"
+    r"|^[-=*]{3,}$"
+)
+_END_NOISE_RE = re.compile(
+    r"(?:希望您|希望你|如果您|如果你).*(?:喜欢|满意|需要|修改)"
+    r"|(?:如有|如需|需要).*(?:修改|调整|意见|建议)"
+    r"|(?:以上就是|以上是|故事到此)"
+    r"|(?:期待您|欢迎).*(?:反馈|评论|点赞)"
+    r"|^[-=*]{3,}$"
+)
+
+
 def clean_story_output(text):
-    """
-    清洗 LLM 生成的故事文本：
-    1. 去除开头的废话（"收到""好的""以下是为您创作的故事"等）
-    1.5 去除开头的「写作计划」式元说明（"我将贴合…风格，遵守…要求"）
-    1.6 去除文首独立的平台完结标签、非章节 Markdown 标题、书名号标题
-    2. 去除结尾的废话、交付提问与快捷选项
-    3. 去除 DeepSeek R1 的 <think> 标签
-    """
+    """按原顺序移除思考标签、首尾交付话术、完结标签及非章节标题。"""
     if not text:
         return text
-
-    # 去除 <think>...</think> 标签
-    text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
-
-    lines = text.split('\n')
-
-    # --- 去除开头废话 ---
-    start_noise = [
-        re.compile(r'^(收到|好的|明白|了解|没问题|OK|ok)[\s！!。.，,]*$', re.IGNORECASE),
-        re.compile(r'^(以下是|下面是|接下来|我来|让我|现在开始|那么)'),
-        re.compile(r'(为您|给您|为你|给你)(创作|撰写|编写|写作)'),
-        re.compile(r'^(根据您|根据你|按照您|按照你)'),
-        re.compile(r'^[-=*]{3,}$'),  # 分隔线
-    ]
-
-    start_idx = 0
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        is_noise = (any(p.search(stripped) for p in start_noise)
-                    or _is_meta_plan_line(stripped))
-        if is_noise:
-            start_idx = i + 1
-        else:
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    lines = text.split("\n")
+    start, end = 0, _assistant_tail_start(lines)
+    while start < end:
+        first = lines[start].strip()
+        if first and not (_OPENING_NOISE_RE.search(first) or _is_meta_plan_line(first)):
             break
-
-    # --- 去除结尾废话 ---
-    end_noise = [
-        re.compile(r'(希望您|希望你|如果您|如果你).*(喜欢|满意|需要|修改)'),
-        re.compile(r'(如有|如需|需要).*(修改|调整|意见|建议)'),
-        re.compile(r'^[-=*]{3,}$'),
-        re.compile(r'(以上就是|以上是|故事到此)'),
-        re.compile(r'(期待您|欢迎).*(反馈|评论|点赞)'),
-    ]
-
-    end_idx = _assistant_tail_start(lines)
-    for i in range(end_idx - 1, start_idx - 1, -1):
-        stripped = lines[i].strip()
-        if not stripped:
-            continue
-        is_noise = any(p.search(stripped) for p in end_noise)
-        if is_noise:
-            end_idx = i
-        else:
+        start += 1
+    while end > start:
+        last = lines[end - 1].strip()
+        if last and not _END_NOISE_RE.search(last):
             break
+        end -= 1
 
-    # --- 文首平台完结标签 / 孤立标题清洗（保守：仅文首，且仅确认有正文） ---
-    while start_idx < end_idx:
-        # 跳过文首空行，定位第一条正文
-        first = start_idx
-        while first < end_idx and not lines[first].strip():
-            first += 1
-        if first >= end_idx:
-            start_idx = first
-            break
-        start_idx = first
-        stripped = lines[first].strip()
-
-        # 1) 平台完结标签：整行或行首前缀，去掉前缀后保留后续正文
-        label_match = _COMPLETION_LABEL_PREFIX_RE.match(stripped)
-        if label_match:
-            rest = stripped
-            while True:
-                match = _COMPLETION_LABEL_PREFIX_RE.match(rest)
-                if not match:
-                    break
-                rest = rest[match.end():].lstrip()
-            if not rest:
-                start_idx = first + 1
-                continue
-            lines[first] = rest
-            start_idx = first
-            continue
-
-        body_lines_after = sum(
-            1 for line in lines[first + 1:end_idx] if line.strip()
-        )
-
-        # 2) 非章节 Markdown 标题（须后方还有 >=2 个非空正文行）
-        if (_MARKDOWN_TITLE_RE.match(stripped)
-                and not is_chapter_heading_line(stripped)
-                and body_lines_after >= 2):
-            start_idx = first + 1
-            continue
-
-        # 3) 书名号标题行（整行匹配，且后方还有 >=2 个非空正文行）
-        if _BOOK_TITLE_RE.fullmatch(stripped) and body_lines_after >= 2:
-            start_idx = first + 1
-            continue
-
-        # 4) 结构标签（「导语：」「【导语】」「引子：」「正文：」等，保守仅文首）
-        if _STRUCTURAL_STANDALONE_RE.fullmatch(stripped) and body_lines_after >= 1:
-            start_idx = first + 1
-            continue
-        sm = _STRUCTURAL_INLINE_PREFIX_RE.match(stripped)
-        if sm:
-            rest = stripped[sm.end():].lstrip()
-            if rest:
-                lines[first] = rest
-                start_idx = first
-                continue
-            if body_lines_after >= 1:
-                start_idx = first + 1
-                continue
-        break
-
-    cleaned = '\n'.join(lines[start_idx:end_idx]).strip()
+    body = lines[start:end]
+    _strip_opening_labels(body, model_output=True)
+    cleaned = "\n".join(body).strip()
     if len(cleaned) < len(text) * 0.5 and len(text) > 200:
         log.warning("清洗后内容大幅缩短，使用原文")
         return text.strip()
@@ -583,145 +494,64 @@ def clean_story_output(text):
 # 格式后处理（生成后、检测前自动修复）
 # ============================================================
 
+_PAIRS = {"「": "」", "（": "）", "【": "】", "《": "》", "『": "』"}
+_PAIR_ENDS = frozenset(_PAIRS.values())
+
+
+def _outside_pairs(text, *, quote_ends=False):
+    """遍历引号和括号外的位置，排版分段还可取最外层的闭合引号。未闭合时保护到文末。"""
+    stack = []
+    for index, char in enumerate(text):
+        if char in _PAIRS:
+            stack.append(_PAIRS[char])
+        elif stack and char == stack[-1]:
+            stack.pop()
+            if quote_ends and not stack and char in "」』":
+                yield index
+        elif not stack and (not quote_ends or char not in _PAIR_ENDS):
+            yield index
+
+
 def enforce_short_sentences(text):
-    """
-    状态机驱动的智能断句：仅在非嵌套区域内对句末标点插入换行。
-
-    避免朴素正则"见到。！？就切"的问题——引号「」、括号（）、
-    方括号【】、书名号《》『』内的标点不会被误切。
-
-    算法：用一个栈追踪嵌套的成对标点。
-    遇到开符号 → 压入对应的闭符号。
-    遇到闭符号 → 若匹配栈顶则弹出。
-    遇到句末标点（。！？）且栈为空 → 在此断句（插入 \\n\\n）。
-    """
+    """旧版可选排版工具。只对引号和括号外的句尾补足空行。"""
     if not text:
         return text
-
-    PAIRS = {
-        '「': '」',   # 「 → 」
-        '（': '）',   # （ → ）
-        '【': '】',   # 【 → 】
-        '《': '》',   # 《 → 》
-        '『': '』',   # 『 → 』
-    }
-    SENTENCE_ENDS = {'。', '！', '？'}  # 。！？
-
-    result = []
-    stack = []       # 期望的闭合符号栈
-    i = 0
-    n = len(text)
-
-    while i < n:
-        ch = text[i]
-
-        # 开符号 → 进入嵌套
-        if ch in PAIRS:
-            stack.append(PAIRS[ch])
-            result.append(ch)
-            i += 1
+    parts, start = [], 0
+    for index in _outside_pairs(text):
+        if text[index] not in "。！？" or index + 1 == len(text):
             continue
+        end = index + 1
+        if not text.startswith("\n\n", end):
+            parts.append(text[start:end])
+            parts.append("\n" if text[end] == "\n" else "\n\n")
+            start = end
+    parts.append(text[start:])
+    return "".join(parts)
 
-        # 闭符号 → 若匹配栈顶则退出嵌套
-        if stack and ch == stack[-1]:
-            stack.pop()
-            result.append(ch)
-            i += 1
-            continue
 
-        # 句末标点且不在嵌套内 → 断句
-        if ch in SENTENCE_ENDS and not stack:
-            result.append(ch)
-            # 检查后续是否已有换行
-            j = i + 1
-            if j < n:
-                if text[j] == '\n':
-                    # 已有换行，确保至少两个
-                    newline_count = 0
-                    while j < n and text[j] == '\n':
-                        newline_count += 1
-                        j += 1
-                    if newline_count == 1:
-                        result.append('\n')  # 补一个 → 双换行
-                    # >=2 个换行时不追加
-                else:
-                    # 没有换行 → 插入双换行
-                    result.append('\n\n')
-            # 文本末尾的标点不需要追加任何东西
-            i += 1
-            continue
-
-        result.append(ch)
-        i += 1
-
-    return ''.join(result)
+def trim_excess_em_dashes(text, max_outside=3):
+    """正文只保留前 max_outside 个破折号，对话或括号里的打断不计入额度。"""
+    if not text or "——" not in text:
+        return text
+    positions = []
+    for index in _outside_pairs(text):
+        if text.startswith("——", index) and (not positions or index >= positions[-1] + 2):
+            positions.append(index)
+    if len(positions) <= max_outside:
+        return text
+    parts, start = [], 0
+    for index in positions[max_outside:]:
+        parts.extend((text[start:index], "，"))
+        start = index + 2
+    parts.append(text[start:])
+    return "".join(parts)
 
 
 def replace_em_dashes(text):
-    """
-    将非对话区域内的破折号 —— 替换为逗号。
-
-    AI 生成的中文故事常常过度使用 —— 作为插入语连接符，
-    这是最容易被识别的 AI 写作痕迹。对话「」内的 ——
-    （如「等等——」表示打断）予以保留，其余全部替换为 ，。
-    """
-    if not text or '——' not in text:
-        return text
-
-    PAIRS = {
-        '「': '」',
-        '（': '）',
-        '【': '】',
-        '《': '》',
-        '『': '』',
-    }
-
-    result = []
-    stack = []
-    i = 0
-    n = len(text)
-
-    while i < n:
-        ch = text[i]
-
-        if ch in PAIRS:
-            stack.append(PAIRS[ch])
-            result.append(ch)
-            i += 1
-            continue
-
-        if stack and ch == stack[-1]:
-            stack.pop()
-            result.append(ch)
-            i += 1
-            continue
-
-        # 破折号 ——（U+2014 U+2014，两个连续的 em dash）
-        if ch == '—' and i + 1 < n and text[i + 1] == '—' and not stack:
-            result.append('，')
-            i += 2  # 跳过两个字符
-            continue
-
-        # 单个 —— 也处理（有些 AI 输出只用一个）
-        if ch == '—' and i + 1 < n and text[i + 1] == '—' and stack:
-            # 在对话内，保留
-            result.append('——')
-            i += 2
-            continue
-
-        result.append(ch)
-        i += 1
-
-    return ''.join(result)
+    """旧版可选排版工具，替换全部外层破折号。"""
+    return trim_excess_em_dashes(text, max_outside=0)
 
 
-# ============================================================
-# 章节标题识别（规范形态 + 丢语法通道的容错形态）
-# ============================================================
-# 规范形态是 prompt 要求的 ## **N**。但网页端把 markdown 渲染成 DOM 后，
-# 只读 innerText 的通道会只剩裸章节号（DeepSeek 2026-09-19 事故：12 篇稿子
-# 无一含 ## **，格式校验「章节 0 个」必扣 4 分，通道满分只剩 6/10），
-# 老一代模型也可能写「第一章」。三种形态都认，避免合规稿被误判。
 _CHAPTER_MD_RE = re.compile(r'##\s*\*\*\d+\*\*')
 _CHAPTER_CN_MD_LINE_RE = re.compile(r'##\s*\*\*[一二三四五六七八九十百千万零两]+\*\*')
 _CHAPTER_PLAIN_LINE_RE = re.compile(
@@ -730,20 +560,6 @@ _CHAPTER_PLAIN_LINE_RE = re.compile(
     r'|\d{1,2}'
     r')\s*$'
 )
-# 引言判定的「章节标题行」：规范形态 / 「第一章」 / 裸章节号（独占一行）
-_CHAPTER_HEAD_LINE_RE = re.compile(
-    r'^(?:'
-    r'#{1,6}\s*\*{0,2}(?:\d+|[一二三四五六七八九十百千万零两]+)\*{0,2}'
-    r'|#{1,6}\s*第\s*[0-9一二三四五六七八九十百千万零两]+\s*[章节回]'
-    r'|第\s*[0-9一二三四五六七八九十百千万零两]+\s*[章节回]'
-    r'|\d{1,2}'
-    r')\s*$'
-)
-
-
-def is_chapter_heading_line(line):
-    """Recognize a whole heading line; prose after a number remains prose."""
-    return bool(_CHAPTER_HEAD_LINE_RE.fullmatch(line.strip()))
 
 
 def count_chapter_headings(text):
@@ -753,7 +569,7 @@ def count_chapter_headings(text):
     同一行只算一次（规范形态不会与容错形态重复匹配）。
     """
     n = 0
-    for line in (text or "").split(chr(10)):
+    for line in (text or "").split("\n"):
         s = line.strip()
         if not s:
             continue
@@ -761,6 +577,25 @@ def count_chapter_headings(text):
                 or _CHAPTER_PLAIN_LINE_RE.match(s)):
             n += 1
     return n
+
+
+def _chapter_changes(lines, parse, *, seek_first):
+    """只有从 1 连续到至少 3 才返回修改位置，已规范的标号参与计数但不重写。"""
+    changes = []
+    count = 0
+    for idx, line in enumerate(lines):
+        candidate = parse(line)
+        if candidate is None:
+            continue
+        number, needs_change = candidate
+        if number != count + 1:
+            if seek_first and not count:
+                continue
+            break
+        count += 1
+        if needs_change:
+            changes.append((idx, number))
+    return changes if count >= 3 else []
 
 
 def restore_bare_chapter_headings(text):
@@ -775,22 +610,17 @@ def restore_bare_chapter_headings(text):
     """
     if not text or not text.strip():
         return text
-    lines = text.split(chr(10))
-    idx = [i for i, l in enumerate(lines)
-           if re.fullmatch(r"\d{1,2}", l.strip())]
-    if not idx or int(lines[idx[0]].strip()) != 1:
-        return text
-    run = [idx[0]]
-    for i in idx[1:]:
-        if int(lines[i].strip()) == int(lines[run[-1]].strip()) + 1:
-            run.append(i)
-        else:
-            break
-    if len(run) < 3:
-        return text
-    for i in run:
-        lines[i] = "## **%d**" % int(lines[i].strip())
-    return chr(10).join(lines)
+
+    def bare_number(line):
+        stripped = line.strip()
+        if re.fullmatch(r"\d{1,2}", stripped):
+            return int(stripped), True
+
+    lines = text.split("\n")
+    changes = _chapter_changes(lines, bare_number, seek_first=False)
+    for idx, number in changes:
+        lines[idx] = f"## **{number}**"
+    return "\n".join(lines) if changes else text
 
 
 def fix_story_format(text):
@@ -813,9 +643,7 @@ def validate_story_format(text):
         return 0, False, {"原因": "空文本"}
     issues = story_content_issues(text)
     if issues:
-        details = {"内容": "；".join(issue["message"] for issue in issues[:3])}
-        if len(issues) > 3:
-            details["内容"] += f"（另有 {len(issues) - 3} 处）"
+        details = {"内容": _issue_summary(issues)}
         log.info("  故事正文可用性：0/10 ✗含明确非故事/元内容")
         return 0, False, details
     log.info("  故事正文可用性：10/10 ✓可用（文学质量由独立评分/编辑负责）")

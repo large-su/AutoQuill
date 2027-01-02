@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from core import paths
-from webui import published
+from workflows.creator import published
 import applications.zhihu_story.browser_adapter as browser_adapter
 from config import story as story_config
 
@@ -66,8 +66,8 @@ class FeedbackRefreshIntegrationTest(unittest.TestCase):
         self.old_root = paths.DATA_ROOT
         paths.DATA_ROOT = str(self.tmp)
         self.patches = [
-            mock.patch.object(published, "_DATA_DIR", self.tmp / "data"),
-            mock.patch("webui.browser_tasks._DASH_REFRESH", {
+            mock.patch("workflows.creator._snapshot.data_dir", return_value=self.tmp / "data"),
+            mock.patch("workflows.browser_tasks._DASH_REFRESH", {
                 "status": "idle", "progress": "", "count": 0, "pct": None,
                 "error": "", "need_login": False,
             }),

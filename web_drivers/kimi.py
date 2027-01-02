@@ -1,5 +1,5 @@
-from config import WEB_DRIVERS
-from web_drivers.text_chat import ConfiguredTextChatDriver, generic_logged_in, generic_login
+from web_drivers.account_status import account_entrypoints
+from web_drivers.text_chat import ConfiguredTextChatDriver
 
 
 class KimiDriver(ConfiguredTextChatDriver):
@@ -38,6 +38,4 @@ class KimiDriver(ConfiguredTextChatDriver):
         return self
 
 
-def web_llm_logged_in(use_shared_browser=False):
-    return generic_logged_in("Kimi", WEB_DRIVERS["Kimi"], use_shared_browser=use_shared_browser)
-def login_web_flow(timeout=300): return generic_login("Kimi", timeout)
+web_llm_logged_in, login_web_flow = account_entrypoints(KimiDriver.provider_name)

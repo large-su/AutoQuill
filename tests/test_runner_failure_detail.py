@@ -28,14 +28,14 @@ class RunnerFailureDetailTest(unittest.TestCase):
                 runner = TaskRunner()
                 with patch('workflows.zhihu.ZhihuWorkflow', return_value=workflow), \
                         patch('config.LLM_MODE', 'api'), \
-                        patch('webui.run_manager._llm_configured', return_value=True), \
+                        patch('workflows.runner._llm_configured', return_value=True), \
                         patch('web_drivers.reset_driver'), \
                         patch('web_drivers.browser_pool.close_shared_browser'):
                     runner._run_task(_RunSpec(mode=mode))
                 self.assertEqual(runner.status()['state'], 'error')
                 self.assertIn('9 批候选均未通过故事适配筛选', runner.status()['message'])
                 from automation import executor
-                with patch('webui.run_manager.runner', runner), \
+                with patch('workflows.runner.runner', runner), \
                         patch.object(runner, 'start', return_value=None), \
                         patch.object(executor, '_browser_busy', return_value=[]), \
                         patch('web_drivers.browser_pool.profile_in_use', return_value=False), \
@@ -83,14 +83,14 @@ class RunnerFailureDetailTest(unittest.TestCase):
         runner = TaskRunner()
         with patch('workflows.zhihu.ZhihuWorkflow', return_value=workflow), \
                 patch('config.LLM_MODE', 'api'), \
-                patch('webui.run_manager._llm_configured', return_value=True), \
+                patch('workflows.runner._llm_configured', return_value=True), \
                 patch('web_drivers.reset_driver'), \
                 patch('web_drivers.browser_pool.close_shared_browser'):
             runner._run_task(_RunSpec(mode='single'))
         self.assertEqual(runner.status()['state'], 'error')
         self.assertIn('编辑复核的原文证据无法核对', runner.status()['message'])
         from automation import executor
-        with patch('webui.run_manager.runner', runner), \
+        with patch('workflows.runner.runner', runner), \
                 patch.object(runner, 'start', return_value=None), \
                 patch.object(executor, '_browser_busy', return_value=[]), \
                 patch('web_drivers.browser_pool.profile_in_use', return_value=False), \
@@ -106,14 +106,14 @@ class RunnerFailureDetailTest(unittest.TestCase):
         runner = TaskRunner()
         with patch('workflows.zhihu.ZhihuWorkflow', return_value=workflow), \
                 patch('config.LLM_MODE', 'api'), \
-                patch('webui.run_manager._llm_configured', return_value=True), \
+                patch('workflows.runner._llm_configured', return_value=True), \
                 patch('web_drivers.reset_driver'), \
                 patch('web_drivers.browser_pool.close_shared_browser'):
             runner._run_task(_RunSpec(mode='clean'))
         self.assertEqual(runner.status()['state'], 'error')
         self.assertIn('原文证据无法核对', runner.status()['message'])
         from automation import executor
-        with patch('webui.run_manager.runner', runner), \
+        with patch('workflows.runner.runner', runner), \
                 patch.object(runner, 'start', return_value=None), \
                 patch.object(executor, '_browser_busy', return_value=[]), \
                 patch('web_drivers.browser_pool.profile_in_use', return_value=False), \

@@ -17,20 +17,21 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
-from automation.model import normalize_plan
+from automation.model import day_state, initial_plan, normalize_plan
 from core.atomic_file import atomic_write_text
+from core.jsonl import append_row, rows_from
 
 log = logging.getLogger(__name__)
 
-_CACHE_LOCK = threading.Lock()
+_CACHE_LOCK = threading.RLock()
 
 
 def _file_fingerprint(path: Path):
     try:
         st = path.stat()
-        return (str(path.resolve()), st.st_mtime_ns, st.st_size)
-    except OSError:
-        return (str(path.resolve()), None, None)
+        return os.fspath(path.resolve()), (st.st_mtime_ns, st.st_size, st.st_ino)
+    except FileNotFoundError:
+        return os.fspath(path.resolve()), None
 
 
 def _state_dir() -> Path:
@@ -64,19 +65,20 @@ def _atomic_write(path: Path, text: str, attempts: int = 3):
     最终仍失败只告警不抛（当日排班/计划丢了可以重建，不该让自动化崩掉）。
     """
     try:
-        atomic_write_text(path, text, attempts=attempts)
+        return atomic_write_text(path, text, attempts=attempts)
     except OSError as exc:
         log.warning("写入失败（%s）：%s", path.name, exc)
+        return False
 
 
 def load_plan() -> dict:
     """读计划（归一化后返回）。读取异常只告警回退，绝不写入缓存。"""
     with _CACHE_LOCK:
-        path, mtime_ns, size = _file_fingerprint(plan_file())
-        if mtime_ns is None:
-            return normalize_plan({"schedule_mode": "independent"})
         try:
-            plan = _read_plan(path, mtime_ns, size)
+            path, revision = _file_fingerprint(plan_file())
+            if revision is None:
+                return initial_plan()
+            plan = _read_plan(path, revision)
         except Exception as exc:      # noqa: BLE001
             log.warning("自动化计划读取失败，已回退默认：%s", exc)
             return normalize_plan({})
@@ -84,7 +86,7 @@ def load_plan() -> dict:
 
 
 @lru_cache(maxsize=1)
-def _read_plan(path, mtime_ns, size):
+def _read_plan(path, revision):
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
     return normalize_plan(raw)
@@ -99,27 +101,32 @@ def save_plan(plan: dict) -> dict:
     return plan
 
 
+def set_enabled(enabled):
+    """启停仅切换总开关，读改写期间不能覆盖用户刚保存的排班参数。"""
+    with _CACHE_LOCK:
+        plan = load_plan()
+        plan["enabled"] = enabled
+        return save_plan(plan)
+
+
 def load_day(day: str) -> dict:
     """读当日排班（不存在返回空骨架）。"""
     path = day_file(day)
     if not path.exists():
-        return {"date": day, "plan_hash": "", "schedule": [], "counters": {},
-                "rescheduled": 0, "notes": []}
+        return day_state(day)
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
     except Exception as exc:          # noqa: BLE001
         log.warning("当日排班读取失败，按空骨架处理：%s", exc)
-        return {"date": day, "plan_hash": "", "schedule": [], "counters": {},
-                "rescheduled": 0, "notes": ["读取失败：" + str(exc)]}
+        return day_state(day, notes=["读取失败：" + str(exc)])
     if (not isinstance(data, dict)
             or not isinstance(data.get("schedule", []), list)
             or not all(isinstance(job, dict) for job in data.get("schedule", []))
             or not isinstance(data.get("counters", {}), dict)
             or not isinstance(data.get("notes", []), list)):
         log.warning("当日排班字段类型无效，按空骨架处理：%s", path.name)
-        return {"date": day, "plan_hash": "", "schedule": [], "counters": {},
-                "rescheduled": 0, "notes": ["读取失败：排班字段类型无效"]}
+        return day_state(day, notes=["读取失败：排班字段类型无效"])
     data.setdefault("schedule", [])
     data.setdefault("counters", {})
     data.setdefault("notes", [])
@@ -152,13 +159,13 @@ def _recover_day_evidence(day, data):
         data.setdefault("recovered_duplicates", []).extend(duplicates)
     successes = {}
     for row in load_ledger(day):
-        if row.get("status") == "done" and not row.get("dry_run"):
-            successes[row.get("key")] = row
+        if row.get("key") and row.get("status") == "done" and not row.get("dry_run"):
+            successes[row["key"]] = row
     for job in data["schedule"]:
         row = successes.get(job.get("key"))
-        if row and not job.get("dry_run"):
+        if row and row.get("type", job.get("type")) == job.get("type") and not job.get("dry_run"):
             job["status"] = "done"
-            for field in ("started_at", "finished_at"):
+            for field in ("started_at", "finished_at", "produced_qid"):
                 if row.get(field):
                     job[field] = row[field]
             job["note"] = row.get("message") or job.get("note", "")
@@ -166,17 +173,18 @@ def _recover_day_evidence(day, data):
 
 
 def save_day(day: str, data: dict):
-    _atomic_write(day_file(day), json.dumps(data, ensure_ascii=False, indent=2))
+    return _atomic_write(day_file(day), json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def append_ledger(entry: dict):
     """台账追加一行（作业生命周期：计划/开始/结束/跳过/需要人工）。"""
     try:
         with _CACHE_LOCK:
-            with open(ledger_file(), "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            append_row(ledger_file(), entry, sync=bool(entry.get("publication_pending")))
             _read_ledger.cache_clear()
     except Exception as exc:          # noqa: BLE001
+        if entry.get("publication_pending"):
+            raise OSError("无法保存发布记录，请在知乎核实结果并检查本地存储") from exc
         log.warning("自动化台账写入失败（不影响执行）：%s", exc)
 
 
@@ -190,33 +198,53 @@ def load_ledger(day: str = "", limit: int = 0) -> list:
 
     读取异常（如临时文件锁）绝不缓存，避免后续读永久返回空台账。
     """
-    with _CACHE_LOCK:
-        path, mtime_ns, size = _file_fingerprint(ledger_file())
-        if mtime_ns is None:
-            return []
-        try:
-            rows = _read_ledger(path, mtime_ns, size)
-        except (OSError, UnicodeError) as exc:
-            log.warning("自动化台账读取失败：%s", exc)
-            return []
-    # Filter and slice the private rows before copying the caller's subset.
+    rows, by_day, _ = _ledger_data()
     if day:
-        rows = [row for row in rows if str(row.get("day", "")) == day]
+        rows = by_day.get(day, [])
     return copy.deepcopy(rows[-limit:] if limit and limit > 0 else rows)
 
 
+def _ledger_data(*, strict=False):
+    with _CACHE_LOCK:
+        try:
+            path, revision = _file_fingerprint(ledger_file())
+            if revision is not None:
+                return _read_ledger(path, revision)
+        except (OSError, UnicodeError) as exc:
+            if strict:
+                raise RuntimeError("暂时无法读取自动化台账核对上次发布，未点击发布") from exc
+            log.warning("自动化台账读取失败：%s", exc)
+    return [], {}, {}
+
+
 @lru_cache(maxsize=1)
-def _read_ledger(path, mtime_ns, size):
-    rows = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            try:
-                row = json.loads(line)
-            except ValueError:
+def _read_ledger(path, revision):
+    """一个文件版本只扫描一次，同时索引日期和未核销的提交。旧台账没有标记，不受影响。"""
+    rows, by_day, pending = [], {}, {}
+    with open(path, "rb") as stream:
+        for row in rows_from(stream):
+            rows.append(row)
+            by_day.setdefault(str(row.get("day", "")), []).append(row)
+            if row.get("type") != "publish_drafts" or row.get("dry_run"):
                 continue
-            if isinstance(row, dict):
-                rows.append(row)
-    return rows
+            # 同一排班键可能在改计划后复用，只有本次提交的终态能解除对应保护。
+            attempt = (str(row.get("key")), str(row.get("started_at")))
+            mark = row.get("publication_pending")
+            if isinstance(mark, dict) and mark.get("qid") and mark.get("fingerprint"):
+                pending[attempt] = mark
+            elif row.get("status") == "done" or row.get("publication_rejected"):
+                pending.pop(attempt, None)
+    return rows, by_day, pending
+
+
+def pending_publications(account):
+    """只跳过当前账号仍待确认的同题同文，不阻塞其它库存或用户在站内自行处理。"""
+    pending = {}
+    for mark in _ledger_data(strict=True)[2].values():
+        if account and mark.get("account") and mark["account"] != account:
+            continue
+        pending.setdefault(str(mark["qid"]), set()).add(str(mark["fingerprint"]))
+    return pending
 
 
 def done_counts(day: str) -> dict:
@@ -237,14 +265,17 @@ def done_counts(day: str) -> dict:
         if row.get("status") != "done" or row.get("dry_run"):
             continue
         t = row.get("type")
-        n = int(row.get("units") or 1)
+        try:
+            n = max(1, int(row.get("units") or 1))
+        except (TypeError, ValueError, OverflowError):
+            n = 1  # 旧台账缺少有效单位时仍算一笔已完成回执。
         counts[t] = counts.get(t, 0) + n
     # 线上校核：只对「线上有等价物」的任务类型生效；读不到时原样返回台账数字
     try:
         from core import progress as _progress
         snap = _progress.load(day)
         if snap is not None:
-            for t in list(counts) + list(_progress.SITE_COUNTED_TYPES):
+            for t in counts.keys() | set(_progress.SITE_COUNTED_TYPES):
                 merged = _progress.merge_counts(t, counts.get(t, 0), snap, day=day)
                 if merged:
                     counts[t] = merged

@@ -26,6 +26,10 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+if __package__ in (None, ""):
+    sys.path.insert(0, str(ROOT))
+
+from tools.source_snapshot import tracked_snapshot
 OLD_VERSION = "5.0.4"
 
 
@@ -87,26 +91,6 @@ def pid_alive(pid: int) -> bool:
         return bool(kernel.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value == 259)
     finally:
         kernel.CloseHandle(handle)
-
-
-def tracked_snapshot(destination: Path) -> None:
-    """Copy only Git-tracked files, so no local configuration or user data leaks in."""
-    result = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT,
-                            check=True, capture_output=True)
-    for raw_name in result.stdout.split(b"\0"):
-        if not raw_name:
-            continue
-        relative = Path(os.fsdecode(raw_name))
-        source = ROOT / relative
-        target = destination / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
-    # The current host template is intentionally copied even if it has not yet
-    # been committed when this verifier is invoked locally.
-    host = ROOT / "core" / "update_host.ps1"
-    target_host = destination / "core" / "update_host.ps1"
-    target_host.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(host, target_host)
 
 
 def replace_version(snapshot: Path, version: str) -> None:

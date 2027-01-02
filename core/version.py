@@ -1,8 +1,3 @@
-# ============================================================
-# core/version.py — 版本号单一事实来源
-#
-# 引用方：main.py banner、webui/server.py（首启引导 /api/setup/status）、
-# README、installer/AutoQuill.iss、发布 tag（V<VERSION>）
-# ============================================================
+"""显示版本、安装包、更新和发布流程共用的版本号。"""
 
-VERSION = "7.3.1"
+VERSION = "8.0.0"

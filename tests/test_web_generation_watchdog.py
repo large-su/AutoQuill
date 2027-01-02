@@ -3,7 +3,7 @@ import threading
 import unittest
 from unittest import mock
 
-from webui import run_manager
+from workflows import runner as run_manager
 
 
 class _OneTick:
@@ -22,8 +22,8 @@ class GenerationWatchdogTests(unittest.TestCase):
                 "generations": {1: sample}, "last_generation_check": sample["at"]}
 
     def watch(self, control, now):
-        with mock.patch("webui.run_manager.time.time", return_value=now), \
-                mock.patch.object(run_manager, "_last_log_ts", [0]):
+        control["last_log_ts"] = 0
+        with mock.patch("workflows.runner.time.time", return_value=now):
             run_manager.TaskRunner()._watchdog(run_manager._RunSpec(mode="single"), control)
 
     def test_healthy_long_generation_survives_250_seconds_without_logs(self):

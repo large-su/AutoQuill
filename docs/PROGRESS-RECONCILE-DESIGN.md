@@ -55,7 +55,7 @@ core/progress.py        纯逻辑，不碰浏览器、不认识 automation
     merge_counts(ledger_done, snapshot)   → 计数只在这里合并
     save(snapshot) / load(day)   落 data/state/progress.json
 
-webui/site_progress.py  编排：读页面 → 交给 core → 落盘 → 记差异
+workflows/creator/site_progress.py  编排：读页面 → 交给 core → 落盘 → 记差异
     refresh_progress(browser, force=False) -> ProgressSnapshot | None
     load_progress(day) -> ProgressSnapshot | None     （纯读，不碰浏览器）
 
@@ -76,7 +76,7 @@ webui/browser_progress.py  只有 DOM/接口原语（JS 常量 + 一次调用）
 
 ```
 apps.zhihu_story.browser_*  ──┐
-                              ├─→ webui/site_progress.py ──→ core/progress.py（唯一计数真源）
+                              ├─→ workflows/creator/site_progress.py ──→ core/progress.py（唯一计数真源）
 automation/executor.py ───────┘                                     ↑
                                                                     │ 只读
                                             automation/store.py ────┘

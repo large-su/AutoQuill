@@ -93,6 +93,13 @@ class TestFingerprints(unittest.TestCase):
             C.classify(["故事"], C.fingerprint_weight(hits), True),
             C.VERDICT_LIKELY)
 
+    def test_retired_v7_prompts_remain_recognizable(self):
+        text = "你是一位故事创作技法分析师。请从以下知乎高赞故事中提炼【抽象创作配方】。"
+        hits = C.match_fingerprints(text)
+        self.assertIn("故事创作技法分析师", hits)
+        self.assertIn("【抽象创作配方】", hits)
+        self.assertGreaterEqual(C.fingerprint_weight(hits), C.CONFIRM_WEIGHT)
+
     def test_fingerprint_literals_exist_in_repo(self):
         """指纹字面量必须来自仓库真实提示词（防手抖写错字）。
 

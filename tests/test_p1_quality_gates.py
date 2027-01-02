@@ -147,7 +147,7 @@ class AdaptiveThresholdTest(unittest.TestCase):
 class EngagementRateTest(unittest.TestCase):
 
     def test_rates_per_day(self):
-        from webui.published import _engagement_rates
+        from workflows.creator.published import _engagement_rates
         today = datetime.date.today()
         pd = (today - datetime.timedelta(days=3)).isoformat()
         r = _engagement_rates({
@@ -159,7 +159,7 @@ class EngagementRateTest(unittest.TestCase):
         self.assertAlmostEqual(r["engagement_per_day"], round(14.5 / 3, 2))
 
     def test_bad_date_gives_zero(self):
-        from webui.published import _engagement_rates
+        from workflows.creator.published import _engagement_rates
         r = _engagement_rates({"publish_date": "", "likes": 9})
         self.assertEqual(r["likes_per_day"], 0.0)
         self.assertEqual(r["engagement_per_day"], 0.0)

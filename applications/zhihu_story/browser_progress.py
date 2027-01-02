@@ -2,7 +2,7 @@
 # browser_progress.py — 进度事实的**只读**页面原语
 #
 # 分层：本模块只负责「去页面上把原始数据取回来」，不做任何解析与判断——
-# 解析在 core/progress.py（纯逻辑、可单测），落盘与差异在 webui/site_progress.py。
+# 解析在 core/progress.py（纯逻辑、可单测），落盘与差异在 workflows/creator/site_progress.py。
 # 这样接口改版时只需要动这一个文件，且删掉 webui 也不影响 core 的单测。
 #
 # 数据源（2026-09-28 真机确认，都是创作中心自己在用的正式接口）：

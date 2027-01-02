@@ -5,7 +5,7 @@ import unittest
 from datetime import datetime
 from unittest import mock
 
-from webui import published
+from workflows.creator import published
 
 
 class FeedbackRefreshTest(unittest.TestCase):
@@ -24,11 +24,11 @@ class FeedbackRefreshTest(unittest.TestCase):
             return [{"aid": "1"}]
         self.scrape = mock.patch.object(published, "scrape", side_effect=_scrape)
         self.scrape_mock = self.scrape.start()
-        self.clear = mock.patch("webui.browser_tasks.clear_zhihu_login_stale")
+        self.clear = mock.patch("workflows.browser_tasks.clear_zhihu_login_stale")
         self.clear.start()
         self.find = mock.patch("core.evolution.find_refresh", return_value=None)
         self.find.start()
-        self.dash = mock.patch("webui.browser_tasks._DASH_REFRESH", {
+        self.dash = mock.patch("workflows.browser_tasks._DASH_REFRESH", {
             "status": "idle", "progress": "", "count": 0, "pct": None,
             "error": "", "need_login": False,
         })

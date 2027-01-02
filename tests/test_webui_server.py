@@ -316,10 +316,10 @@ class TestServerAPI(unittest.TestCase):
         import config
         runner = server.TaskRunner()
         spec = server._RunSpec(mode="generate")
-        with mock.patch.object(config, "LLM_MODE", "api"):
+        with mock.patch.multiple(config, LLM_MODE="api", LLM_API_KEY="sk-your-placeholder"):
             with mock.patch.object(
                     config, "_load_provider_config",
-                    return_value={"apiKey": "sk-your-placeholder"}):
+                    return_value={"apiKey": "valid-other"}):
                 with mock.patch.object(runner, "_dispatch") as m:
                     runner._run_task(spec)
         self.assertEqual(runner.state, "error")
@@ -331,10 +331,10 @@ class TestServerAPI(unittest.TestCase):
         import config
         runner = server.TaskRunner()
         spec = server._RunSpec(mode="generate")
-        with mock.patch.object(config, "LLM_MODE", "api"):
+        with mock.patch.multiple(config, LLM_MODE="api", LLM_API_KEY="sk-real-key-123"):
             with mock.patch.object(
                     config, "_load_provider_config",
-                    return_value={"apiKey": "sk-real-key-123"}):
+                    return_value={"apiKey": "sk-your-other"}):
                 with mock.patch.object(runner, "_dispatch",
                                        return_value=True) as m:
                     runner._run_task(spec)
@@ -922,9 +922,17 @@ class TestSetupEndpoints(unittest.TestCase):
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             "config", "llm_providers.example.json")
         config._PROVIDERS_FILE = cls.dst
+        state = mock.patch.object(config, "_WEBUI_MODEL_FILE", os.path.join(cls.tmp, "settings.json"))
+        state.start()
+        cls.addClassCleanup(state.stop)
         cls.client = TestClient(server.app)
 
     def setUp(self):
+        import config
+        fields = ("LLM_PROVIDER", "LLM_MODEL_ID", "LLM_API_BASE_URL", "LLM_API_MODEL", "LLM_PROVIDER_CONFIG",
+                  "LLM_API_KEY", "LLM_API_EXTRA_BODY", "LLM_API_MAX_TOKENS", "KB_PROVIDER_CONFIG", "KB_LLM_API_KEY",
+                  "KB_LLM_BASE_URL", "KB_LLM_MODEL", "KB_LLM_EXTRA_BODY")
+        self.enterContext(mock.patch.multiple(config, **{k: getattr(config, k) for k in fields}))
         # 每个测试重置为 example（占位 key）状态，避免写 key 测试污染顺序
         with open(self._src, encoding="utf-8") as f:
             providers = json.load(f)
@@ -1077,20 +1085,16 @@ class TestSetupEndpoints(unittest.TestCase):
         fake.status_code = 200
         fake.json.return_value = {"choices": [
             {"message": {"content": "连接成功"}}]}
-        # 连接测试前需通过 API Key 就绪校验（示例配置是占位 key，
-        # 这里按「已填有效 key」模拟 _load_provider_config 的返回值）
-        with mock.patch("config._load_provider_config",
-                        return_value={"apiKey": "sk-real-123"}):
-            with mock.patch("webui.server.requests.post",
-                            return_value=fake) as m:
-                r = self.client.post("/api/setup/test-api")
+        import config
+        config.set_provider_key("DeepSeek", "sk-offline-fixture")
+        with mock.patch("webui.server.requests.post", return_value=fake) as m:
+            r = self.client.post("/api/setup/test-api")
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.json()["ok"])
         # 请求确实发往 baseUrl + 认证头
         args = m.call_args
         self.assertIn("/chat/completions", args.args[0])
-        self.assertIn("Authorization",
-                      args.kwargs["headers"])
+        self.assertEqual(args.kwargs["headers"]["Authorization"], "Bearer sk-offline-fixture")
 
     def test_zhihu_login_missing_edge_400(self):
         # 无 Edge 环境（CI/无浏览器机器）→ 400 而非 500

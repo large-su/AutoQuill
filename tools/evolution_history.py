@@ -1,15 +1,19 @@
 """Build the offline, bundled release evolution manifest."""
 from __future__ import annotations
 
-import hashlib
+from io import BytesIO
 import json
 import re
 import subprocess
 from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
+import sys
 
 ROOT = Path(__file__).resolve().parent.parent
-from core.writing_sources import WRITING_FILES, OPTIONAL_WRITING_FILES
+if __package__ in (None, ""):
+    sys.path.insert(0, str(ROOT))
+
+from core.writing_sources import LEGACY_WRITING_FILES, WRITING_FILES, directory_fingerprint, writing_fingerprint
 SOURCE_FILES = WRITING_FILES
 TAG_RE = re.compile(r"^v(\d+(?:\.\d+){1,3})$")
 
@@ -75,30 +79,40 @@ def _preserved_release_time(existing, tag, commit):
     return None
 
 
+def _writing_files(tag):
+    return LEGACY_WRITING_FILES if _version_key(tag)[0] < 8 else WRITING_FILES
+
+
+def _classify(paths, tag):
+    writing = _writing_files(tag)
+    changed = set(paths) & writing
+    if not changed:
+        return [], "engineering"
+    return sorted(changed), "writing" if set(paths) <= writing else "mixed"
+
+
 def _fingerprint(root, tag):
-    h = hashlib.sha256()
-    for path in sorted(WRITING_FILES):
-        try:
-            data = subprocess.run(["git", "show", f"{tag}:{path}"], cwd=str(root),
-                                  capture_output=True, check=True).stdout
-            h.update(path.encode()); h.update(b"\0"); h.update(data.replace(b"\r\n", b"\n")); h.update(b"\0")
-        except subprocess.CalledProcessError:
-            if path in OPTIONAL_WRITING_FILES:
-                continue  # Preserve fingerprints of releases predating v5.6.
-            h.update(path.encode()); h.update(b"\0<missing>\0")
-    return h.hexdigest()
+    """一个版本一次 Git 调用。直接读对象原始字节，区分旧文件缺失与读取失败。"""
+    names = sorted(_writing_files(tag))
+    requests = "".join(f"{tag}:{path}\n" for path in names).encode()
+    result = subprocess.run(["git", "cat-file", "--batch"], cwd=str(root), input=requests,
+                            capture_output=True, check=True)
+    stream = BytesIO(result.stdout)
+    files = {}
+    for path in names:
+        header = stream.readline().rstrip(b"\n")
+        if header.endswith(b" missing"):
+            continue
+        _oid, kind, length = header.split()
+        data = stream.read(int(length))
+        if kind != b"blob" or len(data) != int(length) or stream.read(1) != b"\n":
+            raise ValueError(f"版本 {tag} 的源码读取不完整：{path}")
+        files[path] = data
+    return writing_fingerprint(files.get, files=names)
 
 
 def current_writing_code_id(root=ROOT):
-    """Fingerprint the checked-out source files (working tree helper)."""
-    h = hashlib.sha256()
-    for path in sorted(SOURCE_FILES):
-        fp = Path(root) / path
-        if path in OPTIONAL_WRITING_FILES and not fp.is_file():
-            continue
-        data = fp.read_bytes() if fp.is_file() else b"<missing>"
-        h.update(path.encode()); h.update(b"\0"); h.update(data.replace(b"\r\n", b"\n")); h.update(b"\0")
-    return h.hexdigest()
+    return directory_fingerprint(root, files=SOURCE_FILES)
 
 
 def refresh_history(root=ROOT, output=None, current_version=None, pending_summary=None):
@@ -146,8 +160,7 @@ def refresh_history(root=ROOT, output=None, current_version=None, pending_summar
         base = previous or _git(root, "rev-list", "--max-parents=0", tag).strip()
         subjects = [x for x in _git(root, "log", "--format=%s", f"{base}..{tag}").splitlines() if x]
         paths = _files(root, base, tag)
-        writing_changed = sorted(set(paths) & WRITING_FILES)
-        kind = "writing" if writing_changed and all(p in WRITING_FILES for p in paths) else ("mixed" if writing_changed else "engineering")
+        writing_changed, kind = _classify(paths, tag)
         substantive = [s for s in subjects if not re.match(r"(?:chore|build):?\s*(?:同步|sync).*版本|版本号", s, re.I)]
         summary = "；".join((substantive or subjects or ["release"])[:3])
         releases.append({"version": tag.removeprefix("v"), "tag": tag,
@@ -171,8 +184,7 @@ def refresh_history(root=ROOT, output=None, current_version=None, pending_summar
             pending_paths = sorted(set(filter(None,
                 _git(root, "diff", "--name-only", tags[-1]).splitlines()
                 + _git(root, "ls-files", "--others", "--exclude-standard").splitlines())))
-            writing_pending = sorted(set(pending_paths) & WRITING_FILES)
-            pending_kind = "writing" if writing_pending and all(p in WRITING_FILES for p in pending_paths) else ("mixed" if writing_pending else "engineering")
+            writing_pending, pending_kind = _classify(pending_paths, "v" + current)
             releases.append({"version": current, "tag": "v" + current, "commit": None,
                              "source_commit": None, "parent": previous_id,
                              "date": date.today().isoformat(),

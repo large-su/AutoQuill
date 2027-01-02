@@ -12,22 +12,22 @@ import tempfile
 import unittest
 
 
-class TestRuntimeMode(unittest.TestCase):
+class _RuntimeFixture(unittest.TestCase):
     def setUp(self):
         import config
-        self._orig_mode = config.LLM_MODE
-        self._tmpfile = os.path.join(tempfile.mkdtemp(), "webui_model.json")
-        # 持久化路径改到临时文件，不碰真实配置
+        from config import story
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        for key in ("LLM_MODE", "RANDOM_WRITING_CHANNEL", "WRITING_STRATEGY",
+                    "BROWSER_HEADLESS", "_WEBUI_MODEL_FILE", "WEB_DRIVER_NAME"):
+            self.addCleanup(setattr, config, key, getattr(config, key))
+        self.addCleanup(setattr, story, "AUTHOR_PROFILE", story.AUTHOR_PROFILE)
+        self.addCleanup(config.set_runtime_model, config.LLM_PROVIDER, config.LLM_MODEL_ID, persist=False)
+        self._tmpfile = os.path.join(temp.name, "webui_model.json")
         config._WEBUI_MODEL_FILE = self._tmpfile
 
-    def tearDown(self):
-        import config
-        config.LLM_MODE = self._orig_mode
-        try:
-            os.remove(self._tmpfile)
-        except OSError:
-            pass
 
+class TestRuntimeMode(_RuntimeFixture):
     def test_set_web_mode_effective(self):
         import config
         eff = config.set_runtime_mode("web", persist=False)
@@ -115,22 +115,8 @@ class TestRuntimeMode(unittest.TestCase):
             story.CLEAN_MAX_GEN_ATTEMPTS = old_clean
 
 
-class TestRuntimeBrowserHeadless(unittest.TestCase):
+class TestRuntimeBrowserHeadless(_RuntimeFixture):
     """浏览器模式运行时切换（调试 False=前台 / 工作 True=无头）。"""
-
-    def setUp(self):
-        import config
-        self._orig = config.BROWSER_HEADLESS
-        self._tmpfile = os.path.join(tempfile.mkdtemp(), "webui_model.json")
-        config._WEBUI_MODEL_FILE = self._tmpfile
-
-    def tearDown(self):
-        import config
-        config.BROWSER_HEADLESS = self._orig
-        try:
-            os.remove(self._tmpfile)
-        except OSError:
-            pass
 
     def test_set_headless_effective(self):
         import config
@@ -167,24 +153,8 @@ class TestRuntimeBrowserHeadless(unittest.TestCase):
         self.assertFalse(config.BROWSER_HEADLESS)
 
 
-class TestRuntimeAuthorProfile(unittest.TestCase):
+class TestRuntimeAuthorProfile(_RuntimeFixture):
     """作者文风运行时切换（空串 = 不注入，持久化 + 启动恢复）。"""
-
-    def setUp(self):
-        import config
-        from config import story
-        self._orig = story.AUTHOR_PROFILE
-        self._tmpfile = os.path.join(tempfile.mkdtemp(), "webui_model.json")
-        config._WEBUI_MODEL_FILE = self._tmpfile
-
-    def tearDown(self):
-        import config
-        from config import story
-        story.AUTHOR_PROFILE = self._orig
-        try:
-            os.remove(self._tmpfile)
-        except OSError:
-            pass
 
     def test_set_author_effective(self):
         import config

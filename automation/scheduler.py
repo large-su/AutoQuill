@@ -20,9 +20,9 @@ from datetime import datetime, timedelta
 
 from automation import independent, model, planner, store
 from automation.executor import BrowserBusy, NeedHuman, execute
-from automation.planner import (
+from automation.model import (
     STATUS_DONE, STATUS_FAILED, STATUS_NEEDS_HUMAN, STATUS_PLANNED,
-    STATUS_RUNNING, STATUS_SKIPPED,
+    STATUS_RUNNING, STATUS_SKIPPED, job_result,
 )
 
 log = logging.getLogger(__name__)
@@ -129,9 +129,7 @@ class AutomationScheduler:
 
     def start(self):
         """用户点「开始」：置计划 enabled、按今日台账续做、拉起 tick 线程。"""
-        plan = store.load_plan()
-        plan["enabled"] = True
-        store.save_plan(plan)
+        store.set_enabled(True)
         with self._lock:
             self._paused = False
             self._pause_reason = ""
@@ -160,15 +158,13 @@ class AutomationScheduler:
 
     def stop(self, cancel_running=True):
         """用户点「停止」：关闭总开关，并请求中断正在执行的作业。"""
-        plan = store.load_plan()
-        plan["enabled"] = False
-        store.save_plan(plan)
+        store.set_enabled(False)
         with self._lock:
             self._restart_requested = False
             self._stop_event.set()
         if cancel_running and self._running_job:
             try:
-                from webui.run_manager import runner
+                from workflows.runner import runner
                 runner.stop()
             except Exception:      # noqa: BLE001
                 pass
@@ -199,30 +195,6 @@ class AutomationScheduler:
                     self._start_thread_locked()
             log.info("自动化调度器已退出%s", "；已按新的开始请求恢复" if restart else "")
 
-    def _prepare_manual_job(self, now, plan):
-        """未开启时的 tick：只执行用户手动排进来的作业。
-
-        不做自动排班/补做/时段收尾——那些语义属于「已开启」。线上坑
-        （2026-09-19 实录）：未开启时点「立即执行（演练）」，接口只回一句
-        「已安排立即执行」，作业却一直挂在「待执行」（老 _tick 在函数开头
-        就 return 了），用户以为在跑，其实什么也没发生。
-        """
-        with self._lock:
-            if self._paused or self._running_job:
-                return
-        day = now.strftime("%Y-%m-%d")
-        day_data = store.load_day(day)
-        self._expire_circuit_breakers(day, day_data, now, plan)
-        due = [j for j in planner.due_jobs(now, day_data, plan)
-               if j.get("manual") and not self._circuit_open(j.get("type"), day_data, now)]
-        if not due:
-            return
-        if plan.get("pause_when_user_busy"):
-            from webui.browser_tasks import browser_busy
-            if browser_busy():
-                return                     # 手动任务优先，等它跑完再派活
-        return due[0], day, day_data, plan
-
     def _tick(self):
         # Only planning touches the shared day transaction. Browser execution
         # stays outside this lock so run_now/resume/stop remain responsive.
@@ -232,54 +204,44 @@ class AutomationScheduler:
             self._run_job(*selected)
 
     def _prepare_tick(self):
-        now = self._now()
-        plan = store.load_plan()
-        if not plan.get("enabled"):
-            return self._prepare_manual_job(now, plan)
+        """关闭自动化时仍执行排好的手动作业，不补排、不恢复、不做时段收尾。"""
         with self._lock:
             if self._paused or self._running_job:
-                return
-        day = now.strftime("%Y-%m-%d")
+                return None
+        now = self._now()
+        day = now.date().isoformat()
+        plan = store.load_plan()
         day_data = store.load_day(day)
         self._expire_circuit_breakers(day, day_data, now, plan)
-        # 仅恢复每日反馈刷新的持久化 running 状态。它是只读采集，且执行器
-        # 会以同一 refresh_key 确认已成功节点，因而可在“站点已采到、进程尚未
-        # 写完台账”时安全确认；其他任务含写作/发布副作用，绝不在这里猜测重跑。
-        self._recover_interrupted_feedback_refresh(now, plan, day, day_data)
-        # 续做：按台账里「今天已完成的量」扣减配额后再生成排班（用户明确要求）
-        day_data = planner.materialize_day(now, plan, day_data,
-                                           store.done_counts(day))
-        self._apply_paired_constraints(now, day, day_data)
-        day_data = planner.apply_catch_up(now, plan, day_data)
-        self._ledger_skips(now, day, day_data)
-        self._save_day_if_changed(day, day_data)
-        in_window = planner.window_open(now, plan)
-        if not in_window:
-            # 时段外不派活（这就是「运行时段」的全部含义），但：
-            #  · 用户手动点「立即执行」的作业照做（手动优先于时段）；
-            #  · 时段**已经过了**（不是还没到）时给今天收尾：剩下的标记跳过 + 通知一次，
-            #    否则它们会一直挂在「待执行」，看起来像程序卡住了。
-            _, win_end = planner.window_bounds(day, plan)
-            if now > win_end:
+        enabled = plan.get("enabled")
+        in_window = False
+        if enabled:
+            # 先恢复同一条中断的快照任务，再按当日台账补排，避免生成第二条。
+            self._recover_interrupted_feedback_refresh(now, plan, day, day_data)
+            day_data = planner.materialize_day(now, plan, day_data, store.done_counts(day))
+            for job in day_data["schedule"]:
+                if job.get("status") == STATUS_PLANNED:
+                    self._pair_guard(now, job, day_data["schedule"])
+            day_data = planner.apply_catch_up(now, plan, day_data)
+            self._ledger_skips(now, day, day_data)
+            self._save_day_if_changed(day, day_data)
+            in_window = planner.window_open(now, plan)
+            if not in_window and now > planner.window_bounds(day, plan)[1]:
                 self._close_out_day(now, plan, day, day_data)
-            due_outside = [j for j in planner.due_jobs(now, day_data, plan)
-                           if j.get("manual") or
-                           model.TASK_TYPES.get(j.get("type"), {}).get("job_mode") == "fixed_daily"]
-            if not due_outside:
-                return
-            due = due_outside
-        else:
-            due = planner.due_jobs(now, day_data, plan)
-            if not due:
-                return
-        if plan.get("pause_when_user_busy"):
-            from webui.browser_tasks import browser_busy
-            if browser_busy():
-                return                     # 手动任务优先，等它跑完再派活
-        due = [j for j in due
-               if not self._circuit_open(j.get("type"), day_data, now)]
-        if due:
-            return due[0], day, day_data, plan
+
+        for job in planner.due_jobs(now, day_data, plan):
+            task = job.get("type")
+            fixed = model.TASK_TYPES.get(task, {}).get("job_mode") == "fixed_daily"
+            if not (job.get("manual") or in_window or (enabled and fixed)):
+                continue
+            if not job.get("dry_run") and self._circuit_open(task, day_data, now):
+                continue
+            if plan.get("pause_when_user_busy"):
+                from workflows.browser_tasks import browser_busy
+                if browser_busy():
+                    return None
+            return job, day, day_data, plan
+        return None
 
     def _recover_interrupted_feedback_refresh(self, now, plan, day, day_data):
         """把上次进程中断的当日反馈刷新恢复为同一条待确认作业。
@@ -329,8 +291,8 @@ class AutomationScheduler:
         """
         if self._ledgered_day != day:
             self._ledgered_day = day
-            self._ledgered_keys = {r.get("key") for r in store.load_ledger(day)
-                                   if r.get("key")}
+            self._ledgered_keys = {r["key"] for r in store.load_ledger(day)
+                                   if r.get("key") and r.get("status") not in (STATUS_PLANNED, STATUS_RUNNING)}
         for job in day_data.get("schedule", []):
             if job.get("status") not in (STATUS_SKIPPED, STATUS_NEEDS_HUMAN):
                 continue
@@ -356,7 +318,7 @@ class AutomationScheduler:
         """
         if self._closed_day == day:
             return
-        schedule = day_data.get("schedule", []) or []
+        schedule = [j for j in day_data.get("schedule", []) if not j.get("manual")]
         leftover = [j for j in schedule if j.get("status") == STATUS_PLANNED
                     and model.TASK_TYPES.get(j.get("type"), {}).get("job_mode") != "fixed_daily"]
         # 「本该做但没做成」的口径：还挂着的 + 被跳过/失败的（排不下那种 units=0 的说明不算）
@@ -383,22 +345,22 @@ class AutomationScheduler:
         blob = json.dumps(day_data, ensure_ascii=False, sort_keys=True)
         digest = hashlib.sha1(blob.encode("utf-8")).hexdigest()
         key = day + ":" + digest
-        if key != self._last_day_hash:
-            store.save_day(day, day_data)
+        if key != self._last_day_hash or not store.day_file(day).exists():
+            if store.save_day(day, day_data) is False:
+                return False
             self._last_day_hash = key
+        return True
 
     def _current_day_job(self, day, day_data, job, *, finished=False):
-        """Bind one job to the newest day under _day_mutation_lock.
-
-        The executor owns its result fields; queued jobs and plan/breaker state
-        belong to the latest persisted snapshot, never the execution snapshot.
-        """
+        """在日计划锁内合并结果。领取前已被移除的旧任务不能重新入队。"""
         current = (store.load_day(day) if store.day_file(day).exists()
                    else copy.deepcopy(day_data))
         schedule = current.setdefault("schedule", [])
         current_job = next((item for item in schedule
                             if item.get("key") == job.get("key")), None)
         if current_job is None:
+            if not finished:
+                return current, None
             current_job = dict(job)
             schedule.append(current_job)
         elif finished:
@@ -418,116 +380,58 @@ class AutomationScheduler:
         value = day_data.get("circuit_breakers")
         return value if isinstance(value, dict) else {}
 
-    def _expire_circuit_breakers(self, day, day_data, now, plan=None):
-        """到期后解除熔断，并为第三次失败留下一个受配额/窗口约束的探测重试。"""
-        breakers = self._breaker_records(day_data)
-        expired = []
-        for task_type, detail in breakers.items():
-            if not isinstance(detail, dict):
-                expired.append(task_type)
-                continue
-            try:
-                if datetime.fromisoformat(detail.get("until") or "") <= now:
-                    expired.append(task_type)
-            except (TypeError, ValueError):
-                # 旧/损坏状态不能把任务永久锁住。
-                expired.append(task_type)
-        for task_type in expired:
-            detail = breakers.pop(task_type, {})
-            if plan is not None and isinstance(detail, dict):
-                self._schedule_circuit_probe(now, plan, day_data, detail)
-        if breakers:
-            day_data["circuit_breakers"] = breakers
-        else:
-            day_data.pop("circuit_breakers", None)
-        if expired:
-            self._save_day_if_changed(day, day_data)
-        return bool(expired)
-
-    def _schedule_circuit_probe(self, now, plan, day_data, detail):
-        """冷却结束后只安排一次探测；仍由 planner 检查当天窗口、配额和跨午夜。"""
-        if not isinstance(detail, dict):
-            return False
-        failed = detail.get("last_failed_job") or {}
-        if not isinstance(failed, dict):
-            return False
-        task_type = failed.get("type")
-        if not task_type:
-            return False
-        if failed.get("dry_run"):
-            # 演练绝不能经后台恢复升级为真实发布。
-            return False
-        if failed.get("no_retry"):
-            # 禁止自动重试类故障（如网页生成超时/模型限额）冷却后也不自动探测重发。
-            return False
-        cfg = (plan.get("tasks") or {}).get(task_type) or {}
-        if not cfg.get("enabled"):
-            return False
-        meta = model.TASK_TYPES.get(task_type, {})
-        if meta.get("job_mode") == "fixed_daily":
-            # 固定反馈不能生成第二条责任；找回原条，只在当天结束前改为待执行。
-            day_end = now.replace(hour=23, minute=59, second=59, microsecond=0)
-            when = now + timedelta(minutes=5)
-            if when > day_end:
-                return False
-            for job in day_data.get("schedule", []):
-                if job.get("key") == failed.get("key") and job.get("status") == STATUS_FAILED:
-                    job["status"] = STATUS_PLANNED
-                    job["planned_at"] = when.replace(microsecond=0).isoformat()
-                    job["note"] = ((job.get("note") or "") + "（熔断冷却结束，安排一次探测重试）")
-                    return True
-            return False
-        # 非固定任务由 planner 造一个普通 retry 作业；daily_cap=1 时第三次失败
-        # 不会留下 planned 作业，这一步是恢复自愈所必需的，且不会增加已完成单位。
-        if int(cfg.get("daily_cap") or 0) <= 0:
-            return False
-        return planner.plan_retry(now, plan, day_data, failed, RETRY_DELAY_MINUTES)
-
-    @staticmethod
-    def _circuit_open(task_type, day_data, now):
-        detail = AutomationScheduler._breaker_records(day_data).get(task_type) or {}
-        if not isinstance(detail, dict):
-            return False
+    @classmethod
+    def _circuit_open(cls, task_type, day_data, now):
+        detail = cls._breaker_records(day_data).get(task_type)
         try:
-            return datetime.fromisoformat(detail.get("until") or "") > now
+            return isinstance(detail, dict) and datetime.fromisoformat(detail.get("until")) > now
         except (TypeError, ValueError):
-            return False
+            return False  # 旧文件中的无效冷却时间不能永久锁住任务。
+
+    def _expire_circuit_breakers(self, day, day_data, now, plan=None):
+        expired = [task for task in self._breaker_records(day_data)
+                   if not self._circuit_open(task, day_data, now)]
+        return self._release_breakers(day, day_data, now, plan, expired)
 
     def _clear_circuit_breakers(self, day, task_type=""):
-        """用户显式开始/继续/立即执行时允许当前类型提前重试。"""
+        """用户显式开始、继续或提前执行时，可解除指定任务的熔断。"""
         with self._day_mutation_lock:
-            return self._clear_circuit_breakers_locked(day, task_type)
+            day_data = store.load_day(day)
+            tasks = [task for task in self._breaker_records(day_data)
+                     if not task_type or task == task_type]
+            if not self._release_breakers(day, day_data, self._now(), store.load_plan(), tasks):
+                return False
+            if task_type:
+                self._fails[task_type] = 0
+            else:
+                self._fails.clear()
+            label = task_type or "全部任务"
+            self._push_notice("info", f"{label} 的技术熔断已按用户请求解除，允许重试")
+            return True
 
-    def _clear_circuit_breakers_locked(self, day, task_type=""):
-        day_data = store.load_day(day)
-        breakers = self._breaker_records(day_data)
-        selected = {}
-        if task_type:
-            detail = breakers.pop(task_type, None)
-            changed = detail is not None
-            if detail:
-                selected[task_type] = detail
-        else:
-            changed = bool(breakers)
-            selected = dict(breakers)
-            breakers.clear()
-        if not changed:
+    def _release_breakers(self, day, day_data, now, plan, tasks):
+        if not tasks:
             return False
-        plan = store.load_plan()
-        for detail in selected.values():
-            self._schedule_circuit_probe(self._now(), plan, day_data, detail)
-        if breakers:
-            day_data["circuit_breakers"] = breakers
-        else:
+        breakers = self._breaker_records(day_data)
+        for task in tasks:
+            detail = breakers.pop(task)
+            if plan is not None:
+                self._schedule_circuit_probe(now, plan, day_data, detail)
+        if not breakers:
             day_data.pop("circuit_breakers", None)
-        if task_type:
-            self._fails[task_type] = 0
-        else:
-            self._fails.clear()
         self._save_day_if_changed(day, day_data)
-        label = task_type or "全部任务"
-        self._push_notice("info", "%s 的技术熔断已按用户请求解除，允许重试" % label)
         return True
+
+    @staticmethod
+    def _schedule_circuit_probe(now, plan, day_data, detail):
+        """冷却后只探测一次，沿用普通补位的配额、演练和窗口限制。"""
+        failed = detail.get("last_failed_job") if isinstance(detail, dict) else None
+        if not model.retry_allowed(failed):
+            return False
+        task = failed.get("type")
+        if not isinstance(task, str) or not (plan.get("tasks", {}).get(task) or {}).get("enabled"):
+            return False
+        return planner.plan_retry(now, plan, day_data, failed, RETRY_DELAY_MINUTES, probe=True)
 
     def _on_progress(self, st):
         with self._lock:
@@ -536,349 +440,212 @@ class AutomationScheduler:
 
     # ---------------- 先写后发配对保护 ----------------
 
-    def _skip_paired_job(self, now, day, job, note):
-        """配对的撰写没有产出新稿：跳过发布且不动既有存稿（不触发熔断）。"""
-        job["status"] = STATUS_SKIPPED
-        job["units"] = 0
-        job["finished_at"] = now.strftime("%Y-%m-%dT%H:%M:%S")
-        job["note"] = note
-        key = job.get("key")
-        already = (self._ledgered_day == day and key in self._ledgered_keys)
-        if not already:
-            store.append_ledger({
-                "day": day, "key": key, "type": job.get("type"),
-                "status": STATUS_SKIPPED, "units": 0,
-                "planned_at": job.get("planned_at"),
-                "finished_at": job["finished_at"],
-                "message": note, "artifacts": [],
-                "dry_run": bool(job.get("dry_run")),
-            })
-            self._ledgered_keys.add(key or "")
-        return {"ok": False, "status": STATUS_SKIPPED, "units": 0,
-                "message": note}
-
-    def _apply_paired_constraints(self, now, day, day_data):
-        """tick 前处理配对发布：撰写失败则跳过；撰写完成则绑定 produced_qid。"""
-        schedule = day_data.get("schedule") or []
-        by_key = {j.get("key"): j for j in schedule if j.get("key")}
-        changed = False
-        for job in schedule:
-            if job.get("type") != "publish_drafts":
-                continue
-            if job.get("status") != STATUS_PLANNED:
-                continue
-            if job.get("manual") or job.get("dry_run"):
-                continue
-            paired_key = job.get("paired_write_key")
-            if not paired_key:
-                continue
-            write_job = by_key.get(paired_key)
-            if not write_job or write_job.get("type") != "full_chain":
-                continue
-            write_status = write_job.get("status")
-            if write_status == STATUS_DONE:
-                qid = write_job.get("produced_qid")
-                if qid:
-                    params = dict(job.get("params") or {})
-                    if str(params.get("qid") or "") != str(qid):
-                        params["qid"] = str(qid)
-                        job["params"] = params
-                        changed = True
-                continue
-            if write_status in (STATUS_PLANNED, STATUS_RUNNING):
-                continue
-            self._skip_paired_job(now, day, job, planner.PAIR_FAILED_SKIP_NOTE)
-            changed = True
-        return changed
-
-    def _bind_pair_qid(self, schedule, write_key, qid):
-        """把已产出新稿的 qid 同步到仍在等待的配对发布作业。"""
-        for job in schedule or []:
-            if (job.get("type") == "publish_drafts"
-                    and job.get("status") == STATUS_PLANNED
-                    and job.get("paired_write_key") == write_key):
-                params = dict(job.get("params") or {})
-                params["qid"] = str(qid)
-                job["params"] = params
-
-    def _guard_paired_publish(self, now, day, job, day_data):
-        """派发前的配对检查：终止失败 → 跳过；完成 → 绑 qid；未完成 → 等待。"""
-        if job.get("type") != "publish_drafts":
+    @staticmethod
+    def _pair_guard(now, job, schedule):
+        """排班和执行前共用同一配对判断。撰写失败不能改发库存里的旧稿。"""
+        write = planner.paired_write(job, schedule)
+        if write is None:
             return None
-        if job.get("manual") or job.get("dry_run"):
-            return None
-        paired_key = job.get("paired_write_key")
-        if not paired_key:
-            return None
-        schedule = day_data.get("schedule") or []
-        write_job = next(
-            (w for w in schedule
-             if w.get("key") == paired_key and w.get("type") == "full_chain"),
-            None)
-        if write_job is None:
-            return None
-        write_status = write_job.get("status")
-        if write_status == STATUS_DONE:
-            qid = write_job.get("produced_qid")
+        if write.get("status") == STATUS_DONE:
+            qid = write.get("produced_qid")
             if qid:
-                params = dict(job.get("params") or {})
-                if str(params.get("qid") or "") != str(qid):
-                    params["qid"] = str(qid)
-                    job["params"] = params
+                job["params"] = {**(job.get("params") or {}), "qid": str(qid)}
             return None
-        if write_status in (STATUS_PLANNED, STATUS_RUNNING):
-            return {"ok": False, "status": STATUS_PLANNED, "units": 0,
-                    "message": "配对的撰写尚未完成，暂不发布"}
-        self._skip_paired_job(now, day, job, planner.PAIR_FAILED_SKIP_NOTE)
-        self._save_day_if_changed(day, day_data)
-        return {"ok": False, "status": STATUS_SKIPPED, "units": 0,
-                "message": planner.PAIR_FAILED_SKIP_NOTE}
-
-    # ---------------- 执行单个作业 ----------------
+        if write.get("status") in (STATUS_PLANNED, STATUS_RUNNING):
+            return job_result(STATUS_PLANNED, "配对的撰写尚未完成，暂不发布")
+        job.update(status=STATUS_SKIPPED, units=0, note=planner.PAIR_FAILED_SKIP_NOTE,
+                   finished_at=now.replace(microsecond=0).isoformat())
+        return job_result(STATUS_SKIPPED, job["note"])
 
     def _publication_guard(self, now, job, day, day_data, plan):
-        """Check real receipts again at dispatch, including manual run-now.
-
-        A schedule is a plan, not permission to bypass the day's quota or the
-        interval since an actual publication. No browser calls occur here.
-        """
+        """派发前以最新回执核对配额和间隔。手动执行不受窗口约束，仍遵守实际配额。"""
         task = job.get("type")
         separate = independent.active(plan, task)
         if job.get("dry_run") or (task != "publish_drafts" and not separate):
             return None
-        cfg = (plan.get("tasks") or {}).get(task) or {}
+        cfg = plan["tasks"][task]
         label = "发布" if task == "publish_drafts" else "创作"
-        counts = store.done_counts(day)
-        done = max(int(counts.get(task) or 0),
+        done = max(int(store.done_counts(day).get(task) or 0),
                    int((day_data.get("counters") or {}).get(task) or 0))
         cap = independent.daily_cap(day, plan, task)
-        note = ""
+        status = STATUS_SKIPPED
         if not cfg.get("enabled") and not job.get("manual"):
-            job["status"] = STATUS_SKIPPED
-            job["finished_at"] = now.replace(microsecond=0).isoformat()
             note = f"{label}任务已停用，执行前拦截"
         elif done >= cap:
-            job["status"] = STATUS_SKIPPED
-            job["finished_at"] = now.replace(microsecond=0).isoformat()
             note = f"今日{label}配额已满（已完成 {done}/{cap}），执行前拦截"
         else:
-            latest = None
-            for row in store.load_ledger(day) + day_data.get("schedule", []):
-                if (row.get("type") != task or row.get("status") != STATUS_DONE
-                        or row.get("dry_run")):
-                    continue
-                stamp = row.get("finished_at") or row.get("started_at") or row.get("planned_at")
-                try:
-                    at = datetime.fromisoformat(stamp or "")
-                    latest = at if latest is None else max(latest, at)
-                except (ValueError, TypeError):
-                    continue
+            receipts = store.load_ledger(day) + day_data.get("schedule", [])
+            times = (model.job_time(r) for r in receipts if r.get("type") == task
+                     and r.get("status") == STATUS_DONE and not r.get("dry_run"))
+            latest = max(filter(None, times), default=None)
             gap = float(cfg.get("min_gap_minutes") or plan.get("min_gap_minutes") or 60)
-            earliest = latest + timedelta(minutes=gap) if latest else None
-            candidate = max(now, earliest or now)
+            earliest = latest + timedelta(minutes=gap) if latest else now
+            candidate = max(now, earliest)
             if separate and not job.get("manual"):
                 candidate = independent.next_allowed(day, cfg, candidate)
-            _, end = planner.window_bounds(day, plan, cfg)
-            if candidate is None or (candidate > now and candidate > end):
-                job["status"] = STATUS_SKIPPED
-                job["finished_at"] = now.replace(microsecond=0).isoformat()
+            if candidate == now:
+                return None
+            if candidate is None or candidate > planner.window_bounds(day, plan, cfg)[1]:
                 note = f"超出今日时段，{label}已跳过"
-            elif candidate > now:
+            else:
+                status = STATUS_PLANNED
                 job["planned_at"] = candidate.replace(microsecond=0).isoformat()
-                reason = (f"距上次实际{label}不足 {gap:g} 分钟" if earliest and earliest > now
+                reason = (f"距上次实际{label}不足 {gap:g} 分钟" if earliest > now
                           else f"当前不在{label}时段")
                 note = f"{reason}，顺延至 {candidate:%H:%M:%S}"
-        if not note:
-            return None
-        job["note"] = note
-        self._save_day_if_changed(day, day_data)
-        return {"ok": False, "status": job["status"], "units": 0, "message": note}
+        job.update(status=status, note=note)
+        if status == STATUS_SKIPPED:
+            job["finished_at"] = now.replace(microsecond=0).isoformat()
+        return job_result(status, note)
 
     def _run_job(self, job, day, day_data, plan):
-        """执行并保证任何阶段异常都不会遗留永久 busy 状态。"""
+        """领取及收尾分别合并最新日计划，浏览器运行期间允许用户排入新任务。"""
+        owns_job = False
         try:
-            return self._run_job_impl(job, day, day_data, plan)
+            with self._day_mutation_lock:
+                with self._lock:
+                    if self._paused or self._stop_event.is_set() or self._running_job:
+                        return job_result(STATUS_PLANNED, "调度已暂停、停止或正忙，保留待执行作业")
+                started = self._now()
+                day_data, job = self._current_day_job(day, day_data, job)
+                if job is None:
+                    return job_result(STATUS_SKIPPED, "任务已被移出今日计划，未执行")
+                blocked = self._dispatch_guard(started, day, day_data, job)
+                if blocked is not None:
+                    return blocked
+                owns_job = True
+                if not self._claim_job(started, day, day_data, job):
+                    self.pause("任务执行状态未能保存，已暂停以避免重复操作")
+                    return job_result(STATUS_NEEDS_HUMAN, "任务领取未持久化，未执行")
+
+            result = self._execute_claimed(job, day, plan)
+            with self._day_mutation_lock:
+                day_data, job = self._current_day_job(day, day_data, job, finished=True)
+                self._finish_job(day, day_data, job, plan, result)
+                return result
         except Exception as exc:       # noqa: BLE001
             log.exception("自动化作业生命周期异常：%s", job.get("key"))
-            job["status"] = STATUS_FAILED
-            job["finished_at"] = self._now().strftime("%Y-%m-%dT%H:%M:%S")
+            job.update(status=STATUS_FAILED, finished_at=self._now().replace(microsecond=0).isoformat())
             try:
                 with self._day_mutation_lock:
                     current, _ = self._current_day_job(day, day_data, job, finished=True)
                     self._save_day_if_changed(day, current)
             except Exception:          # noqa: BLE001
                 log.exception("自动化故障状态写入失败：%s", job.get("key"))
-            return {"ok": False, "units": 0, "status": STATUS_FAILED,
-                    "message": "调度生命周期异常：%s" % exc, "artifacts": []}
+            return job_result(STATUS_FAILED, "调度生命周期异常：%s" % exc)
         finally:
-            with self._lock:
-                self._running_job = None
-                self._run_progress = None
+            if owns_job:
+                with self._lock:
+                    self._running_job = self._run_progress = None
 
-    def _run_job_impl(self, job, day, day_data, plan):
-        started = self._now()
-        with self._day_mutation_lock:
-            with self._lock:
-                if self._paused or self._stop_event.is_set():
-                    return {"ok": False, "status": STATUS_PLANNED, "units": 0,
-                            "message": "调度已暂停或停止，保留待执行作业"}
-            day_data, job = self._current_day_job(day, day_data, job)
-            # Rebinding may find a completed/claimed slot, including an old
-            # duplicate key. Never turn that receipt back into running.
-            if job.get("status") != STATUS_PLANNED:
-                return {"ok": False, "status": job.get("status"), "units": 0,
-                        "message": "任务已结束或已被领取，未重复执行"}
-            if (not job.get("manual") and job.get("planned_at")
-                    and datetime.fromisoformat(job["planned_at"]) > started):
-                return {"ok": False, "status": STATUS_PLANNED, "units": 0,
-                        "message": "任务已重新排班，尚未到执行时间"}
-            current_plan = store.load_plan()
-            if independent.active(current_plan, job["type"]):
-                # 计划刚刚被修改时，以新计划配置派发，旧配对不能指定发布目标。
-                job.pop("paired_write_key", None)
-                params = dict(current_plan["tasks"][job["type"]]["params"])
-                if (job.get("params") or {}).get("is_last_of_day"):
-                    params["is_last_of_day"] = True
-                job["params"] = params
-            blocked_pair = self._guard_paired_publish(
-                started, day, job, day_data)
-            if blocked_pair is not None:
-                return blocked_pair
-            blocked = self._publication_guard(started, job, day, day_data, current_plan)
-            if blocked is not None:
-                return blocked
-            job["status"] = STATUS_RUNNING
-            job["started_at"] = started.strftime("%Y-%m-%dT%H:%M:%S")
-            with self._lock:
-                self._running_job = dict(job)
-                self._run_progress = {"text": "启动…", "pct": None}
+    def _dispatch_guard(self, now, day, day_data, job):
+        """被选中后可能已经被领取、改期、重排或停用，以落盘的最新状态为准。"""
+        if job.get("status") != STATUS_PLANNED:
+            return job_result(job.get("status"), "任务已结束或已被领取，未重复执行", ok=False)
+        if (not job.get("manual") and job.get("planned_at")
+                and datetime.fromisoformat(job["planned_at"]) > now):
+            return job_result(STATUS_PLANNED, "任务已重新排班，尚未到执行时间")
+        current_plan = store.load_plan()
+        if independent.active(current_plan, job["type"]):
+            job.pop("paired_write_key", None)
+            params = dict(current_plan["tasks"][job["type"]]["params"])
+            if (job.get("params") or {}).get("is_last_of_day"):
+                params["is_last_of_day"] = True
+            job["params"] = params
+        blocked = (self._pair_guard(now, job, day_data["schedule"])
+                   or self._publication_guard(now, job, day, day_data, current_plan))
+        if blocked:
+            self._ledger_skips(now, day, day_data)
             self._save_day_if_changed(day, day_data)
-            claimed = next((item for item in store.load_day(day).get("schedule", [])
-                            if item.get("key") == job.get("key")), None)
-            if not claimed or claimed.get("status") != STATUS_RUNNING:
-                self.pause("任务执行状态未能保存，已暂停以避免重复操作")
-                return {"ok": False, "status": STATUS_NEEDS_HUMAN, "units": 0,
-                        "message": "任务领取未持久化，未执行"}
-            store.append_ledger({"day": day, "key": job["key"], "type": job["type"],
-                                 "status": STATUS_RUNNING,
-                                 "planned_at": job.get("planned_at"),
-                                 "started_at": job["started_at"]})
-        log.info("自动化执行：%s（计划 %s）", job["type"],
-                 (job.get("planned_at") or "")[11:16])
-        result = None
+        return blocked
+
+    def _claim_job(self, now, day, day_data, job):
+        """不可逆操作前须读回本次领取记录，写盘失败不可继续。"""
+        job.update(status=STATUS_RUNNING, started_at=now.replace(microsecond=0).isoformat())
+        with self._lock:
+            self._running_job = dict(job)
+            self._run_progress = {"text": "启动…", "pct": None}
+        if not self._save_day_if_changed(day, day_data):
+            return False
+        if not any(item.get("key") == job["key"] and item.get("status") == STATUS_RUNNING
+                   for item in store.load_day(day).get("schedule", [])):
+            return False
+        store.append_ledger({"day": day, "key": job["key"], "type": job["type"],
+                             "status": STATUS_RUNNING, "dry_run": bool(job.get("dry_run")),
+                             "planned_at": job.get("planned_at"), "started_at": job["started_at"]})
+        return True
+
+    def _execute_claimed(self, job, day, plan):
+        log.info("自动化执行：%s（计划 %s）", job["type"], (job.get("planned_at") or "")[11:16])
         try:
-            result = self._execute(job, should_stop=self._should_stop,
-                                   progress=self._on_progress)
+            return self._execute(job, should_stop=self._should_stop, progress=self._on_progress)
         except BrowserBusy as exc:
-            # 排队重来：浏览器被手动任务占用，不算失败（用户优先）
-            nxt = (self._now() + timedelta(minutes=BUSY_RETRY_MINUTES))
-            fixed_daily = (model.TASK_TYPES.get(job.get("type"), {})
-                           .get("job_mode") == "fixed_daily")
+            nxt = self._now() + timedelta(minutes=BUSY_RETRY_MINUTES)
             if independent.active(plan, job["type"]) and not job.get("manual"):
                 nxt = independent.next_allowed(day, plan["tasks"][job["type"]], nxt)
             if nxt is None:
-                job["status"] = STATUS_SKIPPED
-                result = {"ok": False, "units": 0, "status": STATUS_SKIPPED,
-                          "message": "浏览器被占用，今日任务时段已过", "artifacts": []}
-            elif fixed_daily and nxt.date().isoformat() != day:
-                # 每日反馈观测不能跨日补写：过了午夜应如实留下当日未采集，
-                # 次日会生成新一天的固定责任。
-                job["status"] = STATUS_SKIPPED
-                job["note"] = (job.get("note") or "") + "（浏览器被占用，当日未采集）"
-                result = {"ok": False, "units": 0, "status": STATUS_SKIPPED,
-                          "message": "浏览器被占用，当日未采集", "artifacts": []}
-            else:
-                job["status"] = STATUS_PLANNED
-                job["planned_at"] = nxt.replace(microsecond=0).isoformat()
-                job["note"] = (job.get("note") or "") + "（浏览器被占用，顺延）"
-                result = {"ok": False, "units": 0, "status": STATUS_PLANNED,
-                          "message": str(exc), "artifacts": []}
+                return job_result(STATUS_SKIPPED, "浏览器被占用，今日任务时段已过")
+            if nxt.date().isoformat() != day and model.TASK_TYPES[job["type"]].get("job_mode") == "fixed_daily":
+                return job_result(STATUS_SKIPPED, "浏览器被占用，当日未采集")
+            job["planned_at"] = nxt.replace(microsecond=0).isoformat()
+            job["note"] = (job.get("note") or "") + "（浏览器被占用，顺延）"
+            return job_result(STATUS_PLANNED, str(exc))
         except NeedHuman as exc:
-            job["status"] = STATUS_NEEDS_HUMAN
-            result = {"ok": False, "units": 0, "status": STATUS_NEEDS_HUMAN,
-                      "message": str(exc), "artifacts": []}
             if plan.get("notify_on_needs_human", True):
                 self.pause(reason=str(exc))
+            return job_result(STATUS_NEEDS_HUMAN, str(exc))
         except Exception as exc:       # noqa: BLE001
             log.exception("自动化作业异常：%s", job["key"])
-            job["status"] = STATUS_FAILED
-            result = {"ok": False, "units": 0, "status": STATUS_FAILED,
-                      "message": str(exc), "artifacts": []}
-        try:
-            with self._day_mutation_lock:
-                day_data, job = self._current_day_job(day, day_data, job, finished=True)
-                if not isinstance(result, dict):
-                    raise TypeError("执行器未返回结果字典")
-                finished = self._now()
-                job["finished_at"] = finished.strftime("%Y-%m-%dT%H:%M:%S")
-                final_status = result.get("status") or (STATUS_DONE if result.get("ok")
-                                                       else STATUS_FAILED)
-                if job["status"] not in (STATUS_PLANNED, STATUS_NEEDS_HUMAN):
-                    job["status"] = final_status
-                if final_status == STATUS_PLANNED:      # 排队顺延：保留原因，等下一轮
-                    job["note"] = ((job.get("note") or "") + " "
-                                   + (result.get("message") or ""))[:200]
-                else:
-                    job["note"] = (result.get("message") or job.get("note") or "")[:200]
-                if (job.get("type") == "full_chain"
-                        and job.get("status") == STATUS_DONE
-                        and result.get("qid")):
-                    produced = str(result.get("qid") or "").strip()
-                    if produced:
-                        job["produced_qid"] = produced
-                        self._bind_pair_qid(day_data.get("schedule") or [],
-                                            job.get("key"), produced)
-                store.append_ledger({
-                    "day": day, "key": job["key"], "type": job["type"],
-                    "status": job["status"], "planned_at": job.get("planned_at"),
-                    "started_at": job["started_at"], "finished_at": job["finished_at"],
-                    "units": int(result.get("units") or 0),
-                    "message": result.get("message") or "",
-                    "artifacts": result.get("artifacts") or [],
-                    "dry_run": bool(job.get("dry_run")),
-                })
-                self._ledgered_keys.add(job.get("key") or "")
-                before = self._fails.get(job["type"], 0)
-                # 实际取消应是 skipped，既不累积失败，也绝不安排补位。
-                if result.get("retry_without_failure"):
-                    self._fails[job["type"]] = 0
-                    before = 0
-                else:
-                    self._update_failures(
-                        job["type"], job["status"], plan, day_data, day, job,
-                        no_retry=bool(result.get("no_retry")),
-                    )
-                # 失败补位只能在熔断尚未开启且非禁止重试类故障（如网页超时/限额/服务繁忙）时创建。
-                if (job["status"] == STATUS_FAILED and not result.get("no_retry")
-                        and before + 1 < CIRCUIT_BREAK_AFTER
-                        and not self._circuit_open(job["type"], day_data, self._now())
-                        and planner.plan_retry(self._now(), plan, day_data, job,
-                                               RETRY_DELAY_MINUTES)):
-                    self._push_notice("info", "%s 失败，已安排 %d 分钟后补位一次"
-                                      % (job["type"], RETRY_DELAY_MINUTES))
-                self._save_day_if_changed(day, day_data)
-                if job["status"] == STATUS_DONE:
-                    self._push_notice("info", "%s 完成：%s" % (job["type"],
-                                      (result.get("message") or "")[:80]))
-                elif job["status"] == STATUS_FAILED:
-                    self._push_notice("warn", "%s 失败：%s" % (job["type"],
-                                      (result.get("message") or "")[:80]))
-                return result
-        except Exception as exc:       # noqa: BLE001
-            # 收尾也必须释放 busy 状态；否则一次异常会永久阻塞后续调度。
-            log.exception("自动化作业收尾异常：%s", job.get("key"))
-            job["status"] = STATUS_FAILED
-            job["finished_at"] = self._now().strftime("%Y-%m-%dT%H:%M:%S")
-            safe_result = {"ok": False, "units": 0, "status": STATUS_FAILED,
-                           "message": "调度收尾异常：%s" % exc, "artifacts": []}
-            with self._day_mutation_lock:
-                current, _ = self._current_day_job(day, day_data, job, finished=True)
-                self._save_day_if_changed(day, current)
-            return safe_result
-        finally:
-            with self._lock:
-                self._running_job = None
-                self._run_progress = None
+            return job_result(STATUS_FAILED, str(exc))
+
+    def _finish_job(self, day, day_data, job, plan, result):
+        if not isinstance(result, dict):
+            raise TypeError("执行器未返回结果字典")
+        now = self._now()
+        task = job["type"]
+        status = result.get("status") or (STATUS_DONE if result.get("ok") else STATUS_FAILED)
+        message = result.get("message") or ""
+        previous = job.get("note") or ""
+        note = previous + " " + message if status == STATUS_PLANNED else message or previous
+        job.update(status=status, finished_at=now.replace(microsecond=0).isoformat(), note=note[:200])
+        produced = str(result.get("qid") or "").strip()
+        if task == "full_chain" and status == STATUS_DONE and produced:
+            job["produced_qid"] = produced
+            for pub in day_data["schedule"]:
+                if (pub.get("type") == "publish_drafts" and pub.get("status") == STATUS_PLANNED
+                        and pub.get("paired_write_key") == job["key"]):
+                    pub["params"] = {**(pub.get("params") or {}), "qid": produced}
+        receipt = {k: job[k] for k in ("key", "type", "status", "planned_at", "started_at",
+                                       "finished_at", "produced_qid") if k in job}
+        for field in ("no_retry", "publication_rejected"):
+            if result.get(field):
+                receipt[field] = True
+        store.append_ledger({
+            **receipt, "day": day, "dry_run": bool(job.get("dry_run")), "message": message,
+            "units": 0 if job.get("dry_run") else int(result.get("units") or 0),
+            "artifacts": result.get("artifacts") or [],
+        })
+        if status != STATUS_PLANNED:
+            self._ledgered_keys.add(job["key"])
+        if not job.get("dry_run"):
+            self._retry_if_needed(now, day, day_data, job, plan, result)
+        self._save_day_if_changed(day, day_data)
+        if status == STATUS_DONE:
+            self._push_notice("info", f"{task} 完成：{message[:80]}")
+        elif status == STATUS_FAILED:
+            self._push_notice("warn", f"{task} 失败：{message[:80]}")
+
+    def _retry_if_needed(self, now, day, day_data, job, plan, result):
+        task = job["type"]
+        no_retry = bool(result.get("no_retry"))
+        if result.get("retry_without_failure"):
+            self._fails[task] = 0
+        else:
+            self._update_failures(task, job["status"], plan, day_data, day, job, no_retry=no_retry)
+        if (job["status"] == STATUS_FAILED and not no_retry
+                and not self._circuit_open(task, day_data, now)
+                and planner.plan_retry(now, plan, day_data, job, RETRY_DELAY_MINUTES)):
+            self._push_notice("info", f"{task} 失败，已安排 {RETRY_DELAY_MINUTES} 分钟后补位一次")
 
     def _update_failures(self, task_type, status, plan, day_data=None, day="",
                          failed_job=None, no_retry=False):
@@ -927,46 +694,37 @@ class AutomationScheduler:
             return self._run_now_locked(task_type, dry_run)
 
     def _run_now_locked(self, task_type="", dry_run=False):
-        """Implementation of run_now; caller holds _day_mutation_lock."""
-        now = self._now()
-        day = now.strftime("%Y-%m-%d")
-        if task_type:
-            self._clear_circuit_breakers(day, task_type)
-        plan = store.load_plan()
-        day_data = store.load_day(day)
-        day_data = planner.materialize_day(now, plan, day_data,
-                                           store.done_counts(day))
-        target = None
-        for job in day_data.get("schedule", []):
-            if job.get("status") != STATUS_PLANNED or not job.get("planned_at"):
-                continue
-            if task_type and job.get("type") != task_type:
-                continue
-            if target is None or job["planned_at"] < target["planned_at"]:
-                target = job
-        if target is None and dry_run:
-            # 演练要能「先验证再启用」：发布草稿没启用/配额用完时，
-            # 也要能造一个一次性演练作业（units=0 → 不占配额，只是个探路者）。
+        """演练使用独立的零配额作业，不能挪用正式发布槽或解除正式任务的熔断。"""
+        if dry_run:
             task_type = task_type or "publish_drafts"
             if task_type != "publish_drafts":
                 return {"ok": False, "message": "该任务类型暂不支持演练"}
-            seq = len([j for j in day_data.get("schedule", [])
-                       if ":rehearsal:" in str(j.get("key") or "")])
-            target = {"key": model.job_key(task_type, day, "rehearsal", seq),
-                      "type": task_type, "planned_at": "",
-                      "status": STATUS_PLANNED, "units": 0,
-                      "params": {}, "note": ""}
-            day_data.setdefault("schedule", []).append(target)
-        if target is None:
-            return {"ok": False, "message": "没有可提前执行的作业（配额已用完或该任务未启用）"}
-        target["planned_at"] = (now + timedelta(seconds=3)).replace(microsecond=0).isoformat()
-        target["manual"] = True          # 手动：时段外也照做（用户明确要求现在执行）
+        now = self._now()
+        day = now.date().isoformat()
+        if task_type and not dry_run:
+            self._clear_circuit_breakers(day, task_type)
+        plan = store.load_plan()
+        day_data = planner.materialize_day(now, plan, store.load_day(day), store.done_counts(day))
+        schedule = day_data["schedule"]
+        when = now + timedelta(seconds=3)
         if dry_run:
+            key = next(model.slot_keys(day, task_type, schedule, 0, kind="rehearsal"))
+            target = model.scheduled_job(task_type, key, when, plan["tasks"][task_type]["params"],
+                                         note="（演练：不会真的发布）", units=0)
             target["dry_run"] = True
-            target["note"] = (target.get("note") or "") + "（演练：不会真的发布）"
+            schedule.append(target)
         else:
+            candidates = (job for job in schedule if job.get("status") == STATUS_PLANNED
+                          and job.get("planned_at") and not job.get("dry_run")
+                          and (not task_type or job.get("type") == task_type))
+            target = min(candidates, key=lambda job: job["planned_at"], default=None)
+            if target is None:
+                return {"ok": False, "message": "没有可提前执行的作业（配额已用完或该任务未启用）"}
+            target["planned_at"] = when.replace(microsecond=0).isoformat()
             target["note"] = (target.get("note") or "") + "（手动立即执行）"
-        self._save_day_if_changed(day, day_data)
+        target["manual"] = True
+        if not self._save_day_if_changed(day, day_data):
+            return {"ok": False, "message": "立即执行请求未能保存，未安排执行"}
         not_enabled = not plan.get("enabled")
         if not_enabled:
             # 未开启时也要真把这一次跑掉：tick 线程只在 start()/启动恢复时
@@ -1000,26 +758,22 @@ class AutomationScheduler:
             fails = dict(self._fails)
         breakers = {}
         for task_type, detail in self._breaker_records(day_data).items():
-            if not isinstance(detail, dict):
-                continue
-            try:
-                if datetime.fromisoformat(detail.get("until") or "") > now:
-                    breakers[task_type] = {
-                        "until": detail.get("until"),
-                        "opened_at": detail.get("opened_at"),
-                        "failed_count": int(detail.get("failed_count") or 0),
-                    }
-            except (TypeError, ValueError):
-                continue
+            if self._circuit_open(task_type, day_data, now):
+                try:
+                    count = int(detail.get("failed_count") or 0)
+                except (TypeError, ValueError, OverflowError):
+                    count = 0
+                breakers[task_type] = {"until": detail.get("until"), "opened_at": detail.get("opened_at"),
+                                       "failed_count": count}
         try:
-            from webui.browser_tasks import browser_busy
+            from workflows.browser_tasks import browser_busy
             busy = browser_busy()
         except Exception:              # noqa: BLE001
             busy = []
         # 进度事实（线上校核快照）：界面直接渲染，不再自己拼业务口径。
         # 读不到就返回 ok=False，界面隐藏该行——**不显示可能过期的本地数字**。
         try:
-            from webui import site_progress
+            from workflows.creator import site_progress
             sp = site_progress.status_payload(day)
             snap = sp.get("snapshot") or {}
             age = None
@@ -1053,7 +807,7 @@ class AutomationScheduler:
             "summary": summary,
             "schedule": day_data.get("schedule", []),
             "counters": day_data.get("counters") or {},
-            "ledger": store.load_ledger(day)[-40:],
+            "ledger": store.load_ledger(day, limit=40),
             "notices": notices,
             "fails": fails,
             # {task_type: {until, opened_at, failed_count}}；均为本地 ISO 时间。

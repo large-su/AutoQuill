@@ -49,7 +49,7 @@ v5.6.0 基于 v5.5.1 采用同预算参考跨位置采样，详见[参考覆盖�
 
 - 现有选题已经使用题目互动、热度和账号题材反馈，年轻作品有成熟度保护，见 [选题实现](../workflows/zhihu.py)、[题材反馈](../core/feedback_loop.py) 和 [配置](../config/story.py)。本轮保持这些策略，先考察故事兑现能力。
 - v5.1.2 的 `score_stories` 只读取开头 1000 字和结尾 500 字，却评分整篇推进与情感，存在中段证据缺口。原实现可用 `git show v5.1.2:story_scoring.py` 回看；本轮 [评分实现](../story_scoring.py) 保持正文总预算 1500 字，改取开头、两处中段和结尾。
-- [看板抓取](../webui/published.py) 将归一化行保存为旧快照，但将原始行另送入 [演进记录](../core/evolution.py)。旧扁平快照的零值可能来自缺失或坏值，无法全部认定为实测零。
+- [看板抓取](../workflows/creator/published.py) 将归一化行保存为旧快照，但将原始行另送入 [演进记录](../core/evolution.py)。旧扁平快照的零值可能来自缺失或坏值，无法全部认定为实测零。
 - 现有演进观察使用 7/14/30/90 天及其后 3 天的窗口，缺失观测不计为零。当前没有可靠的新增关注采集或完整运行时间归因，报告明确标为不可用。
 
 ## 第一轮：叙事兑现与评分证据（v5.2.0）
@@ -170,7 +170,7 @@ v5.4.0 将用户授权的每日反馈采集接入日常自动化，默认 23:00 
 
 ### 3. 发布后 3 天（72h）与 7 天验收指标
 
-v6.2.0 在 `webui/published.py` 旁路采集创作中心实时漏斗至 `data/state/funnel_metrics.json`，并在 `tools/growth_report.py` 新增隐私安全的汇总节 `cold_start_funnel`（不输出任何 `aid`、URL、标题或正文）。发布后 3–7 天按以下口径验收：
+v6.2.0 在 `workflows/creator/published.py` 旁路采集创作中心实时漏斗至 `data/state/funnel_metrics.json`，并在 `tools/growth_report.py` 新增隐私安全的汇总节 `cold_start_funnel`（不输出任何 `aid`、URL、标题或正文）。发布后 3–7 天按以下口径验收：
 
 - **冷启动首屏**：`weighted_ctr`（仅使用曝光与阅读均有效的配对样本）与 `ctr_ge_25_rate`（CTR ≥ 25% 占比）。
 - **正文转化**：`upvotes_per_1k_pv`（仅使用阅读与赞同均有效的配对样本）与 `total_new_follows`。

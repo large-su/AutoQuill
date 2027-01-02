@@ -119,7 +119,7 @@ def length_review(question, story):
 
 def _review_web(prompt, story):
     from web_drivers import generate_isolated
-    from web_drivers.browser_pool import WebInteractionError, WebPromptNotConfirmed, WorkflowCancelled
+    from core.task_context import WebInteractionError, WebPromptNotConfirmed, WorkflowCancelled
 
     for attempt in range(2):
         try:
@@ -162,22 +162,6 @@ def review_story(question, story):
     if current_route() == "web":
         return _review_web(prompt, story)
 
-    from llm_client import call_llm_non_streaming, resolve_kb_llm_config
-    from web_drivers.browser_pool import WorkflowCancelled
-    key, base_url, model, extra = resolve_kb_llm_config()
-    if not key:
-        return unavailable("全文编辑复核未配置 API Key")
-    try:
-        reply, _, error = call_llm_non_streaming(
-            prompt, max_tokens=2400, temperature=0.1, timeout=150,
-            api_key=key, base_url=base_url, model=model, extra_body=extra)
-    except WorkflowCancelled:
-        raise
-    except Exception as exc:
-        log.warning("全文编辑复核请求失败：%s", type(exc).__name__)
-        return unavailable("全文编辑复核请求失败")
-    if error:
-        return unavailable("全文编辑复核请求失败")
-    if not reply:
-        return unavailable("全文编辑复核没有返回结果")
-    return parse_review(reply, story)
+    from story_scoring import review_api
+    reply, error = review_api(prompt, "全文编辑复核", max_tokens=2400, timeout=150)
+    return unavailable(error) if error else parse_review(reply, story)

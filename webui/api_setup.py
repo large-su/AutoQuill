@@ -1,8 +1,4 @@
-# ============================================================
-# webui/api_setup.py — 安装引导域：状态/APIKey/连通测试/知乎与网页版登录
-# P0 拆分自 server.py；处理函数逐字搬运，仅装饰器前缀 app->router。
-# 行为守护：tests/test_webui_server 全量端点断言。
-# ============================================================
+"""首启、模型和账号引导。账号检查、登录和其他工作台作业共用浏览器。"""
 
 import json
 import logging
@@ -13,13 +9,13 @@ import threading
 import requests
 import time
 
-from fastapi import APIRouter, HTTPException, Request
-from starlette.responses import StreamingResponse
-from pathlib import Path
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
-from .common import (_llm_configured, _require_llm_ready)
-from .run_manager import runner
+from core import updater as _updater
+from .common import _llm_configured, _require_llm_ready
+from workflows.runner import runner
+from workflows import browser_tasks as tasks
 
 log = logging.getLogger(__name__)
 
@@ -99,45 +95,26 @@ def _web_llm_logged_in_cached(driver=None):
         if (check_error
                 and now - check_error["ts"] < _WEB_LLM_CHECK_ERROR_TTL):
             return entry["ok"] if entry else False
-        if not _browser_lock_free():
+        if tasks.browser_busy() or not _browser_lock_free():
             # 登录引导/任务正独占 profile：直接返回（绝不排队等锁）
             return entry["ok"] if entry else False
+        from web_drivers import account_status
+        from web_drivers.browser_pool import WebLoginCheckError
         try:
             ok = _web_llm_logged_in_for(key)
+            status = "ready" if ok else "logged_out"
+            message = "" if ok else "网页登录态无效"
         except Exception as exc:
-            from web_drivers.browser_pool import (
-                WebAccountRestricted,
-                WebLoginCheckError,
-                WebRateLimited,
-                WebVerificationRequired,
-            )
-            if isinstance(exc, WebAccountRestricted):
-                from web_drivers import account_status
-                account_status.remember_status(key, "restricted", str(exc))
-                _web_llm_cache[key] = {"ts": time.time(), "ok": False}
-                _web_llm_check_errors.pop(key, None)
-                return False
-            if isinstance(exc, WebRateLimited):
-                from web_drivers import account_status
-                account_status.remember_status(key, "rate_limited", str(exc))
-                _web_llm_cache[key] = {"ts": time.time(), "ok": False}
-                _web_llm_check_errors.pop(key, None)
-                return False
-            if isinstance(exc, WebVerificationRequired):
-                from web_drivers import account_status
-                account_status.remember_status(key, "challenge", str(exc))
-                _web_llm_cache[key] = {"ts": time.time(), "ok": False}
-                _web_llm_check_errors.pop(key, None)
-                return False
-            if not isinstance(exc, WebLoginCheckError):
+            status = account_status.rejection_status(exc)
+            if status:
+                ok, message = False, str(exc)
+            elif isinstance(exc, WebLoginCheckError):
+                _web_llm_check_errors[key] = {"ts": time.time()}
+                return entry["ok"] if entry else False
+            else:
                 raise
-            _web_llm_check_errors[key] = {"ts": time.time()}
-            return entry["ok"] if entry else False
         _web_llm_cache[key] = {"ts": time.time(), "ok": ok}
-        from web_drivers import account_status
-        account_status.remember_status(
-            key, "ready" if ok else "logged_out",
-            "" if ok else "网页登录态无效")
+        account_status.remember_status(key, status, message)
         _web_llm_check_errors.pop(key, None)
         return ok
 
@@ -224,12 +201,8 @@ def _last_web_login(driver, status):
     if status_known:
         return status_val == "ready"
     from core import paths
-    try:
-        records = json.loads(Path(paths.data("data", "state", "account_status.json")).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not isinstance(records, dict):
-        return False
+    from core.atomic_file import read_json_dict
+    records = read_json_dict(paths.data("data", "state", "account_status.json"))
     entry = records if records.get("provider") == driver else records.get(driver)
     return isinstance(entry, dict) and entry.get("status") == "ready"
 
@@ -263,8 +236,7 @@ def api_setup_status(fast: bool = False):
     login_running = (_login_thread is not None and _login_thread.is_alive())
     # 登录态失效标记（2026-09-19）：cookie 还在但服务端已不认时，抓取/删除链路
     # 会把页面跳登录页的事实记下来，这里带给前端提示「重新登录知乎」。
-    from webui.browser_tasks import zhihu_login_stale
-    stale = zhihu_login_stale()
+    stale = tasks.zhihu_login_stale()
     return {
         "version": _setup_version(),
         "edge_ok": edge_ok,
@@ -298,23 +270,13 @@ def api_setup_apikey(spec: _ApiKeySpec):
 
     首启引导专用；写入后按该服务商切换故事生成模型（持久化）。
     """
-    key = (spec.api_key or "").strip()
-    if not key:
-        raise HTTPException(400, "API Key 不能为空")
-    from config import _PROVIDERS_FILE, set_runtime_model
+    from config import set_provider_key
     try:
-        with open(_PROVIDERS_FILE, "r", encoding="utf-8") as f:
-            providers = json.load(f)
-    except OSError:
-        raise HTTPException(500, "llm_providers.json 读取失败")
-    p = next((p for p in providers if p["name"] == spec.provider), None)
-    if p is None:
-        raise HTTPException(
-            400, f"llm_providers.json 中未找到服务商「{spec.provider}」")
-    p["apiKey"] = key
-    with open(_PROVIDERS_FILE, "w", encoding="utf-8") as f:
-        json.dump(providers, f, ensure_ascii=False, indent=2)
-    eff = set_runtime_model(spec.provider, None, persist=True)
+        eff = set_provider_key(spec.provider, spec.api_key)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(500, "无法读写 llm_providers.json，原文件已保留") from exc
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
     runner.guide_needed = None  # Key 已配置：引导标记解除
     log.info("首启引导：已写入服务商「%s」的 API Key", spec.provider)
     return {"ok": True, "effective": eff}
@@ -323,13 +285,13 @@ def api_setup_apikey(spec: _ApiKeySpec):
 @router.post("/api/setup/test-api")
 def api_setup_test_api():
     """实测当前配置的 API 连接（首启引导「测试连接」按钮）。"""
-    _require_llm_ready("API Key 未配置或仍是占位符")
-    from config import LLM_API_BASE_URL
-    if not LLM_API_BASE_URL:
-        raise HTTPException(400, "缺少 baseUrl（服务商配置不完整）")
+    from config import api_session
     from core.llm_route import allow_explicit_api_probe, event_scope
     from llm_client import call_llm_non_streaming
-    with allow_explicit_api_probe(), event_scope("setup:test_api"):
+    with api_session() as api, allow_explicit_api_probe(), event_scope("setup:test_api"):
+        _require_llm_ready("API Key 未配置或仍是占位符")
+        if not api.base_url:
+            raise HTTPException(400, "缺少 baseUrl（服务商配置不完整）")
         content, _elapsed, error = call_llm_non_streaming(
             "请回复：连接成功", max_tokens=100, timeout=30,
             report_usage=False)
@@ -346,6 +308,9 @@ def _start_login_thread(kind, flow_call, log_name, web_driver=None):
     from applications.zhihu_story.browser_adapter import EDGE_PATH
     if not EDGE_PATH:
         raise HTTPException(400, "未找到 Microsoft Edge，请先安装 Edge 后重试")
+    acquired, reason = tasks.try_acquire_browser_task(tasks._LOGIN, runner=runner)
+    if not acquired:
+        raise HTTPException(409, reason)
 
     _login_error = ""
     _login_kind = kind
@@ -370,8 +335,7 @@ def _start_login_thread(kind, flow_call, log_name, web_driver=None):
                 # 登录成功即清「登录态已失效」标记：不清的话设置页/首启引导
                 # 仍挂着红色警示，用户会以为白登了（这一步只去掉陈旧提示，
                 # 前端随后照旧用 zhihu-check 实测确认）
-                from webui.browser_tasks import clear_zhihu_login_stale
-                clear_zhihu_login_stale()
+                tasks.clear_zhihu_login_stale()
             if kind == "zhihu":
                 try:
                     from core import route_metrics
@@ -393,36 +357,37 @@ def _start_login_thread(kind, flow_call, log_name, web_driver=None):
             else:
                 _login_error = str(exc)
                 log.error("首启引导：%s异常：%s", log_name, exc, exc_info=True)
+        finally:
+            tasks.release_browser_task(tasks._LOGIN)
 
-    _login_thread = threading.Thread(target=_run, daemon=True)
-    _login_thread.start()
+    try:
+        _login_thread = threading.Thread(target=_run, daemon=True)
+        _login_thread.start()
+    except Exception:
+        tasks.release_browser_task(tasks._LOGIN, status="error")
+        raise
 
 
 @router.post("/api/setup/zhihu-check")
 def api_setup_zhihu_check():
-    """真实检查知乎登录态（打开知乎首页看是否跳登录页），并同步失效标记。
-
-    「有登录态文件」不等于「服务端还认」——cookie 还在但会话被登出时，必须靠
-    这一步才能发现（2026-09-19 看板/草稿箱刷新失败的真因）。前端「设置 →
-    知乎账号 → 检查登录状态」调用。"""
-    from webui.browser_tasks import (
-        browser_busy, clear_zhihu_login_stale, mark_zhihu_login_stale,
-    )
-    busy = browser_busy()
-    if busy:
-        return {"ok": False, "status": "busy",
-                "message": "「" + busy[0] + "」任务进行中，请完成后再检查登录状态"}
+    """探测真实登录态。忙碌不等于账号失效。"""
     from applications.zhihu_story.browser_adapter import verify_zhihu_login
-    logged_in, detail = verify_zhihu_login(headless=True)
+    acquired, reason = tasks.try_acquire_browser_task(tasks._ACCOUNT_CHECK, runner=runner)
+    if not acquired:
+        return {"ok": False, "status": "busy", "message": reason}
+    try:
+        logged_in, detail = verify_zhihu_login(headless=True)
+    finally:
+        tasks.release_browser_task(tasks._ACCOUNT_CHECK)
     if logged_in is None:
         # 有任务在跑 → 这次没判定（浏览器被独占，硬查会起第二个实例互相残杀）。
         # 只回报「暂缓」，**绝不**据此把登录态标成失效（2026-09-26 修）。
         log.info("知乎登录态检查：暂缓（%s）", detail)
         return {"ok": False, "status": "busy", "message": detail}
     if logged_in:
-        clear_zhihu_login_stale()
+        tasks.clear_zhihu_login_stale()
     else:
-        mark_zhihu_login_stale(detail)
+        tasks.mark_zhihu_login_stale(detail)
     try:
         from core import route_metrics
         route_metrics.record_login_check(
@@ -457,22 +422,6 @@ def api_setup_web_login(spec: _WebLoginSpec = None):
     target = (getattr(spec, "name", None) or WEB_DRIVER_NAME).strip()
     if target not in WEB_DRIVERS:
         raise HTTPException(400, f"未知网页版大模型：{target}")
-    from applications.zhihu_story.browser_adapter import EDGE_PATH
-    if not EDGE_PATH:
-        raise HTTPException(400, "未找到 Microsoft Edge，请先安装 Edge 后重试")
-    status = runner.status()
-    if status.get("worker_alive") or status.get("state") in ("running", "stopping"):
-        raise HTTPException(409, "任务正在运行，请完成后再登录网页版大模型")
-    from webui.browser_tasks import browser_busy
-    busy = browser_busy()
-    if busy:
-        raise HTTPException(409, "「%s」正在占用浏览器，请完成后再登录" % busy[0])
-    try:
-        from web_drivers.browser_pool import live_browsers, profile_in_use
-        if profile_in_use() or live_browsers() > 0:
-            raise HTTPException(409, "浏览器正被占用，请完成后再登录")
-    except ImportError:
-        pass
     from web_drivers import account_status
     flow = lambda: account_status.login_account(target, timeout=300)
     _start_login_thread("deepseek", flow, f"{target} 网页版登录", web_driver=target)
@@ -491,22 +440,15 @@ def api_setup_web_account_check(spec: _WebAccountSpec):
     from config import WEB_DRIVERS
     if spec.name not in WEB_DRIVERS:
         raise HTTPException(400, f"未知网页版大模型：{spec.name}")
-    status = runner.status()
-    checked_at = time.time()
-    if _login_thread is not None and _login_thread.is_alive():
-        return {"provider": spec.name, "status": "busy",
-                "message": "登录引导正在运行，请完成后再检查", "checked_at": checked_at}
-    if status.get("worker_alive") or status.get("state") in ("running", "stopping"):
-        return {"provider": spec.name, "status": "busy",
-                "message": "任务正在运行，请完成后再检查", "checked_at": checked_at}
-    from webui.browser_tasks import browser_busy
-    busy = browser_busy()
-    if busy:
-        return {"provider": spec.name, "status": "busy",
-                "message": "「%s」正在占用浏览器，请完成后再检查" % busy[0],
-                "checked_at": checked_at}
     from web_drivers import account_status
-    result = account_status.check_account(spec.name)
+    checked_at = time.time()
+    acquired, reason = tasks.try_acquire_browser_task(tasks._ACCOUNT_CHECK, runner=runner)
+    if not acquired:
+        return {"provider": spec.name, "status": "busy", "message": reason, "checked_at": checked_at}
+    try:
+        result = account_status.check_account(spec.name)
+    finally:
+        tasks.release_browser_task(tasks._ACCOUNT_CHECK)
     observed = result.get("status") if isinstance(result, dict) else "unknown"
     if observed in ("ready", "logged_out", "restricted"):
         with _web_llm_cache_lock:
@@ -544,27 +486,13 @@ def api_setup_web_account_check(spec: _WebAccountSpec):
 #   4) 成功结果缓存 60 秒、失败只缓存 10 秒（用户再点一次能真的重试）。
 # ============================================================
 
-_UPDATE_REPO = "large-su/AutoQuill"
+_UPDATE_REPO = _updater.REPO
 _UPDATE_TTL = 60.0            # 成功结果缓存（避免连点把限流额度烧掉）
 _UPDATE_ERR_TTL = 10.0        # 失败结果缓存（短：再点一次要能真重试）
 _UPDATE_TIMEOUT = 6
 _update_cache = {"ts": 0.0, "data": None, "ok": False, "last_ok": None}
 _UA = {"User-Agent": "AutoQuill", "Accept": "application/vnd.github+json"}
 _TRANSIENT_STATUS = (429, 500, 502, 503, 504)
-
-
-def _version_tuple(v):
-    """'4.9.6' → (4, 9, 6)；解析不了返回 None（宁可说『没更新』也不误报）。"""
-    try:
-        return tuple(int(x) for x in str(v).lstrip("vV").split("."))
-    except (AttributeError, ValueError):
-        return None
-
-
-def _clean_tag(tag):
-    """'v4.9.6' → '4.9.6'；空/异常返回 None。"""
-    text = str(tag or "").strip().lstrip("vV").strip()
-    return text or None
 
 
 def _latest_via_api(timeout):
@@ -574,7 +502,7 @@ def _latest_via_api(timeout):
         timeout=timeout, headers=_UA)
     r.raise_for_status()
     info = r.json() or {}
-    return _clean_tag(info.get("tag_name")), (info.get("html_url") or "")
+    return _updater.clean_tag(info.get("tag_name")), (info.get("html_url") or "")
 
 
 def _latest_via_redirect(timeout):
@@ -593,7 +521,7 @@ def _latest_via_redirect(timeout):
     m = re.search(r"/releases/tag/([^/?#]+)", final)
     if not m:
         raise RuntimeError("跳转地址里没有版本号（%s）" % (final or "?"))
-    return _clean_tag(m.group(1)), final
+    return _updater.clean_tag(m.group(1)), final
 
 
 def _latest_via_atom(timeout):
@@ -605,7 +533,7 @@ def _latest_via_atom(timeout):
     if not m:
         raise RuntimeError("订阅源里没有版本条目")
     tag = m.group(1)
-    return _clean_tag(tag), "https://github.com/%s/releases/tag/%s" % (_UPDATE_REPO, tag)
+    return _updater.clean_tag(tag), "https://github.com/%s/releases/tag/%s" % (_UPDATE_REPO, tag)
 
 
 def _fetch_latest(timeout=_UPDATE_TIMEOUT):
@@ -675,8 +603,7 @@ def api_update_check():
         latest, url, channel = _fetch_latest()
         data["latest"] = latest
         data["channel"] = channel
-        cur, new = _version_tuple(VERSION), _version_tuple(latest)
-        data["has_update"] = bool(cur and new and new > cur)
+        data["has_update"] = _updater.is_newer(latest, VERSION)
         if url:
             data["url"] = url
         _update_cache.update(ts=now, data=data, ok=True, last_ok=dict(data))
@@ -689,4 +616,3 @@ def api_update_check():
             data["last_has_update"] = bool(last.get("has_update"))
         _update_cache.update(ts=now, data=data, ok=False)
     return data
-

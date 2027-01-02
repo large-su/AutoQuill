@@ -1,23 +1,11 @@
-# ============================================================
-# webui/common.py — 各路由域共享的守卫/工具（P0 拆分下沉件）
-# ============================================================
+"""工作台的通道预检、采集链接校验和日志定位。"""
 
 from fastapi import HTTPException
 from pathlib import Path
 import logging
-import os
 
-log = logging.getLogger(__name__)
 
-def _llm_configured():
-    """当前服务商/模型的 API Key 是否就绪（非空、非占位符、非掩码）。"""
-    from config import LLM_MODEL_ID, LLM_PROVIDER, _load_provider_config
-    try:
-        key = (_load_provider_config(LLM_PROVIDER, LLM_MODEL_ID)
-               .get("apiKey") or "").strip()
-    except Exception:
-        return False
-    return bool(key) and key != "密" and not key.startswith("sk-your-")
+from llm_client import api_configured as _llm_configured
 
 
 def _require_llm_ready(detail="API Key 未配置或仍是占位符"):
@@ -36,7 +24,6 @@ def _require_zhihu_url(url):
                                         or host.endswith(".zhihu.com")):
         raise HTTPException(400, "采集地址仅支持知乎域名"
                                 "（https://*.zhihu.com/...）")
-
 
 
 def _current_log_file():

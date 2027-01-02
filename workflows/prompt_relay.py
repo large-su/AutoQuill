@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from datetime import datetime
 import json
-import os
+from core.atomic_file import atomic_write_json, atomic_write_text
 from pathlib import Path
 import re
 import secrets
@@ -57,15 +57,7 @@ def _path():
 def _write(cards):
     path = _path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    try:
-        with tmp.open("w", encoding="utf-8") as f:
-            json.dump(cards, f, ensure_ascii=False, allow_nan=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    atomic_write_json(path, cards, indent=None, allow_nan=False)
 
 
 def _read():
@@ -372,12 +364,7 @@ def _save_manuscript(card, meta):
             raise RelayConflict("本地稿件已被修改，已停止写入，请核对稿件")
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".md.tmp")
-        try:
-            tmp.write_text(story, encoding="utf-8")
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        atomic_write_text(path, story, attempts=1)
     md_path = str(path.absolute())
     evolution.record_generation(
         md_path, story, workflow_mode="classic", studio_meta=meta,
@@ -488,4 +475,3 @@ def save_relay_to_draft(task_id, *, raw_story=None, force=False, expected_revisi
     finally:
         with _LOCK:
             _SAVING.discard(task_id)
-

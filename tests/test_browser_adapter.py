@@ -211,54 +211,81 @@ class TestSemanticInterfaces(unittest.TestCase):
         self.assertIn("写回答", src)         # 软信号：按钮存在
         self.assertIn("innerText", src)
 
+    _story = "凌晨我从旧街的窗前走过去。\n\n## **1**\n\n我听见一声门响。"
+
+    def _writer(self):
+        from applications.zhihu_story.browser_adapter import ZhihuBrowser
+        browser = ZhihuBrowser.__new__(ZhihuBrowser)
+        browser.page = mock.Mock(url="https://www.zhihu.com/question/123")
+        browser.page.locator.return_value.count.return_value = 1
+        browser._safe_evaluate = mock.Mock(return_value=True)
+        browser._dump_page_state = mock.Mock()
+        return browser
+
     def test_publish_story_uses_rich_paste_write(self):
-        src = self._src("publish_story")
-        # 主通道：编辑器 contenteditable + 剪贴板富文本（Draft.js 粘贴
-        # 才落盘 <b>，fill 纯文本会把 md 符号原样写进草稿）
-        self.assertIn("contenteditable", src)
-        self.assertIn("_paste_rich", src)
-        self.assertIn("story_markdown_to_html", src)
-        self.assertIn("clean_story_markdown", src)
-        # 打开编辑器 + 清空旧草稿 + 服务端草稿 API 确认
-        self.assertIn("_find_write_button", src)
-        self.assertIn("execCommand", src)   # selectAll 清空旧草稿
-        self.assertIn("wait_draft_content", src)
-        # 保存确认 marker 必须来自清洗后的文本（草稿里没有 md 符号）
-        self.assertIn("build_draft_marker(plain", src)
-        # 不采用导入上传（知乎程序化导入落盘不可靠）
-        self.assertNotIn("set_input_files", src)
-        self.assertNotIn("pyautogui", src)
-        self.assertNotIn("ctrl", src)
+        from core.zhihu_format import format_zhihu_story
+        browser = self._writer()
+        browser.wait_draft_content = mock.Mock(return_value=True)
+        self.assertTrue(browser.publish_story(self._story))
+        formatted = format_zhihu_story(self._story)
+        js, payload = browser._safe_evaluate.call_args.args
+        self.assertIn("ClipboardItem", js)
+        self.assertEqual(payload, [story_markdown_to_html(formatted), clean_story_markdown(formatted)])
+        self.assertIn("selectAll", browser._safe_evaluate.call_args_list[1].args[0])
+        self.assertEqual(browser.page.keyboard.press.call_args_list,
+                         [mock.call("Delete"), mock.call("Control+V")])
+        browser.page.set_input_files.assert_not_called()
 
     def test_publish_story_requires_write_button(self):
-        src = self._src("publish_story")
-        self.assertIn("写回答", src)
+        browser = self._writer()
+        browser._find_write_button = mock.Mock(return_value=False)
+        with self.assertRaisesRegex(RuntimeError, "写回答"):
+            browser.publish_story(self._story)
+        browser.page.reload.assert_called_once()
+        browser.page.keyboard.press.assert_not_called()
+        browser.page.locator.assert_not_called()
 
     def test_get_primary_answer_retries_on_slow_load(self):
-        # 容器缺失/首答过短时重试 + reload 兜底，避免误降级 OCR
-        src = self._src("get_primary_answer")
-        self.assertIn("retries", src)
-        self.assertIn("_wait_answer_container", src)
-        self.assertIn("page.reload", src)
-        src2 = self._src("_wait_answer_container")
-        # 渲染窗口：下滑后轮询等容器出现（500ms×4，最多 ~2s）
-        self.assertIn("wait_for_timeout(500)", src2)
+        from applications.zhihu_story.browser_utils import _NAV_TIMEOUT
+        browser = self._writer()
+        browser._wait_answer_container = mock.Mock(side_effect=[False, True, True])
+        browser._settle_answer_page = mock.Mock()
+        browser._safe_evaluate.side_effect = [{"answer": "短"}, {"answer": "   合格正文   "}]
+        answer = browser.get_primary_answer(min_length=4, retries=2)
+        self.assertEqual(answer["answer"], "合格正文")
+        self.assertEqual(browser.page.reload.call_args_list,
+                         [mock.call(wait_until="domcontentloaded", timeout=_NAV_TIMEOUT)] * 2)
+        self.assertEqual(browser.page.wait_for_timeout.call_args_list, [mock.call(1500)] * 2)
 
     def test_extraction_path_settles_lazy_loading(self):
-        # 问题页懒加载：提取前必须先走就绪流程（滚动→展开→稳定），
-        # 否则刚进入只有骨架，首答不渲染/只有预览文本
-        for method in ("get_primary_answer", "get_author_answer"):
-            src = self._src(method)
-            self.assertIn("_settle_answer_page", src, method)
+        from applications.zhihu_story.browser_utils import _VISIBLE_ANSWERS_JS
+        browser = self._writer()
+        browser._wait_answer_container = mock.Mock(return_value=True)
+        browser._settle_answer_page = mock.Mock()
+        item = {"answer": "合格正文", "footer": {"publish_time": "2026-10-01"}}
+        browser._safe_evaluate.side_effect = [item, item, {"answers": [None, item, {"answer": ""}]}]
+        first = browser.get_primary_answer(min_length=1)
+        author = browser.get_author_answer(browser.page.url + "/answer/12", "作者", min_length=1)
+        visible = browser.get_visible_answers(max_answers=99)
+        self.assertEqual(first, author)
+        self.assertEqual(visible["answers"], [{k: v for k, v in first.items() if k not in ("title", "topics")}])
+        self.assertEqual(browser._settle_answer_page.call_count, 2)
+        self.assertEqual(browser._safe_evaluate.call_args_list,
+                         [mock.call(_PRIMARY_ANSWER_JS), mock.call(_PRIMARY_ANSWER_JS),
+                          mock.call(_VISIBLE_ANSWERS_JS, 5)])
+        browser.page.evaluate.assert_not_called()
 
     def test_get_author_answer_uses_answer_page_not_question(self):
-        # ★ 回归：作者采集必须走独立回答页 /answer/{aid}——链接若被
-        #   规整成问题页，提取到的是排名第一的回答而非作者的回答
-        src = self._src("get_author_answer")
-        self.assertIn("extract_answer_id(answer_url)", src)
-        self.assertIn("answer/{aid}", src)   # 独立回答页
-        self.assertNotIn("open_question", src)   # 不再经问题页幂等导航
-        self.assertNotIn("normalize_question_url", src)
+        browser = self._writer()
+        browser.open_question = mock.Mock()
+        browser._wait_answer_container = mock.Mock(return_value=False)
+        browser._settle_answer_page = mock.Mock()
+        browser._safe_evaluate.return_value = {"answer": "作者正文"}
+        answer = browser.get_author_answer(browser.page.url + "/answer/12", "作者", min_length=1)
+        self.assertEqual(answer["answer"], "作者正文")
+        self.assertEqual(browser.page.goto.call_args.args[0], "https://www.zhihu.com/answer/12")
+        browser.open_question.assert_not_called()
+        browser.page.reload.assert_not_called()
 
     def test_get_author_answer_links_polls_until_nonempty(self):
         # ★ 回归：无头模式/慢渲染下固定等待窗口常读空——V4.2.2 用户
@@ -315,13 +342,12 @@ class TestSemanticInterfaces(unittest.TestCase):
                          _EXPAND_FIRST_COLLAPSED_JS.count("}"))
 
     def test_wait_draft_content_polls_draft_api(self):
-        src = self._src("wait_draft_content")
-        self.assertIn("get_draft_content", src)   # 轮询服务端草稿 API
-        self.assertIn("wait_for_timeout(2000)", src)
-        self.assertIn("marker in", src)
-        # 草稿是 HTML（段落 <br><br>），必须剥标签+空白后匹配，
-        # 否则跨段 marker 永远匹配不上——上次线上失败正是这个原因
-        self.assertIn("<[^>]+>", src)
+        browser = self._writer()
+        browser.get_draft_content = mock.Mock(side_effect=["<p>旧内容</p>", "<p>甲&nbsp;乙</p>"])
+        self.assertTrue(browser.wait_draft_content("甲乙", timeout=5))
+        self.assertEqual(browser.get_draft_content.call_count, 2)
+        browser.page.wait_for_timeout.assert_called_once_with(2000)
+        self.assertFalse(browser.wait_draft_content("甲乙", timeout=0))
 
     def test_build_draft_marker_strips_whitespace(self):
         from applications.zhihu_story.browser_adapter import build_draft_marker
@@ -339,33 +365,42 @@ class TestSemanticInterfaces(unittest.TestCase):
         self.assertNotIn("d.data", src)
 
     def test_publish_story_confirms_via_draft_api(self):
-        src = self._src("publish_story")
-        self.assertIn("wait_draft_content", src)  # 成功判定走草稿 API
-        self.assertIn("build_draft_marker", src)
-        self.assertNotIn("草稿已保存", src)
+        from core.zhihu_format import format_zhihu_story
+        from applications.zhihu_story.browser_adapter import build_draft_marker
+        browser = self._writer()
+        browser.wait_draft_content = mock.Mock(return_value=False)
+        self.assertFalse(browser.publish_story(self._story, max_wait=35))
+        marker = build_draft_marker(clean_story_markdown(format_zhihu_story(self._story)))
+        browser.wait_draft_content.assert_called_once_with(marker, timeout=35)
 
     def test_publish_story_uses_contenteditable(self):
-        src = self._src("publish_story")
-        self.assertIn("contenteditable", src)
-        # 富文本粘贴：真实 Ctrl+V 键事件（fill 只在剪贴板失败的降级里）
-        paste_src = self._src("_paste_rich")
-        self.assertIn("Control+V", paste_src)
-        self.assertIn("ClipboardItem", paste_src)
-        # 发布也要自己打开编辑器，且不得走坐标点击
-        self.assertIn("_find_write_button", src)
-        self.assertNotIn("editor.click", src)
+        browser = self._writer()
+        browser.wait_draft_content = mock.Mock(return_value=True)
+        browser.publish_story(self._story)
+        self.assertIn('contenteditable="true"', browser.page.locator.call_args.args[0])
+        editor = browser.page.locator.return_value.first
+        editor.focus.assert_called()
+        editor.click.assert_not_called()
+        editor.fill.assert_not_called()
 
     def test_publish_story_waits_longer_for_write_button(self):
-        # 首次按钮等待 20s，避免慢加载下反复 reload 制造多次导航
-        src = self._src("publish_story")
-        self.assertIn("_find_write_button(timeout=20)", src)
+        browser = self._writer()
+        browser._find_write_button = mock.Mock(side_effect=[False, True])
+        browser.wait_draft_content = mock.Mock(return_value=True)
+        self.assertTrue(browser.publish_story(self._story, question_url=browser.page.url))
+        self.assertEqual(browser._find_write_button.call_args_list, [mock.call(timeout=20), mock.call(timeout=15)])
+        self.assertEqual(browser.page.goto.call_args.args[0], browser.page.url)
+        browser.page.reload.assert_not_called()
 
     def test_open_question_idempotent_same_url(self):
-        # 同一问题页重进时跳过 goto（不再整页重载），发布路径单跳定位
-        src = self._src("open_question")
-        self.assertIn("normalize_question_url(self.page.url)", src)
-        self.assertIn("current == target", src)
-        self.assertIn("page.goto", src)
+        browser = self._writer()
+        browser._wait_answer_container = mock.Mock(return_value=True)
+        with mock.patch("applications.zhihu_story.browser_dom.time.sleep"):
+            self.assertIs(browser.open_question(browser.page.url + "/answer/12"), browser)
+            browser.page.goto.assert_not_called()
+            browser.open_question(browser.page.url, force=True)
+        browser.page.goto.assert_called_once()
+        self.assertEqual(browser._wait_answer_container.call_args_list, [mock.call(timeout=8)] * 2)
 
     def test_all_page_interactions_are_bounded(self):
         # 历史事故：风控页/加载中页面的 evaluate 无限阻塞，整条 workflow
@@ -387,19 +422,34 @@ class TestSemanticInterfaces(unittest.TestCase):
 
     def test_extraction_path_uses_safe_evaluate(self):
         # 提取/发布主链路方法必须经 _safe_evaluate 走有界等待
-        for method in ("get_primary_answer", "get_author_answer",
-                       "get_author_answer_links", "check_answerable",
-                       "_find_write_button", "get_draft_content",
+        for method in ("get_author_answer_links", "check_answerable",
                        "_wait_answer_container"):
             src = self._src(method)
             self.assertIn("self._safe_evaluate(", src, method)
+        browser = self._writer()
+        browser._safe_evaluate.side_effect = [True, {"ok": True, "status": 200, "content": "内容"}]
+        self.assertTrue(browser._find_write_button())
+        self.assertEqual(browser.get_draft_content(), "内容")
+        self.assertEqual(browser._safe_evaluate.call_args.args[1], "123")
+        browser.page.evaluate.assert_not_called()
 
     def test_navigation_has_timeout(self):
-        # goto/reload 必须有导航超时，慢页面/风控页不能无限等
-        for method in ("open_question", "open_recommend_page",
-                       "get_author_answer_links"):
-            src = self._src(method)
-            self.assertIn("timeout=_NAV_TIMEOUT", src, method)
+        from applications.zhihu_story.browser_utils import _NAV_TIMEOUT
+        browser = self._writer()
+        browser._wait_answer_container = mock.Mock(return_value=True)
+        browser.page.goto.side_effect = [TimeoutError("慢首屏"), None, None, None]
+        browser._safe_evaluate.return_value = [{"title": "标题"}]
+        with mock.patch("applications.zhihu_story.browser_dom.time.sleep"):
+            browser.open_question("https://www.zhihu.com/question/12")
+            browser.open_recommend_page("https://www.zhihu.com/creator/question")
+            browser.get_author_answer_links("https://www.zhihu.com/people/a/answers")
+        self.assertEqual([call.kwargs["timeout"] for call in browser.page.goto.call_args_list],
+                         [_NAV_TIMEOUT, 2 * _NAV_TIMEOUT, _NAV_TIMEOUT, _NAV_TIMEOUT])
+        browser.page.goto.reset_mock(side_effect=True)
+        browser.page.goto.side_effect = WorkflowCancelled("停止")
+        with self.assertRaises(WorkflowCancelled):
+            browser.open_question("https://www.zhihu.com/question/12")
+        browser.page.goto.assert_called_once()
 
     def test_story_markdown_to_html(self):
         md = "开头一段。\n\n## **1**\n\n第二段有**加粗**和普通。"
@@ -417,10 +467,15 @@ class TestSemanticInterfaces(unittest.TestCase):
         self.assertEqual(clean_story_markdown("## 标题"), "标题")
 
     def test_find_write_button_polls_with_retry(self):
-        src = self._src("_find_write_button")
-        self.assertIn("wait_for_timeout(1000)", src)   # 轮询重试
-        self.assertIn("deadline", src)
-        self.assertIn("btn.click()", src)              # DOM 直点
+        browser = self._writer()
+        browser._safe_evaluate.side_effect = [False, True]
+        self.assertTrue(browser._find_write_button(timeout=5))
+        browser.page.wait_for_timeout.assert_called_once_with(1000)
+        script, labels = browser._safe_evaluate.call_args.args
+        self.assertEqual(labels, ["写回答", "编辑回答"])
+        self.assertIn("btn.click()", script)
+        self.assertFalse(browser._find_write_button(timeout=0))
+        self.assertEqual(browser._safe_evaluate.call_count, 2)
 
     def test_scroll_feed_is_js_scroll(self):
         src = self._src("scroll_feed")

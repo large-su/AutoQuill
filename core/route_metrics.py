@@ -1,12 +1,4 @@
-# ============================================================
-# core/route_metrics.py — 轻量化路由、网页发信与登录统计（v6.6.8）
-#
-# 设计约束：
-#   1. 零网络、零浏览器、零额外 LLM 调用，仅内存原子计数 + 紧凑 JSON 落盘；
-#   2. 严格脱敏：绝不写入任何提示词、故事正文、Cookie、Token 或账号标识；
-#   3. 宽容容错：落盘失败静默降级，绝不阻断创作或自动化调度；
-#   4. 自动随 core.paths.data() 解析数据根（源码态 / 安装版 %APPDATA% / 测试隔离）。
-# ============================================================
+"""路由和登录统计与 API 日预算共用 V7 账本。普通统计允许跳过，受保护的预占必须落盘。"""
 
 from __future__ import annotations
 
@@ -16,12 +8,16 @@ from datetime import datetime, timedelta
 from functools import lru_cache
 import json
 import logging
-import os
+import math
 from pathlib import Path
 import threading
-import time
 
 from core.atomic_file import atomic_write_text
+from core.file_lock import exclusive_file_lock
+from llm_token_tracker import (
+    Usage, beijing_now as _beijing_dt, estimate_call_cost_rmb,
+    is_deepseek_offpeak, measure_usage,
+)
 
 log = logging.getLogger(__name__)
 
@@ -32,85 +28,31 @@ _MAX_RECENT_PER_DAY = 30
 
 @contextmanager
 def _ledger_lock(timeout_s: float = 5.0):
-    """Process- and thread-safe lock serializing all route_metrics read-modify-write ops.
-
-    Propagates OSError/TimeoutError so fail-closed budget guards never run unlocked.
-    """
-    with _LOCK:
-        lock_path = _metrics_path().with_suffix(".lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(lock_path, "a+b")
-        locked = False
-        try:
-            if os.name == "nt":
-                import msvcrt
-                fh.seek(0)
-                if fh.tell() == 0 and os.path.getsize(lock_path) == 0:
-                    fh.write(b"0")
-                    fh.flush()
-                deadline = time.monotonic() + timeout_s
-                while True:
-                    try:
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                        locked = True
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError("route_metrics 跨进程锁超时")
-                        time.sleep(0.02)
-            else:
-                import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                locked = True
-            _read_store.cache_clear()
-            yield
-        finally:
-            if locked:
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            try:
-                fh.close()
-            except OSError:
-                pass
+    with _LOCK, exclusive_file_lock(_metrics_path().with_suffix(".lock"), timeout_s):
+        # 其他进程可能刚替换过同大小、同时间戳的文件。
+        _read_store.cache_clear()
+        yield
 
 
 def _validate_store_bucket(store: dict, day: str) -> str | None:
-    """Return error description if store or day's budget fields are malformed; else None."""
-    import math
-    if not isinstance(store, dict):
-        return "顶层结构非对象"
-    days_map = store.get("days")
-    if days_map is not None and not isinstance(days_map, dict):
-        return "days 非对象"
-    if isinstance(days_map, dict) and day in days_map:
-        bucket = days_map[day]
-        if not isinstance(bucket, dict):
-            return f"当日条目非对象（{day}）"
-        totals = bucket.get("totals")
-        if totals is not None and not isinstance(totals, dict):
-            return f"totals 非对象（{day}）"
-        t_map = totals or {}
-        raw_calls = t_map.get("api_calls", 0)
-        raw_cost = bucket.get("api_cost_rmb", 0.0)
-        raw_res = bucket.get("api_reserved_rmb", 0.0)
-        for v in (raw_calls, raw_cost, raw_res):
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                return f"预算字段类型非法（{type(v).__name__}）"
-            fv = float(v)
-            if not math.isfinite(fv) or fv < 0:
-                return "预算字段包含非有限或负值"
-        if int(float(raw_calls)) != float(raw_calls):
-            return "api_calls 非整数"
+    if not isinstance(store, dict) or not isinstance(store.get("days"), dict):
+        return "路由统计结构无效"
+    bucket = store["days"].get(day, {})
+    if not isinstance(bucket, dict):
+        return f"当日条目非对象（{day}）"
+    totals = bucket.get("totals", {})
+    if not isinstance(totals, dict):
+        return f"totals 非对象（{day}）"
+    calls = totals.get("api_calls", 0)
+    for value in (calls, bucket.get("api_cost_rmb", 0), bucket.get("api_reserved_rmb", 0)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return f"预算字段类型非法（{type(value).__name__}）"
+        if not math.isfinite(value) or value < 0:
+            return "预算字段包含非有限或负值"
+    if int(calls) != calls:
+        return "api_calls 非整数"
     return None
+
 
 # 事件键 → (中文名称, 分组)
 EVENT_META = {
@@ -168,34 +110,28 @@ def _empty_day() -> dict:
 
 
 def _normalize_event(event) -> str:
-    s = str(event or "").strip()
-    return s if s else "other"
+    return str(event or "").strip() or "other"
+
+
+def _event_meta(event) -> tuple[str, str]:
+    key = _normalize_event(event)
+    if key in EVENT_META:
+        return EVENT_META[key]
+    prefix, separator, name = key.partition(":")
+    for source, label, group in (
+        ("auto", "自动化", "automation"), ("manual", "手动", "manual"), ("setup", "设置", "setup"),
+    ):
+        if separator and prefix == source:
+            return f"{label}·{name}", group
+    return key, "other"
 
 
 def event_label(event: str) -> str:
-    key = _normalize_event(event)
-    if key in EVENT_META:
-        return EVENT_META[key][0]
-    if key.startswith("auto:"):
-        return f"自动化·{key[5:]}"
-    if key.startswith("manual:"):
-        return f"手动·{key[7:]}"
-    if key.startswith("setup:"):
-        return f"设置·{key[6:]}"
-    return key
+    return _event_meta(event)[0]
 
 
 def event_group(event: str) -> str:
-    key = _normalize_event(event)
-    if key in EVENT_META:
-        return EVENT_META[key][1]
-    if key.startswith("auto:"):
-        return "automation"
-    if key.startswith("manual:"):
-        return "manual"
-    if key.startswith("setup:"):
-        return "setup"
-    return "other"
+    return _event_meta(event)[1]
 
 
 def _now_dt(now=None) -> datetime:
@@ -207,30 +143,20 @@ def _now_dt(now=None) -> datetime:
 def _load_locked(*, strict: bool = False) -> dict:
     path = _metrics_path()
     try:
-        stat = path.stat()
-    except FileNotFoundError:
-        return {"version": 1, "days": {}}
-    except OSError as exc:
+        try:
+            stat = path.stat()
+        except FileNotFoundError:
+            return {"version": 1, "days": {}}
+        return deepcopy(_read_store(path.resolve(), stat.st_mtime_ns, stat.st_size, stat.st_ino))
+    except Exception as exc:
         if strict:
             raise
         log.debug("读取路由统计失败，暂返回空统计：%s", exc)
-        return {"version": 1, "days": {}}
-    try:
-        return deepcopy(_read_store(path.resolve(), stat.st_mtime_ns, stat.st_size))
-    except OSError as exc:
-        if strict:
-            raise
-        log.debug("读取路由统计失败，暂返回空统计：%s", exc)
-        return {"version": 1, "days": {}}
-    except Exception as exc:  # noqa: BLE001
-        if strict:
-            raise
-        log.debug("读取路由统计失败，已重建：%s", exc)
         return {"version": 1, "days": {}}
 
 
 @lru_cache(maxsize=1)
-def _read_store(path, mtime_ns, size):
+def _read_store(path, mtime_ns, size, file_id):
     data = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(data, dict) and isinstance(data.get("days"), dict):
         return data
@@ -262,8 +188,7 @@ def _save_locked(store: dict, ref_day: str, *, strict: bool = False) -> bool:
             json.dumps(store, ensure_ascii=False, separators=(",", ":")),
             attempts=2,
         )
-        # Explicit invalidation covers Windows replacements that retain a
-        # timestamp at the filesystem resolution boundary.
+        # 本进程每次提交都立即使读缓存失效。
         _read_store.cache_clear()
         return True
     except Exception as exc:  # noqa: BLE001
@@ -273,19 +198,36 @@ def _save_locked(store: dict, ref_day: str, *, strict: bool = False) -> bool:
         return False
 
 
-def _ensure_day_bucket(store: dict, day: str) -> dict:
-    days = store.setdefault("days", {})
-    bucket = days.get(day)
-    if not isinstance(bucket, dict):
-        bucket = _empty_day()
-        days[day] = bucket
-    bucket.setdefault("totals", _empty_counters())
-    bucket.setdefault("api_cost_rmb", 0.0)
-    bucket.setdefault("api_reserved_rmb", 0.0)
-    bucket.setdefault("by_event", {})
-    bucket.setdefault("by_provider", {})
-    bucket.setdefault("recent", [])
-    return bucket
+def _checked_store(day: str) -> dict:
+    store = _load_locked(strict=True)
+    error = _validate_store_bucket(store, day)
+    if error:
+        raise ValueError(error)
+    return store
+
+
+def _update_day(day, change, *, create=True) -> str:
+    """串行修改当天台账，返回拒绝原因或空串。读取失败绝不覆盖历史。"""
+    stage = "加锁失败"
+    try:
+        with _ledger_lock():
+            stage = "损坏或不可读"
+            store = _checked_store(day)
+            days = store["days"]
+            if not create and day not in days:
+                return "预占日期已过期"
+            bucket = days.setdefault(day, {})
+            for key, default in _empty_day().items():
+                bucket.setdefault(key, default)
+            reason = change(bucket)
+            if reason:
+                return reason
+            stage = "落盘失败"
+            _save_locked(store, day, strict=True)
+            return ""
+    except Exception as exc:
+        log.debug("API 日预算账本%s，跳过本次更新：%s", stage, exc)
+        return f"API 日预算账本{stage}（{exc}），安全熔断以防止超额计费"
 
 
 def _bump(mapping: dict, increments: dict) -> None:
@@ -295,20 +237,22 @@ def _bump(mapping: dict, increments: dict) -> None:
         mapping[k] = int(mapping.get(k) or 0) + int(delta)
 
 
-def _append_recent(bucket: dict, *, at: str, kind: str, event: str,
-                   route: str = "", provider: str = "", detail: str = "") -> None:
-    recent = bucket.setdefault("recent", [])
+def _add_event(bucket, increments, *, dt, kind, event, provider, route, detail):
+    _bump(bucket["totals"], increments)
+    _bump(bucket["by_event"].setdefault(event, _empty_counters()), increments)
+    if provider:
+        _bump(bucket["by_provider"].setdefault(provider, {}), increments)
+    recent = bucket["recent"]
     recent.append({
-        "at": at,
+        "at": dt.strftime("%Y-%m-%dT%H:%M:%S"),
         "kind": kind,
         "event": event,
         "label": event_label(event),
         "route": route,
-        "provider": str(provider or "")[:32],
+        "provider": provider[:32],
         "detail": str(detail or "")[:40],
     })
-    if len(recent) > _MAX_RECENT_PER_DAY:
-        del recent[:-_MAX_RECENT_PER_DAY]
+    del recent[:-_MAX_RECENT_PER_DAY]
 
 
 def _resolve_event(event=None, default="other") -> str:
@@ -322,76 +266,45 @@ def _resolve_event(event=None, default="other") -> str:
 
 
 def _record(increments: dict, *, event=None, default_event="other",
-            provider: str = "", kind: str = "", route: str = "",
+            provider: str = "", kind: str, route: str = "",
             detail: str = "", now=None) -> None:
     dt = _now_dt(now)
-    day = dt.strftime("%Y-%m-%d")
-    at = dt.strftime("%Y-%m-%dT%H:%M:%S")
     ev = _resolve_event(event, default=default_event)
     prov = str(provider or "").strip()
+
+    def record(bucket):
+        _add_event(bucket, increments, dt=dt, kind=kind, event=ev,
+                   provider=prov, route=route, detail=detail)
+
+    _update_day(dt.strftime("%Y-%m-%d"), record)
+
+
+def _active_route():
     try:
-        with _ledger_lock():
-            try:
-                store = _load_locked(strict=True)
-            except Exception as exc:  # noqa: BLE001
-                # 现有统计文件暂时不可读或损坏：绝不用空骨架覆盖，防止破坏日预算 fail-closed 状态
-                log.debug("路由统计文件不可读或损坏，跳过本次非预算记录：%s", exc)
-                return
-            bad = _validate_store_bucket(store, day)
-            if bad:
-                log.warning("路由统计当日账本异常（%s），拒绝覆盖以保护日预算熔断状态", bad)
-                return
-            bucket = _ensure_day_bucket(store, day)
-            _bump(bucket["totals"], increments)
-            ev_map = bucket["by_event"].setdefault(ev, _empty_counters())
-            _bump(ev_map, increments)
-            if prov:
-                prov_map = bucket["by_provider"].setdefault(prov, {})
-                _bump(prov_map, increments)
-            if kind:
-                _append_recent(
-                    bucket, at=at, kind=kind, event=ev,
-                    route=route, provider=prov, detail=detail,
-                )
-            _save_locked(store, day)
-    except (OSError, TimeoutError) as exc:
-        log.debug("路由统计跨进程锁不可用，跳过本次非预算记录：%s", exc)
+        import config
+        mode = str(getattr(config, "LLM_MODE", "web") or "web").lower()
+        return mode, str(getattr(config, "WEB_DRIVER_NAME", "") or "")
+    except Exception:
+        return "web", ""
 
 
 def record_route(route: str, *, event=None, provider: str = "", now=None) -> None:
-    """记录一次路由分发（网页版大模型 vs API）。"""
-    r = str(route or "").strip().lower()
-    if r == "web":
-        inc = {"routes_total": 1, "web_routes": 1}
-        detail = "路由至网页版"
-    elif r == "api":
-        inc = {"routes_total": 1, "api_routes": 1}
-        detail = "路由至 API"
-    else:
+    """记录一次路由分发。"""
+    route = str(route or "").strip().lower()
+    if route not in ("web", "api"):
         return
-    if not provider and r == "web":
-        try:
-            import config
-            provider = str(getattr(config, "WEB_DRIVER_NAME", "") or "")
-        except Exception:  # noqa: BLE001
-            provider = ""
-    _record(inc, event=event, provider=provider, kind="route",
-            route=r, detail=detail, now=now)
+    if route == "web" and not provider:
+        provider = _active_route()[1]
+    _record({"routes_total": 1, f"{route}_routes": 1}, event=event, provider=provider,
+            kind="route", route=route, detail="路由至网页版" if route == "web" else "路由至 API", now=now)
 
 
 def record_web_send(*, reused_session: bool = False, provider: str = "",
                     event=None, now=None) -> None:
     """记录一次网页版大模型真实发送消息。"""
-    inc = {
-        "web_sends": 1,
-        "web_reused_chats": 1 if reused_session else 0,
-        "web_new_chats": 0 if reused_session else 1,
-    }
-    _record(
-        inc, event=event, provider=provider, kind="web_send",
-        route="web", detail="复用会话" if reused_session else "新开对话",
-        now=now,
-    )
+    counter = "web_reused_chats" if reused_session else "web_new_chats"
+    _record({"web_sends": 1, counter: 1}, event=event, provider=provider, kind="web_send",
+            route="web", detail="复用会话" if reused_session else "新开对话", now=now)
 
 
 def record_api_call(*, provider: str = "", event=None, label: str = "",
@@ -414,261 +327,164 @@ def _budget_limits() -> tuple[bool, int, float]:
         return True, 24, 3.0
 
 
-def _beijing_dt(now=None) -> datetime:
-    try:
-        from llm_token_tracker import beijing_now
-        return beijing_now(now)
-    except Exception:  # noqa: BLE001
-        return _now_dt(now)
-
-
 def _default_reserve_rmb(provider: str, dt: datetime, *,
                          max_tokens: int | None = None,
                          prompt_chars: int = 0) -> float:
     """估算单次在途请求的保守人民币预占额，覆盖请求实际输入规模与 max_tokens 上限。"""
     p = str(provider or "").lower()
     base = 0.25 if "pro" in p else 0.08
+    if "deepseek" in p and is_deepseek_offpeak(dt):
+        base *= 0.5
     try:
-        from llm_token_tracker import estimate_call_cost_rmb, is_deepseek_offpeak
-        if "deepseek" in p and is_deepseek_offpeak(dt):
-            base *= 0.5
-        if max_tokens is not None and int(max_tokens) > 0:
-            est_in = max(256, int(max(0, int(prompt_chars or 0)) * 2.0))
-            est_out = int(max_tokens)
-            upper = estimate_call_cost_rmb(
-                provider,
-                {"prompt_tokens": est_in, "completion_tokens": est_out},
-                now=dt,
-            )
-            if upper > base:
-                base = upper
-    except Exception:  # noqa: BLE001
+        output = int(max_tokens or 0)
+        if output > 0:
+            prompt = max(256, 2 * int(prompt_chars or 0))
+            usage = {"prompt_tokens": prompt, "completion_tokens": output}
+            base = max(base, estimate_call_cost_rmb(provider, usage, now=dt))
+    except (TypeError, ValueError, OverflowError):
         pass
     return round(base, 4)
+
+
+def _budget_reason(bucket, limits, reserve_rmb=0.0):
+    enabled, max_calls, max_rmb = limits
+    if not enabled:
+        return ""
+    calls = int(bucket.get("totals", {}).get("api_calls", 0))
+    # 账本按百万分之一元结算，展示时才舍入至四位。
+    cost = round(bucket.get("api_cost_rmb", 0.0) + bucket.get("api_reserved_rmb", 0.0), 6)
+    if max_calls > 0 and calls >= max_calls:
+        return (
+            f"今日 API 调用已达安全上限（{calls}/{max_calls} 次，"
+            f"今日预估 ¥{cost:.2f}），自动熔断以防止超额计费"
+        )
+    if max_rmb > 0 and (cost >= max_rmb or round(cost + reserve_rmb, 6) > max_rmb):
+        return (
+            f"今日 API 花费已达安全上限（¥{cost:.2f}/¥{max_rmb:.2f}，"
+            f"共 {calls} 次调用），自动熔断以防止超额计费"
+        )
+    return ""
 
 
 def reserve_api_call(*, provider: str = "", event=None, label: str = "",
                      reserve_rmb: float | None = None,
                      max_tokens: int | None = None,
                      prompt_chars: int = 0, now=None) -> tuple[bool, dict | str]:
-    """原子校验日预算并同时预占一次真实 HTTP API 调用次数与在途估算费用。
-
-    在跨进程文件锁 + 线程锁内完成：严格读取账本（损坏/不可读均 fail-closed）-> 校验次数与
-    （已结算+在途预占+本次预占）费用上限 -> 记账一次 api_calls 与 api_reserved_rmb -> 原子落盘。
-    返回 (True, reservation_dict) 或 (False, reason_str)。
-    """
+    """一次锁内校验、计次和预占。关闭防护后仍须尊重锁和原有台账。"""
     dt = _beijing_dt(now)
     day = dt.strftime("%Y-%m-%d")
-    at = dt.strftime("%Y-%m-%dT%H:%M:%S")
-    ev = _resolve_event(event, default="other")
+    ev = _resolve_event(event)
     prov = str(provider or "").strip()
-    enabled, max_calls, max_rmb = _budget_limits()
-    est_reserve = (
+    limits = _budget_limits()
+    amount = (
         _default_reserve_rmb(prov, dt, max_tokens=max_tokens, prompt_chars=prompt_chars)
         if reserve_rmb is None else max(0.0, float(reserve_rmb))
     )
 
-    try:
-        lock_ctx = _ledger_lock()
-        lock_ctx.__enter__()
-    except Exception as exc:  # noqa: BLE001
-        if enabled:
-            return False, f"API 日预算账本加锁失败（{exc}），安全熔断以防止超额计费"
-        lock_ctx = None
+    def reserve(bucket):
+        reason = _budget_reason(bucket, limits, amount)
+        if reason:
+            return reason
+        _add_event(bucket, {"api_calls": 1}, dt=dt, kind="api_call", event=ev,
+                   provider=prov, route="api", detail=label or "API 请求")
+        bucket["api_reserved_rmb"] = round(bucket["api_reserved_rmb"] + amount, 6)
 
-    try:
-        try:
-            store = _load_locked(strict=True)
-        except Exception as exc:  # noqa: BLE001
-            if enabled:
-                return False, f"API 日预算账本损坏或不可读（{exc}），安全熔断以防止超额计费"
-            store = {"version": 1, "days": {}}
+    error = _update_day(day, reserve)
+    if error and limits[0]:
+        return False, error
+    return True, {
+        "day": day,
+        "reserved_at": dt,
+        "reserved_rmb": 0.0 if error else amount,
+        "provider": prov,
+    }
 
-        bad = _validate_store_bucket(store, day)
-        if bad:
-            if enabled:
-                return False, f"API 日预算账本损坏（{bad}），安全熔断以防止超额计费"
-            # Guard disabled: do not overwrite corrupted disk state; skip ledger mutation safely
-            return True, {
-                "day": day,
-                "reserved_at": dt,
-                "reserved_rmb": 0.0,
-                "provider": prov,
-            }
 
-        bucket = _ensure_day_bucket(store, day)
-        totals = bucket.get("totals") or {}
-        cur_calls = int(float(totals.get("api_calls", 0)))
-        cur_cost = round(float(bucket.get("api_cost_rmb", 0.0)), 4)
-        cur_reserved = round(float(bucket.get("api_reserved_rmb", 0.0)), 4)
-        effective_cost = round(cur_cost + cur_reserved, 4)
+def _settle(day, reservation, *, cost=0.0, complete=True, provider=""):
+    """同一请求只抵扣自身预占。部分用量可由完整回执补足，落盘后才标记。"""
+    with _LOCK:
+        if reservation.get("_closed"):
+            return
+        paid = reservation.get("_accounted_rmb", 0.0)
+        delta = max(0.0, cost - paid)
+        pending = max(0.0, float(reservation.get("reserved_rmb") or 0) - paid)
+        release = pending if complete else min(pending, delta)
+        if not delta and not release:
+            return
 
-        if enabled:
-            if max_calls > 0 and cur_calls >= max_calls:
-                return False, (
-                    f"今日 API 调用已达安全上限（{cur_calls}/{max_calls} 次，"
-                    f"今日预估 ¥{effective_cost:.2f}），自动熔断以防止超额计费"
-                )
-            if max_rmb > 0 and (effective_cost >= max_rmb or effective_cost + est_reserve > max_rmb):
-                return False, (
-                    f"今日 API 花费已达安全上限（¥{effective_cost:.2f}/¥{max_rmb:.2f}，"
-                    f"共 {cur_calls} 次调用），自动熔断以防止超额计费"
-                )
+        def settle(bucket):
+            remaining = bucket["api_reserved_rmb"] - release
+            bucket["api_reserved_rmb"] = round(max(0.0, remaining), 6)
+            if delta:
+                bucket["api_cost_rmb"] = round(bucket["api_cost_rmb"] + delta, 6)
+                if provider:
+                    row = bucket["by_provider"].setdefault(provider, {})
+                    row["api_cost_rmb"] = round(float(row.get("api_cost_rmb") or 0) + delta, 6)
 
-        inc = {"api_calls": 1}
-        _bump(bucket["totals"], inc)
-        bucket["api_reserved_rmb"] = round(cur_reserved + est_reserve, 6)
-        ev_map = bucket["by_event"].setdefault(ev, _empty_counters())
-        _bump(ev_map, inc)
-        if prov:
-            prov_map = bucket["by_provider"].setdefault(prov, {})
-            _bump(prov_map, inc)
-        _append_recent(
-            bucket, at=at, kind="api_call", event=ev,
-            route="api", provider=prov, detail=label or "API 请求",
-        )
-        try:
-            _save_locked(store, day, strict=enabled)
-        except Exception as exc:  # noqa: BLE001
-            if enabled:
-                return False, f"API 日预算账本落盘失败（{exc}），安全熔断以防止超额计费"
-        return True, {
-            "day": day,
-            "reserved_at": dt,
-            "reserved_rmb": est_reserve,
-            "provider": prov,
-        }
-    finally:
-        if lock_ctx is not None:
-            lock_ctx.__exit__(None, None, None)
+        if not _update_day(day, settle, create=cost > 0) and reservation:
+            reservation["_accounted_rmb"] = paid + delta
+            reservation["_closed"] = complete
 
 
 def release_api_reservation(reservation: dict | None) -> None:
-    """仅在明确未产生服务端计费（如连接失败/非 200）时释放本次在途费用预占。"""
-    if not isinstance(reservation, dict):
-        return
-    day = str(reservation.get("day") or "").strip()
-    rem = max(0.0, float(reservation.get("reserved_rmb") or 0.0))
-    if not day or rem <= 0.0:
-        return
-    try:
-        with _ledger_lock():
-            try:
-                store = _load_locked(strict=True)
-            except Exception:  # noqa: BLE001
-                return
-            if _validate_store_bucket(store, day):
-                return
-            bucket = (store.get("days") or {}).get(day)
-            if not isinstance(bucket, dict):
-                return
-            cur_res = max(0.0, float(bucket.get("api_reserved_rmb") or 0.0))
-            bucket["api_reserved_rmb"] = round(max(0.0, cur_res - rem), 6)
-            _save_locked(store, day)
-    except Exception:  # noqa: BLE001
-        return
+    """仅在明确未产生服务端计费时释放在途费用，已登记的调用次数不回滚。"""
+    if isinstance(reservation, dict):
+        day = str(reservation.get("day") or "").strip()
+        if day:
+            _settle(day, reservation)
 
 
-def record_api_usage(*, provider: str = "", model: str = "", usage: dict | None = None,
+def record_api_usage(*, provider: str = "", model: str = "", usage: dict | Usage | None = None,
                      cost_rmb: float | None = None, event=None, day: str | None = None,
                      reservation: dict | None = None, now=None) -> float:
-    """记录单次 API 请求的实际估算费用（人民币）并结算对应的在途预占额度。"""
-    res_dt = reservation.get("reserved_at") if isinstance(reservation, dict) else None
-    dt = _beijing_dt(now or res_dt)
-    biz_day = (
-        str(reservation.get("day") or "").strip()
-        if isinstance(reservation, dict) and reservation.get("day")
-        else (str(day).strip() if day else dt.strftime("%Y-%m-%d"))
-    )
-    reserved_rmb = (
-        max(0.0, float(reservation.get("reserved_rmb") or 0.0))
-        if isinstance(reservation, dict) else 0.0
-    )
-    usage_complete = True
-    if cost_rmb is None:
-        try:
-            from llm_token_tracker import estimate_call_cost_rmb, extract_usage_tokens
-            _p_tok, _c_tok, _h_tok = extract_usage_tokens(usage or {})
-            usage_complete = bool(isinstance(usage, dict) and _p_tok > 0 and _c_tok > 0)
-            cost_rmb = estimate_call_cost_rmb(model or provider, usage, now=dt)
-        except Exception:  # noqa: BLE001
-            usage_complete = False
-            cost_rmb = 0.0
+    """按实际用量结算至预占日。未计价保留预占，缺输入或输出只冲抵已确认金额。"""
+    res = reservation if isinstance(reservation, dict) else {}
+    dt = _beijing_dt(now or res.get("reserved_at"))
+    biz_day = str(res.get("day") or day or dt.strftime("%Y-%m-%d")).strip()
+    complete = True
     try:
-        import math
-        val = float(cost_rmb or 0.0)
-        delta = val if (math.isfinite(val) and val > 0.0) else 0.0
-    except (TypeError, ValueError):
-        delta = 0.0
-    if delta <= 0.0:
-        # 无法从 usage 得出有效正向费用（如 usage={} / 缺 token 细分 / 未知定价）：
-        # 保留在途预占不释放，杜绝通过空 usage 绕过 RMB 日预算熔断。
+        if cost_rmb is None:
+            if not isinstance(usage, Usage):
+                usage = measure_usage(model or provider, usage, now=dt)
+            complete = usage.prompt_tokens > 0 and usage.completion_tokens > 0
+            cost_rmb = usage.accrued_cost
+        cost = float(cost_rmb)
+    except (TypeError, ValueError, OverflowError):
         return 0.0
-    # 若服务端返回的 usage 缺失 completion_tokens，仅按已确认的 delta 冲抵部分预占，
-    # 保守保留剩余预占，防止仅上报输入费用就清空整笔高额输出预占
-    release_amt = reserved_rmb if usage_complete else min(reserved_rmb, delta)
+    if not math.isfinite(cost) or cost <= 0:
+        return 0.0
     prov = str(provider or model or "").strip()
-    try:
-        with _ledger_lock():
-            try:
-                store = _load_locked(strict=True)
-            except Exception as exc:  # noqa: BLE001
-                log.debug("路由统计文件暂时不可读，保留预占跳过结算：%s", exc)
-                return delta
-            if _validate_store_bucket(store, biz_day):
-                log.warning("路由统计当日账本异常，保留原状跳过结算")
-                return delta
-            bucket = _ensure_day_bucket(store, biz_day)
-            cur_res = max(0.0, float(bucket.get("api_reserved_rmb") or 0.0))
-            bucket["api_reserved_rmb"] = round(max(0.0, cur_res - release_amt), 6)
-            bucket["api_cost_rmb"] = round(float(bucket.get("api_cost_rmb") or 0.0) + delta, 6)
-            if prov:
-                prov_map = bucket["by_provider"].setdefault(prov, {})
-                prov_map["api_cost_rmb"] = round(float(prov_map.get("api_cost_rmb") or 0.0) + delta, 6)
-            _save_locked(store, biz_day)
-    except Exception as exc:  # noqa: BLE001
-        log.debug("路由统计结算加锁异常，保留预占：%s", exc)
-    return delta
+    _settle(biz_day, res, cost=cost, complete=complete, provider=prov)
+    return cost
 
 
 def get_today_api_usage(*, now=None) -> dict:
-    """返回今日累计 API 调用次数、已结算费用及在途预占费用（人民币）。"""
-    dt = _beijing_dt(now)
-    day = dt.strftime("%Y-%m-%d")
+    """返回北京时间当日累计调用次数、已结算金额和在途金额。"""
+    day = _beijing_dt(now).strftime("%Y-%m-%d")
     with _LOCK:
         store = _load_locked()
-        bucket = (store.get("days") or {}).get(day) or {}
-    totals = bucket.get("totals") or {}
-    settled = round(float(bucket.get("api_cost_rmb") or 0.0), 4)
-    reserved = round(max(0.0, float(bucket.get("api_reserved_rmb") or 0.0)), 4)
+        bucket = {} if _validate_store_bucket(store, day) else store["days"].get(day, {})
     return {
         "day": day,
-        "api_calls": int(totals.get("api_calls") or 0),
-        "api_cost_rmb": settled,
-        "api_reserved_rmb": reserved,
+        "api_calls": int(bucket.get("totals", {}).get("api_calls", 0)),
+        "api_cost_rmb": round(float(bucket.get("api_cost_rmb", 0.0)), 4),
+        "api_reserved_rmb": round(float(bucket.get("api_reserved_rmb", 0.0)), 4),
     }
 
 
 def check_api_daily_budget(*, now=None) -> tuple[bool, str]:
-    """检查今日 API 调用次数与估算花费是否触及日预算熔断线。
-
-    返回 (allowed: bool, reason: str)。
-    """
-    enabled, max_calls, max_rmb = _budget_limits()
-    if not enabled:
+    """预检与实际预占共用判断，包含所有在途请求。"""
+    limits = _budget_limits()
+    if not limits[0]:
         return True, ""
-    usage = get_today_api_usage(now=now)
-    if max_calls > 0 and usage["api_calls"] >= max_calls:
-        return False, (
-            f"今日 API 调用已达安全上限（{usage['api_calls']}/{max_calls} 次，"
-            f"今日预估 ¥{usage['api_cost_rmb']:.2f}），自动熔断以防止超额计费"
-        )
-    if max_rmb > 0 and usage["api_cost_rmb"] >= max_rmb:
-        return False, (
-            f"今日 API 花费已达安全上限（¥{usage['api_cost_rmb']:.2f}/¥{max_rmb:.2f}，"
-            f"共 {usage['api_calls']} 次调用），自动熔断以防止超额计费"
-        )
-    return True, ""
+    day = _beijing_dt(now).strftime("%Y-%m-%d")
+    try:
+        with _ledger_lock():
+            bucket = _checked_store(day)["days"].get(day, {})
+            reason = _budget_reason(bucket, limits)
+    except Exception as exc:
+        return False, f"API 日预算账本不可用（{exc}），安全熔断以防止超额计费"
+    return not reason, reason
 
 
 def record_login_check(*, provider: str = "", status: str = "unknown",
@@ -731,20 +547,16 @@ def _aggregate_bucket(day_buckets: list[dict]) -> dict:
         if not isinstance(b, dict):
             continue
         _bump(totals, b.get("totals") or {})
-        for ev, vals in (b.get("by_event") or {}).items():
-            target = by_event.setdefault(ev, _empty_counters())
-            _bump(target, vals or {})
-        for prov, vals in (b.get("by_provider") or {}).items():
-            target = by_provider.setdefault(prov, {})
-            _bump(target, vals or {})
+        for key, rows in (("by_event", by_event), ("by_provider", by_provider)):
+            for name, counts in (b.get(key) or {}).items():
+                _bump(rows.setdefault(name, {}), counts or {})
         recent.extend(b.get("recent") or [])
 
     events_list = []
     for ev, vals in by_event.items():
         row = {k: int(vals.get(k) or 0) for k in _COUNTER_KEYS}
         row["event"] = ev
-        row["label"] = event_label(ev)
-        row["group"] = event_group(ev)
+        row["label"], row["group"] = _event_meta(ev)
         # 跳过全 0 的空行
         if any(row[k] > 0 for k in _COUNTER_KEYS):
             events_list.append(row)
@@ -759,22 +571,15 @@ def _aggregate_bucket(day_buckets: list[dict]) -> dict:
         )
     )
 
+    provider_keys = (
+        "web_routes", "web_sends", "api_calls", "login_checks", "login_triggers",
+        "login_required", "rate_limited",
+    )
     providers_list = []
     for prov, vals in by_provider.items():
-        row = {
-            "provider": prov,
-            "web_routes": int(vals.get("web_routes") or 0),
-            "web_sends": int(vals.get("web_sends") or 0),
-            "api_calls": int(vals.get("api_calls") or 0),
-            "login_checks": int(vals.get("login_checks") or 0),
-            "login_triggers": int(vals.get("login_triggers") or 0),
-            "login_required": int(vals.get("login_required") or 0),
-            "rate_limited": int(vals.get("rate_limited") or 0),
-        }
-        if any(row[k] > 0 for k in ("web_routes", "web_sends", "api_calls",
-                                    "login_checks", "login_triggers",
-                                    "login_required", "rate_limited")):
-            providers_list.append(row)
+        row = {key: int(vals.get(key) or 0) for key in provider_keys}
+        if any(value > 0 for value in row.values()):
+            providers_list.append({"provider": prov, **row})
     providers_list.sort(key=lambda r: -(r["web_sends"] * 5 + r["web_routes"] * 3
                                         + r["login_triggers"] * 2 + r["login_checks"]))
 
@@ -807,15 +612,7 @@ def get_summary(*, days: int = 7, day: str | None = None, now=None) -> dict:
         today_bucket = all_days.get(today)
         window_buckets = [all_days[k] for k in window_keys if k in all_days]
 
-    active_route = "web"
-    active_driver = ""
-    try:
-        import config
-        active_route = str(getattr(config, "LLM_MODE", "web") or "web").lower()
-        active_driver = str(getattr(config, "WEB_DRIVER_NAME", "") or "")
-    except Exception:  # noqa: BLE001
-        pass
-
+    active_route, active_driver = _active_route()
     return {
         "active_route": active_route,
         "active_driver": active_driver,

@@ -113,7 +113,7 @@ def sync_release_metadata():
     readme = ROOT / "README.md"
     rtext = readme.read_text(encoding="utf-8")
     rtext = re.sub(r"^(\ufeff?# AutoQuill )v[^\r\n]+", r"\g<1>v" + ver, rtext, count=1, flags=re.M)
-    rtext = re.sub(r"(\*\*当前版本\*\*\s*\|\s*)v[^\r\n|]+", r"\g<1>v" + ver, rtext, count=1)
+    rtext = re.sub(r"(\*\*当前版本\*\*\s*\|\s*)v[^\s|]+", r"\g<1>v" + ver, rtext, count=1)
     rtext = re.sub(r"(AutoQuill-Setup-)\d+\.\d+\.\d+(\.exe)",
                    r"\g<1>" + ver + r"\g<2>", rtext, count=1)
     readme.write_text(rtext, encoding="utf-8")

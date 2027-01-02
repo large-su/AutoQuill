@@ -2,7 +2,7 @@
 """作业执行：把作业交给现有能力，并把结果归一成台账字段。
 
 刻意的分层：本模块**不直接操作 DOM**，只调用既有能力：
-  - full_chain → webui.run_manager.TaskRunner（经典/纯净完整链路，rounds=1 = 一篇）；
+  - full_chain → workflows.runner.TaskRunner（经典/纯净完整链路，rounds=1 = 一篇）；
   - publish_drafts（M2）→ applications/zhihu_story 的草稿发布能力；
   - checkin / reply_comment → 已有打卡巡检、评论回复能力；
   - feedback_refresh → 已发布内容看板刷新和逐作品反馈观测。
@@ -15,12 +15,11 @@
 """
 
 import datetime
+from contextlib import contextmanager
 import logging
 import time
 
-from automation.planner import (
-    STATUS_DONE, STATUS_FAILED, STATUS_SKIPPED,
-)
+from automation.model import STATUS_DONE, STATUS_FAILED, STATUS_SKIPPED, job_result
 
 log = logging.getLogger(__name__)
 
@@ -34,8 +33,66 @@ class BrowserBusy(RuntimeError):
 
 
 def _browser_busy():
-    from webui.browser_tasks import browser_busy
+    from workflows.browser_tasks import browser_busy
     return browser_busy()
+
+
+def _require_browser():
+    """所有非接力作业先检查界面占用及跨进程租约，忙碌只顺延，不累计故障。"""
+    from web_drivers.browser_pool import profile_in_use
+    busy = _browser_busy()
+    if busy:
+        raise BrowserBusy("浏览器被占用：" + "、".join(busy))
+    if profile_in_use():
+        raise BrowserBusy("浏览器正被登录引导或其它实例占用，稍后顺延")
+
+
+def _login_required(task, detail):
+    try:
+        from core import route_metrics
+        route_metrics.record_login_required(provider="Zhihu", event=f"auto:{task}")
+    except Exception:
+        log.debug("登录提示统计未保存", exc_info=True)
+    raise NeedHuman(detail)
+
+
+def _report(progress, payload):
+    if progress:
+        try:
+            progress(payload)
+        except Exception:
+            log.debug("自动化进度回调失败", exc_info=True)
+
+
+def _messages(progress):
+    return lambda text: _report(progress, {"message": text})
+
+
+@contextmanager
+def _interaction(task, note):
+    """打卡和回复同用本线程的知乎与模型会话。路由退出后先清理网页驱动，再关浏览器。"""
+    from applications.zhihu_story.browser_adapter import LOGIN_EXPIRED_MSG, ZhihuLoginRequired
+    from core.llm_route import route_scope
+    from web_drivers import release_owned_browser
+    from web_drivers.browser_pool import ProfileBusy, WebInteractionError, get_browser
+
+    _require_browser()
+    browser = active_route = None
+    try:
+        with route_scope(event=f"auto:{task}") as active_route:
+            browser = get_browser()
+            if not browser.is_logged_in():
+                _login_required(task, LOGIN_EXPIRED_MSG)
+            _sync_progress(browser, note=note)
+            yield browser
+    except ZhihuLoginRequired as exc:
+        _login_required(task, str(exc))
+    except ProfileBusy as exc:
+        raise BrowserBusy(str(exc)) from exc
+    except WebInteractionError as exc:
+        raise NeedHuman(str(exc)) from exc
+    finally:
+        release_owned_browser(web=active_route == "web", browser=browser is not None)
 
 
 def _sync_progress(browser=None, *, note="", force=False, shared=False):
@@ -43,8 +100,7 @@ def _sync_progress(browser=None, *, note="", force=False, shared=False):
 
     ★ 只在**浏览器已经开着**的时候调——校核本身不额外拉起浏览器，
       因此对任务时长的影响只有两次只读请求（实测 <2 秒）。
-    ★ 这里也是 automation 层唯一接触 webui 的职能点；具体怎么读、怎么解析
-      全在 webui.site_progress / core.progress，executor 不关心。
+    页面读取和落盘由 workflows.creator.site_progress 统一编排，解析规则在 core.progress。
     ★ 读不到、解析失败、落盘失败一律只记日志：校核绝不能拖垮任务本身。
 
     shared=True：取共享浏览器单例（**不创建**）。
@@ -63,7 +119,7 @@ def _sync_progress(browser=None, *, note="", force=False, shared=False):
                 log.debug("进度校核跳过：共享浏览器尚未启动（不在本线程创建）")
                 return None
         from automation import store as _store
-        from webui import site_progress
+        from workflows.creator import site_progress
         day = _store.now_str()[:10]
         ledger_units = _store.done_counts(day).get("publish_drafts", 0)
         return site_progress.refresh(browser, ledger_units=ledger_units,
@@ -75,15 +131,8 @@ def _sync_progress(browser=None, *, note="", force=False, shared=False):
 
 def _full_chain(job, should_stop=None, progress=None):
     """全链路撰写一篇：复用 TaskRunner 的经典/纯净完整链路（rounds=1）。"""
-    from webui.run_manager import _RunSpec, runner
-    busy = _browser_busy()
-    if busy:
-        raise BrowserBusy("浏览器被占用：" + "、".join(busy))
-    from web_drivers.browser_pool import profile_in_use
-    if profile_in_use():
-        # 登录引导/其它实例正独占 profile（2026-09-26）：这次不硬闯，
-        # 记 BrowserBusy 顺延重排（不计失败、不触发熔断）
-        raise BrowserBusy("浏览器正被登录引导或其它实例占用，稍后顺延")
+    from workflows.runner import _RunSpec, runner
+    _require_browser()
     params = job.get("params") or {}
     mode = params.get("mode") if params.get("mode") in ("single", "clean") else "single"
     rounds = max(1, int(params.get("rounds") or 1))
@@ -110,11 +159,7 @@ def _full_chain(job, should_stop=None, progress=None):
     while True:
         st = runner.status(run=run)
         state = st.get("state")
-        if progress:
-            try:
-                progress(st)
-            except Exception:  # noqa: BLE001
-                pass
+        _report(progress, st)
         if (state in ("done", "error", "stopped", "timeout", "idle")
                 and not st.get("worker_alive")):
             break
@@ -138,8 +183,7 @@ def _full_chain(job, should_stop=None, progress=None):
             pass
     context = st.get("context") if isinstance(st.get("context"), dict) else {}
     if context.get("skipped"):
-        return {"ok": False, "units": 0, "status": STATUS_SKIPPED,
-                "message": context["skipped"], "artifacts": []}
+        return job_result(STATUS_SKIPPED, context["skipped"])
     qid = ""
     url = context.get("url") or ""
     if url:
@@ -148,19 +192,33 @@ def _full_chain(job, should_stop=None, progress=None):
             qid = canonical_qid(url) or ""
         except Exception:          # noqa: BLE001
             qid = ""
-    result = {
-        "ok": ok,
-        "units": 1 if ok else 0,
-        "status": (STATUS_DONE if ok else
-                   STATUS_SKIPPED if state == "stopped" else STATUS_FAILED),
-        "message": message,
-        "artifacts": [story.get("md_path")] if story.get("md_path") else [],
-    }
+    status = STATUS_DONE if ok else STATUS_SKIPPED if state == "stopped" else STATUS_FAILED
+    result = job_result(status, message, units=int(ok),
+                        artifacts=[story["md_path"]] if story.get("md_path") else [])
     if st.get("no_retry"):
         result["no_retry"] = True
     if qid:
         result["qid"] = qid
     return result
+
+
+def _publication_tracking(browser, job):
+    """记录可能发出的请求。只写题号与正文指纹，不保存账号凭证或正文。"""
+    if job.get("dry_run") or not job.get("key") or not job.get("started_at"):
+        return {}
+    from automation import store
+    from workflows.creator.zhihu_analytics import _request
+    identity = _request(browser, "me")
+    account = str(identity.get("id") or "") if isinstance(identity, dict) else ""
+
+    def submitted(qid, fingerprint):
+        store.append_ledger({
+            "day": job["started_at"][:10], "key": job["key"], "type": "publish_drafts",
+            "status": "running", "started_at": job["started_at"], "planned_at": job.get("planned_at"),
+            "message": f"问题 {qid} 准备提交发布，请以最终回执为准",
+            "publication_pending": {"account": account, "qid": qid, "fingerprint": fingerprint},
+        })
+    return {"pending": store.pending_publications(account), "submitted": submitted}
 
 
 def _publish_drafts(job, should_stop=None, progress=None):
@@ -185,14 +243,9 @@ def _publish_drafts(job, should_stop=None, progress=None):
     from applications.zhihu_story.browser_adapter import (
         LOGIN_EXPIRED_MSG, ZhihuBrowser, ZhihuLoginRequired,
     )
-    from web_drivers.browser_pool import (
-        ProfileBusy, _browser_lock, profile_in_use,
-    )
-    busy = _browser_busy()
-    if busy:
-        raise BrowserBusy("浏览器被占用：" + "、".join(busy))
-    if profile_in_use():
-        raise BrowserBusy("浏览器正被登录引导或其它实例占用，稍后顺延")
+    from applications.zhihu_story.browser_write import UnconfirmedPublication
+    from web_drivers.browser_pool import ProfileBusy, _browser_lock
+    _require_browser()
     with _browser_lock:
         b = ZhihuBrowser(headless=True)
         try:
@@ -206,20 +259,12 @@ def _publish_drafts(job, should_stop=None, progress=None):
                                 "newest_first")
                      or "newest_first").strip()
 
-            def _say(text):
-                """浏览器层只回报文本；这里转成调度器的状态字典（界面据此显示进度）。"""
-                if progress:
-                    try:
-                        progress({"message": text})
-                    except Exception:      # noqa: BLE001
-                        pass
-
-            options = {}
+            options = _publication_tracking(b, job)
             if params.get("independent"):
                 from core import evolution
                 options["eligible"] = evolution.pending_writing_drafts()
                 qid, order = "", "oldest_first"
-            r = b.publish_draft(qid=qid, progress=_say,
+            r = b.publish_draft(qid=qid, progress=_messages(progress),
                                 dry_run=bool(job.get("dry_run")), order=order, **options)
             if r.get("reason") == "edited" and not job.get("dry_run"):
                 edited = str(r.get("qid") or "")
@@ -230,30 +275,20 @@ def _publish_drafts(job, should_stop=None, progress=None):
                 # 说明其实发出去了（今天的真实事故）——下一次排班就会用线上数字，
                 # 不会再把已发布的算成没发、重复排班。
                 _sync_progress(b, note="发布失败后核对", force=True)
+        except UnconfirmedPublication as exc:
+            return job_result(STATUS_FAILED, str(exc), no_retry=True)
         except ProfileBusy as exc:
             # 租约被抢（登录引导/并发实例）：不算失败，顺延重排
             raise BrowserBusy(str(exc))
         except ZhihuLoginRequired as exc:
-            try:
-                from core import route_metrics
-                route_metrics.record_login_required(provider="Zhihu", event="auto:publish_drafts")
-            except Exception:  # noqa: BLE001
-                pass
-            raise NeedHuman(str(exc))
+            _login_required("publish_drafts", str(exc))
         finally:
             try:
                 b.close()
             except Exception:          # noqa: BLE001
                 pass
         if r.get("reason") == "need_login":
-            # 登录失效：调度器收到 NeedHuman 会暂停全部自动化并通知人工，
-            # 绝不记成「发布失败」而反复重试（也不该静默跳过）
-            try:
-                from core import route_metrics
-                route_metrics.record_login_required(provider="Zhihu", event="auto:publish_drafts")
-            except Exception:  # noqa: BLE001
-                pass
-            raise NeedHuman(r.get("detail") or LOGIN_EXPIRED_MSG)
+            _login_required("publish_drafts", r.get("detail") or LOGIN_EXPIRED_MSG)
         ok = bool(r.get("ok"))
         if ok and not job.get("dry_run"):
             try:
@@ -261,28 +296,23 @@ def _publish_drafts(job, should_stop=None, progress=None):
                 evolution.record_publication(r)
             except Exception:
                 log.warning("演进记录：公开发布回执保存失败（不影响发布结果）", exc_info=True)
+        # 演练到达按钮才算完成演练，仍不消耗发布配额。空库存与手改稿不触发失败重试。
         if not ok and r.get("reason") == "dry_run":
-            # 演练：走完「找草稿 → 开编辑页 → 确认发布按钮」，绝不点发布。
-            # 通过记跳过（不是发布成功，也不占配额）；未通过才是真问题。
-            return {"ok": False, "units": 0,
-                    "status": (STATUS_SKIPPED if r.get("rehearsed")
-                               else STATUS_FAILED),
-                    "message": r.get("detail") or "演练完成（未发布）",
-                    "artifacts": []}
-        if not ok and r.get("reason") in ("empty", "edited"):
-            # 草稿箱空 = 今天没有可发的，记「跳过」：不计失败、不触发熔断，
-            # 也不占用当日配额（done_counts 只累加 status=done 的 units）。
-            return {"ok": False, "units": 0, "status": STATUS_SKIPPED,
-                    "message": r.get("detail") or "草稿箱里没有待发布的草稿",
-                    "artifacts": []}
-        return {
-            "ok": ok,
-            "units": 1 if ok else 0,
-            "status": STATUS_DONE if ok else STATUS_FAILED,
-            "message": ("已发布《%s》" % r.get("title")) if ok
-                       else (r.get("detail") or "发布未确认"),
-            "artifacts": [r.get("url")] if r.get("url") else [],
-        }
+            status = STATUS_SKIPPED if r.get("rehearsed") else STATUS_FAILED
+            return job_result(status, r.get("detail") or "演练完成（未发布）")
+        if not ok and r.get("reason") in ("empty", "edited", "pending_review"):
+            return job_result(STATUS_SKIPPED, r.get("detail") or "草稿箱里没有待发布的草稿")
+        message = "已发布《%s》" % r.get("title") if ok else r.get("detail") or "发布未确认"
+        if r.get("pending_review_qids"):
+            message += "；另有未确认的发布，请在知乎核对问题 " + "、".join(r["pending_review_qids"])
+        details = {}
+        if not ok:
+            if r.get("no_retry") or r.get("certain") is not True:
+                details["no_retry"] = True
+            else:
+                details["publication_rejected"] = True
+        return job_result(STATUS_DONE if ok else STATUS_FAILED, message, units=int(ok),
+                          artifacts=[r["url"]] if r.get("url") else [], **details)
 
 
 def _checkin_context(job):
@@ -327,169 +357,34 @@ def _checkin(job, should_stop=None, progress=None):
     被跳过时，还有一次机会把关注、赞同补上（含取关再关注的翻转兜底）。
     另外它每次都会刷新当日打卡快照，界面据此显示今天打卡成没成。
     """
-    from web_drivers.browser_pool import (
-        ProfileBusy, WebInteractionError,
-        close_shared_browser, get_browser, profile_in_use,
-    )
-    busy = _browser_busy()
-    if busy:
-        raise BrowserBusy("浏览器被占用：" + "、".join(busy))
-    if profile_in_use():
-        raise BrowserBusy("浏览器正被登录引导或其它实例占用，稍后顺延")
-    from applications.zhihu_story.browser_adapter import LOGIN_EXPIRED_MSG
     from applications.zhihu_story import checkin_task
-    # 补评论也会用网页版模型，和回复任务一样使用本线程的共享浏览器。
-    # 独占浏览器会让模型驱动再开 profile 时撞锁。
-    from core.llm_route import route_scope
-    b = None
-    active_route = None
-    try:
-        with route_scope(event="auto:checkin") as active_route:
-            b = get_browser()
-            if not b.is_logged_in():
-                try:
-                    from core import route_metrics
-                    route_metrics.record_login_required(provider="Zhihu", event="auto:checkin")
-                except Exception:  # noqa: BLE001
-                    pass
-                raise NeedHuman(LOGIN_EXPIRED_MSG)
-            _sync_progress(b, note="打卡顺带校核")
-
-            def _say(text):
-                if progress:
-                    try:
-                        progress({"message": text})
-                    except Exception:      # noqa: BLE001
-                        pass
-
-            r = checkin_task.run_checkin_job(b, progress=_say,
-                                           comment_ctx=_checkin_context(job))
-    except ProfileBusy as exc:
-        raise BrowserBusy(str(exc))
-    except WebInteractionError as exc:
-        raise NeedHuman(str(exc)) from exc
-    finally:
-        if b is not None:
-            if active_route == "web":
-                try:
-                    from web_drivers import reset_driver
-                    try:
-                        reset_driver(delete_session=False, only_if_owner=True)
-                    except TypeError:
-                        reset_driver(delete_session=False)
-                except Exception:          # noqa: BLE001
-                    pass
-            try:
-                try:
-                    close_shared_browser(only_if_owner=True)
-                except TypeError:
-                    close_shared_browser()
-            except Exception:          # noqa: BLE001
-                pass
-    ok = bool(r.get("ok"))
-    # 欠项记 FAILED 并补位，但有效巡检的欠项不累计技术失败，避免停用次日补做。
-    # 「今天不需要补做」是成功（ok=True, units=0），不是失败。
-    return {
-        "ok": ok,
-        "units": max(0, int(r.get("units") or 0)),
-        "status": STATUS_DONE if ok else STATUS_FAILED,
-        "retry_without_failure": bool(r.get("incomplete")),
-        "message": r.get("detail") or ("完成" if ok else "未完成"),
-        "artifacts": [],
-    }
-
-
+    with _interaction("checkin", "打卡顺带校核") as browser:
+        result = checkin_task.run_checkin_job(
+            browser, progress=_messages(progress), comment_ctx=_checkin_context(job))
+    # 欠项要补做，但有效巡检不累计技术失败。无需补做是成功的零产出作业。
+    ok = bool(result.get("ok"))
+    return job_result(STATUS_DONE if ok else STATUS_FAILED,
+                      result.get("detail") or ("完成" if ok else "未完成"),
+                      units=max(0, int(result.get("units") or 0)),
+                      retry_without_failure=bool(result.get("incomplete")))
 
 
 def _reply_comment(job, should_stop=None, progress=None):
-    """回复读者评论（每天 N 条，一次跑完；默认演练：只生成不发送）。
-
-    与 publish_drafts / checkin 不同，本任务**同时要用共享浏览器和网页版大模型**
-    （挑评论、写回复都走网页版），所以必须用共享实例 get_browser()——网页版
-    驱动的页面就挂在同一个 context 上（独立 page，互不干扰）；另起独占实例会
-    撞同一个 profile 锁（exitCode=21）。
-
-    收尾顺序沿用 run_manager 的纪律：先删网页会话（需要页面/登录态还在），
-    再关共享浏览器。
-
-    ★ 2026-09-27 事故：这里最初把 `profile_in_use` 漏在了 import 之外，处理器
-    一进来就 NameError——单测全绿、装到真机连续失败 3 次还被熔断自动停用。
-    现在**所有前置检查要用的东西一律先 import 再使用**，并由
-    tests/test_static_checks.py 的 pyflakes 扫描 + 处理器冒烟测试守住。
-    """
-    from web_drivers.browser_pool import (
-        ProfileBusy, WebInteractionError,
-        close_shared_browser, get_browser, profile_in_use,
-    )
-    from applications.zhihu_story.browser_adapter import LOGIN_EXPIRED_MSG
-    busy = _browser_busy()
-    if busy:
-        raise BrowserBusy("浏览器被占用：" + "、".join(busy))
-    if profile_in_use():
-        raise BrowserBusy("浏览器正被登录引导或其它实例占用，稍后顺延")
+    """每天集中检查自有故事评论，默认演练时只生成、不发送。"""
     from applications.zhihu_story import reply_task
     params = job.get("params") or {}
     count = max(1, int(params.get("count") or 1))
     dry_run = bool(params.get("dry_run", True))
-
-    def _say(text):
-        if progress:
-            try:
-                progress({"message": text})
-            except Exception:      # noqa: BLE001
-                pass
-
-    from core.llm_route import route_scope
-    r = {}
-    b = None
-    active_route = None
-    try:
-        with route_scope(event="auto:reply_comment") as active_route:
-            b = get_browser()          # 共享实例（懒启动，内部自己拿锁）
-            if not b.is_logged_in():
-                try:
-                    from core import route_metrics
-                    route_metrics.record_login_required(provider="Zhihu", event="auto:reply_comment")
-                except Exception:  # noqa: BLE001
-                    pass
-                raise NeedHuman(LOGIN_EXPIRED_MSG)
-            _sync_progress(b, note="回复评论前校核")
-            r = reply_task.run_reply_job(b, count=count, dry_run=dry_run,
-                                         progress=_say) or {}
-    except ProfileBusy as exc:
-        raise BrowserBusy(str(exc))
-    except WebInteractionError as exc:
-        raise NeedHuman(str(exc)) from exc
-    finally:
-        if active_route == "web":
-            try:
-                from web_drivers import reset_driver
-                try:
-                    reset_driver(delete_session=False, only_if_owner=True)
-                except TypeError:
-                    reset_driver(delete_session=False)
-            except Exception:          # noqa: BLE001
-                pass
-        if b is not None:
-            try:
-                try:
-                    close_shared_browser(only_if_owner=True)
-                except TypeError:
-                    close_shared_browser()
-            except Exception:          # noqa: BLE001
-                pass
-    ok = bool(r.get("ok"))
-    checked = bool(r.get("checked"))
-    message = r.get("detail") or ("完成" if ok else "未完成")
-    if checked and not dry_run and not r.get("units"):
+    with _interaction("reply_comment", "回复评论前校核") as browser:
+        result = reply_task.run_reply_job(
+            browser, count=count, dry_run=dry_run, progress=_messages(progress)) or {}
+    ok = bool(result.get("ok"))
+    checked = bool(result.get("checked"))
+    message = result.get("detail") or ("完成" if ok else "未完成")
+    if checked and not dry_run and not result.get("units"):
         message = "自有故事评论检查完成，未发送评论：%s；后续读取故事时补做" % message
-    return {
-        "ok": ok or checked,
-        "units": max(0, int(r.get("units") or 0)),
-        "status": STATUS_DONE if ok or checked else STATUS_FAILED,
-        "message": message,
-        "artifacts": [],
-    }
+    return job_result(STATUS_DONE if ok or checked else STATUS_FAILED, message,
+                      units=max(0, int(result.get("units") or 0)))
 
 
 def _feedback_refresh(job, should_stop=None, progress=None):
@@ -499,12 +394,7 @@ def _feedback_refresh(job, should_stop=None, progress=None):
     资源仲裁、停止语义和结果归一化。这样调度器不会把「没有新数据」误记
     成成功，也不会因为取消而启动一次新的浏览器任务。
     """
-    busy = _browser_busy()
-    if busy:
-        raise BrowserBusy("浏览器被占用：" + "、".join(busy))
-    from web_drivers.browser_pool import profile_in_use
-    if profile_in_use():
-        raise BrowserBusy("浏览器正被登录引导或其它实例占用，稍后顺延")
+    _require_browser()
 
     def _stopped():
         try:
@@ -513,8 +403,7 @@ def _feedback_refresh(job, should_stop=None, progress=None):
             return False
 
     if _stopped():
-        return {"ok": False, "units": 0, "status": STATUS_SKIPPED,
-                "message": "反馈刷新已取消", "artifacts": []}
+        return job_result(STATUS_SKIPPED, "反馈刷新已取消")
 
     def _say(text="", pct=None):
         if not progress:
@@ -522,12 +411,9 @@ def _feedback_refresh(job, should_stop=None, progress=None):
         if isinstance(text, dict):
             pct = text.get("pct", pct)
             text = text.get("text") or text.get("message") or ""
-        try:
-            progress({"progress": {"text": str(text), "pct": pct}})
-        except Exception:  # noqa: BLE001
-            pass
+        _report(progress, {"progress": {"text": str(text), "pct": pct}})
 
-    from webui.published import refresh_feedback
+    from workflows.creator.published import refresh_feedback
     params = job.get("params") or {}
     result = refresh_feedback(
         progress=_say,
@@ -536,24 +422,15 @@ def _feedback_refresh(job, should_stop=None, progress=None):
         refresh_key=job.get("key") or params.get("refresh_key") or "job-key",
     ) or {}
     if result.get("status") == "stopped" or (_stopped() and result.get("status") != "done"):
-        return {"ok": False, "units": 0, "status": STATUS_SKIPPED,
-                "message": result.get("message") or "反馈刷新已取消",
-                "artifacts": []}
+        return job_result(STATUS_SKIPPED, result.get("message") or "反馈刷新已取消")
     if result.get("status") == "busy":
         raise BrowserBusy(result.get("message") or "浏览器正忙")
     if result.get("need_login"):
-        try:
-            from core import route_metrics
-            route_metrics.record_login_required(provider="Zhihu", event="auto:feedback_refresh")
-        except Exception:  # noqa: BLE001
-            pass
-        raise NeedHuman(result.get("message") or "反馈看板需要重新登录")
+        _login_required("feedback_refresh", result.get("message") or "反馈看板需要重新登录")
 
     count = int(result.get("count") or 0)
     if result.get("status") != "done" or not result.get("ok") or count <= 0:
-        return {"ok": False, "units": 0, "status": STATUS_FAILED,
-                "message": result.get("message") or "反馈刷新失败",
-                "artifacts": []}
+        return job_result(STATUS_FAILED, result.get("message") or "反馈刷新失败")
 
     observed_at = result.get("observed_at") or "未知时间"
     source_file = result.get("source_file")
@@ -567,15 +444,11 @@ def _feedback_refresh(job, should_stop=None, progress=None):
         artifacts.append("node_id:" + str(node_id))
     message = result.get("message") or (
         "反馈刷新完成：%d 条，观测时间 %s" % (count, observed_at))
-    return {"ok": True, "units": 1, "status": STATUS_DONE,
-            "message": message, "artifacts": artifacts}
+    return job_result(STATUS_DONE, message, units=1, artifacts=artifacts)
 
 
 def _prepare_relay(job, should_stop=None, progress=None):
     """定时准备人工接力卡。只做选题和提示词封装，不发送模型请求。"""
-    if job.get("dry_run"):
-        return {"ok": False, "units": 0, "status": STATUS_SKIPPED,
-                "message": "人工接力备料不支持演练，未创建卡片", "artifacts": []}
 
     params = job.get("params") or {}
     # ``count=0`` is an intentional no-op, not a missing value that should
@@ -583,12 +456,11 @@ def _prepare_relay(job, should_stop=None, progress=None):
     requested_raw = params["count"] if "count" in params else job.get("units", 0)
     requested = min(3, max(0, int(requested_raw or 0)))
     if requested <= 0:
-        return {"ok": False, "units": 0, "status": STATUS_SKIPPED,
-                "message": "人工接力备料配额为 0", "artifacts": []}
+        return job_result(STATUS_SKIPPED, "人工接力备料配额为 0")
 
-    from core import prompt_relay
+    from workflows import prompt_relay
     from web_drivers.browser_pool import ProfileBusy, WorkflowCancelled
-    from webui.browser_tasks import (
+    from workflows.browser_tasks import (
         _RELAY_PREPARE, release_browser_task, try_acquire_browser_task,
     )
 
@@ -614,8 +486,7 @@ def _prepare_relay(job, should_stop=None, progress=None):
         if needed <= 0:
             status = "done"
             message = "今日已有 %d 张待写人工接力卡，未重复准备" % pending
-            return {"ok": True, "units": 0, "status": STATUS_DONE,
-                    "message": message, "artifacts": []}
+            return job_result(STATUS_DONE, message)
 
         _RELAY_PREPARE.update(target=needed)
         result = prompt_relay.prepare_relay_tasks(
@@ -626,12 +497,10 @@ def _prepare_relay(job, should_stop=None, progress=None):
         message = "已准备 %d 张人工接力卡" % count
         if result.get("error"):
             message += "，" + result["error"]
-        return {"ok": bool(count), "units": count, "status": STATUS_DONE if count else STATUS_FAILED,
-                "message": message, "artifacts": ids}
+        return job_result(STATUS_DONE if count else STATUS_FAILED, message, units=count, artifacts=ids)
     except WorkflowCancelled:
         status, message = "done", "自动化已停止，当前作业已取消"
-        return {"ok": False, "units": 0, "status": STATUS_SKIPPED,
-                "message": message, "artifacts": []}
+        return job_result(STATUS_SKIPPED, message)
     except ProfileBusy as exc:
         message = str(exc)
         raise BrowserBusy(message) from exc
@@ -663,10 +532,13 @@ def execute(job, should_stop=None, progress=None):
         WorkflowCancelled, _check_cancel, cancellation_scope,
     )
 
+    # 顶层 dry_run 仅用于发布演练。评论的预览开关由任务参数控制。
+    # 老作业若误带演练标记，绝不交给缺少预览能力的执行器。
+    if job.get("dry_run") and job.get("type") != "publish_drafts":
+        return job_result(STATUS_SKIPPED, "该任务类型不支持演练，未执行")
     handler = _HANDLERS.get(job.get("type"))
     if handler is None:
-        return {"ok": False, "units": 0, "status": STATUS_SKIPPED,
-                "message": "未知任务类型：%s" % job.get("type"), "artifacts": []}
+        return job_result(STATUS_SKIPPED, "未知任务类型：%s" % job.get("type"))
     # 停止只属于当前作业。显式 None 也隔离旧的全局钩子，不能让上次
     # TaskRunner 的超时/停止污染后续发布、打卡、回复或反馈采集。
     with cancellation_scope(should_stop):
@@ -676,5 +548,4 @@ def execute(job, should_stop=None, progress=None):
         except WorkflowCancelled:
             if not (should_stop and should_stop()):
                 raise
-            return {"ok": False, "units": 0, "status": STATUS_SKIPPED,
-                    "message": "自动化已停止，当前作业已取消", "artifacts": []}
+            return job_result(STATUS_SKIPPED, "自动化已停止，当前作业已取消")

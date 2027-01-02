@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from webui import published
+from workflows.creator import published
 
 
 def _raw_rows():
@@ -30,7 +30,7 @@ class PublishedSnapshotTest(unittest.TestCase):
         # data/state/story_performance.jsonl（每次跑测试脏一个入库文件）
         from core import feedback_loop
         self._patches = [
-            mock.patch.object(published, "_DATA_DIR", self.tmp),
+            mock.patch("workflows.creator._snapshot.data_dir", return_value=self.tmp),
             mock.patch.object(published.time, "sleep", lambda s: None),
             mock.patch.object(feedback_loop, "_perf_path",
                               lambda: self.tmp / "story_performance.jsonl"),

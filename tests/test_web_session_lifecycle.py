@@ -212,7 +212,7 @@ class TestReplacedSessionCleanup(unittest.TestCase):
 
         drv = CancelAwareDriver()
         drv.generate("本任务的会话")
-        with mock.patch.object(pool, "_cancel_hook", lambda: True):
+        with mock.patch("core.task_context._legacy_hook", lambda: True):
             self.assertTrue(drv.delete_current_session())
             with self.assertRaises(pool.WorkflowCancelled):
                 pool._check_cancel()
@@ -300,7 +300,7 @@ class TestReplacedSessionCleanup(unittest.TestCase):
             except pool.WorkflowCancelled:
                 other_cancelled.append(True)
 
-        with mock.patch.object(pool, "_cancel_hook", lambda: True):
+        with mock.patch("core.task_context._legacy_hook", lambda: True):
             with pool.session_cleanup():
                 pool._check_cancel()
                 other = threading.Thread(target=check_other_thread)
@@ -496,7 +496,6 @@ class TestMultiWebDriverFramework(unittest.TestCase):
         self.assertTrue(hasattr(db, "DoubaoDriver"))
 
     def test_deepseek_delete_machinery(self):
-        import web_drivers.deepseek as ds
         # 2026-09 改版：删除端点换成 chat_session 命名空间 + Bearer 鉴权
         from web_drivers.deepseek import DeepSeekDriver as D
         self.assertEqual(D._DELETE_API_PATH, "/api/v0/chat_session/delete")
@@ -504,17 +503,37 @@ class TestMultiWebDriverFramework(unittest.TestCase):
         self.assertTrue(hasattr(D, "_delete_current_session_impl"))
         self.assertTrue(hasattr(D, "_auth_token"))
         self.assertTrue(hasattr(D, "_delete_session_via_dom"))
-        src = self._src("web_drivers/deepseek.py")
-        # 完成后必须能走到删除逻辑；删除实现不阻断生成
-        self.assertIn("delete_current_session", src)
-        self.assertIn("_DELETE_API_PATH", src)
+        # 只有当前驱动拥有的会话可进入删除逻辑，网页错误不会中断任务。
+        drv = D({})
+        drv._page = mock.Mock()
+        drv._page.is_closed.return_value = False
+        drv._session_id = "owned-session-123456"
+        with mock.patch.object(drv, "_delete_session_via_api", return_value=False), \
+             mock.patch.object(drv, "_delete_session_via_dom", side_effect=RuntimeError("离线")) as dom:
+            self.assertFalse(drv.delete_current_session())
+            dom.assert_not_called()
+            drv._session_owned = True
+            self.assertFalse(drv.delete_current_session())
+            dom.assert_called_once()
+        self.assertTrue(drv._session_owned)
 
-    def test_doubao_uses_only_quick_model(self):
-        src = self._src("web_drivers/doubao.py")
-        self.assertIn("豆包快速", src)
-        # 只校验不折腾：默认即快速，探到未选中才点
-        self.assertIn("_model_selected", src)
-        self.assertIn("_click_text", src)
+    def test_doubao_changes_model_only_for_an_explicit_preference(self):
+        from web_drivers.doubao import DoubaoDriver
+
+        driver = DoubaoDriver({})
+        choice = {"model": "豆包快速", "options": {}}
+        settings = {"selection": {}, "catalog": {"status": "ready", "models": [{"id": "豆包快速"}]}}
+        with mock.patch("web_drivers.capabilities.get_provider_settings", return_value=settings), \
+                mock.patch("web_drivers.site_options.apply_options", return_value=choice) as apply, \
+                mock.patch.object(driver, "_page_instance") as page:
+            driver.setup()
+            page.assert_not_called()
+            apply.assert_not_called()
+            self.assertIsNone(driver.observed_model_selection)
+            settings["selection"] = choice
+            driver.setup()
+            apply.assert_called_once_with("Doubao", page.return_value, choice)
+            self.assertEqual(driver.observed_model_selection, choice)
 
     def test_doubao_heartbeat_matches_webui_progress_bar(self):
         # ★ 2026-09-09：豆包旧心跳「豆包生成中…」不匹配 log_capture 的
@@ -890,31 +909,21 @@ class TestDoubaoDriverUnits(unittest.TestCase):
         self.assertFalse(db.reply_tail_is_chapter_heading("3 个男人站在门口。"))
 
     def _drive_wait_complete(self, text, max_wait=1):
-        """用假正文跑 wait_complete（关掉真实等待窗口，秒回）。"""
-        import config
-        import web_drivers.doubao as db
+        """驱动真实轮询，模拟页面时钟，不修改用户当前站点配置。"""
         d = self._drv()
-        d._extract_reply_text = lambda: text
-        d._generating = lambda: False
-        d._msg_state = lambda: {}      # 假页面没有 evaluate，别触发探测噪声
+        d.config.update(poll_interval=0.25, stable_count=2)
+        d._msg_state = lambda: {"text": text, "generating": False}
+        now = 0.0
 
-        class _Page:
-            @staticmethod
-            def wait_for_timeout(ms):
-                return None
+        def tick(milliseconds):
+            nonlocal now
+            now += milliseconds / 1000
 
-        d._page_instance = lambda: _Page()
-        cfg = config.WEB_DRIVERS[config.WEB_DRIVER_NAME]
-        saved = {k: cfg.get(k) for k in ("poll_interval", "stable_count")}
-        saved_readback = db._READBACK_MS
-        db._READBACK_MS = 1
-        cfg["poll_interval"] = 0
-        cfg["stable_count"] = 2
-        try:
+        page = mock.Mock(wait_for_timeout=tick)
+        d._page_instance = lambda: page
+        with mock.patch("web_drivers.base.time") as clock:
+            clock.time.side_effect = lambda: now
             return d.wait_complete(max_wait=max_wait)
-        finally:
-            db._READBACK_MS = saved_readback
-            cfg.update(saved)
 
     def test_wait_complete_refuses_half_capture(self):
         # ★ 事故回归：长度稳定 + 重读一致 + UI 空闲三条全成立时，原实现

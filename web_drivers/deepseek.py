@@ -33,7 +33,8 @@ import sys
 import time
 from urllib.parse import urlsplit
 
-from web_drivers.base import MARKDOWN_REBUILD_JS, WebLLMDriver
+from web_drivers.base import MARKDOWN_REBUILD_JS
+from web_drivers.session_ui import SidebarChatDriver
 
 log = logging.getLogger(__name__)
 
@@ -91,20 +92,14 @@ _THINK_SELECTORS = (
 _MESSAGE_SELECTOR = "div.ds-message"
 _ANCHOR_ATTR = "data-autoquill-anchor"
 
-# 稳定判定后的重读验证窗口（毫秒）：LLM 流式输出可能中途停顿（长 JSON
-# 间歇停顿可 >8s），「文本连续 N 轮不变」可能是暂停而非完成——判定前
-# 再等 READBACK 毫秒重读一次，内容增长则继续等待（2026-08-15 线上剖析
-# 两次失败均走「文本稳定」兜底，读回残缺 JSON 解析失败）
-_READBACK_MS = 3000
 
+class DeepSeekDriver(SidebarChatDriver):
+    """DeepSeek 网页版，部分新对话按钮仅在子元素上显示文字。"""
 
-class DeepSeekDriver(WebLLMDriver):
-    provider_name = "DeepSeek"
-    """DeepSeek 网页版（chat.deepseek.com）DOM 驱动。"""
-
-    # 「开启新对话」按钮候选（2026-09 改版文案 = 开启新对话，无 aria-label，
-    # 文本兜底见 _click_new_chat_button）。仅重新导航会恢复上次会话——
-    # 单链路一会话要求首问必须落在真正的新会话上。
+    provider_name = display_name = "DeepSeek"
+    input_selectors = _INPUT_SELECTORS
+    new_chat_candidates = "button,div,a,span,[role=button]"
+    new_chat_ancestor = "button,[role=button],a,[role=tab]"
     _NEW_CHAT_SELECTORS = (
         "button[aria-label*='新对话']",
         "div[role=button][aria-label*='新对话']",
@@ -151,96 +146,17 @@ class DeepSeekDriver(WebLLMDriver):
         return page
 
     def new_chat(self):
-        """重置为全新对话：重新导航 + 显式点「新对话」+ 等输入框渲染。
-
-        并行调度每派发一个任务前调用（就是这里保证「每个新任务一个新
-        会话」，串行链路里只有首问走到这里，之后的提问走 continue_chat）。
-        输入框未在 5s 内渲染不 raise——交给 input() 的 _dump_page_state
-        带页面状态 loud-fail。
-        """
-        self._prepare_new_session()
-        self.open_session()
-        self._raise_if_logged_out()
-        if self._click_new_chat_button():
-            log.info("web_drivers: 已点击「新对话」，确认落在全新会话")
-            self._page_instance().wait_for_timeout(1000)
-        for _ in range(10):
-            self._raise_if_logged_out()
-            if self._probe_selectors(_INPUT_SELECTORS, attr="tagName")[0]:
-                if self._detect_session_id():
-                    raise RuntimeError("DeepSeek 未进入空白新对话，停止发送以保护已有历史")
-                return self
-            self._page_instance().wait_for_timeout(500)
-        log.warning("web_drivers: new_chat 后未等到输入框渲染，交给 input 兜底")
-        return self
-
-    def _click_new_chat_button(self):
-        """尽力点击「开启新对话」；未命中返回 False（不报错）。
-
-        2026-09 改版把按钮文案改成「开启新对话」（span 文本、无 aria-label），
-        所以除候选选择器外还要按文本找叶子节点，再 click 它最近的可点击
-        祖先（span 自己不是按钮）。
-        """
-        js = (
-            "async function() {"
-            "  const sels = arguments[0];"
-            "  for (const s of sels) {"
-            "    const el = document.querySelector(s);"
-            "    if (el && el.offsetParent !== null) { el.click(); return true; }"
-            "  }"
-            "  const re = /开启新对话|新对话|新建聊天|New Chat/;"
-            "  const all = Array.from(document.querySelectorAll("
-            "      'button,div,a,span,[role=button]'));"
-            "  const leaf = all.find(el =>"
-            "      re.test(el.textContent || '') &&"
-            "      !Array.from(el.children).some(c =>"
-            "          re.test(c.textContent || '')) &&"
-            "      el.offsetParent !== null);"
-            "  if (!leaf) return false;"
-            "  const clickable = leaf.closest("
-            "      'button,[role=button],a,[role=tab]') || leaf;"
-            "  clickable.click();"
-            "  return true;"
-            "}"
-        )
-        try:
-            return bool(self._safe_evaluate(js, list(self._NEW_CHAT_SELECTORS)))
-        except Exception:
-            return False
+        return self._open_blank_chat(1000, 10, check_login=self._raise_if_logged_out)
 
     def setup(self):
-        """空操作：改版后网页端没有需要预设的模式或开关。
-
-        2026-09 官网取消「快速模式 / 专家模式 / 识图模式」三大模式，只剩
-        「深度思考 / 智能搜索」两个开关，默认状态即账号上次的选择。
-        用户约定：登录后直接用默认状态，驱动不点任何模式或开关。
-        （改版前这里会读 radiogroup + 两个 toggle 再按目标点击；现在
-        radiogroup 已不存在，留着只会打出误导性的「未检测到模式 tab」。）
-        """
+        """保留账号上次选择的深度思考和智能搜索开关。"""
         log.info("web_drivers: 使用网页端默认模式（改版后无模式可切）")
         return self
 
     def input(self, prompt):
-        """向输入框写入 prompt（textarea fill 纯文本，不需要剪贴板）。
-
-        超时放宽到 120s：DeepSeek SPA 对输入做逐行处理，实测换行数
-        决定 fill 耗时（2026-08-15 实测：95KB+6316 换行 = 36.8s；
-        同文本去掉换行 = 0.28s）。文风剖析类 prompt 含数十篇样本，
-        换行必达数千行，默认 30s 超时必失败——放宽后首次 fill 即完成，
-        不会留下半写入内容让后续任务重复踩坑。
-        """
-        page = self._raise_if_logged_out()
-        sel, _ = self._probe_selectors(_INPUT_SELECTORS, attr="tagName")
-        if not sel:
-            self._raise_if_logged_out(page)
-            self._dump_page_state("找不到 DeepSeek 输入框")
-        try:
-            page.locator(sel).fill(prompt, timeout=120000)
-        except Exception:
-            self._raise_if_logged_out(page)
-            self._dump_page_state("输入框写入失败")
-        log.info("web_drivers: prompt 已写入（%d 字符）", len(prompt))
-        return self
+        return self._fill_prompt(self._raise_if_logged_out(), prompt,
+                                 "找不到 DeepSeek 输入框", "输入框写入失败",
+                                 recheck=self._raise_if_logged_out)
 
     def _check_page_error_notice(self, page=None):
         """Inspect visible DeepSeek toast/alert notices for explicit rejections."""
@@ -480,10 +396,6 @@ class DeepSeekDriver(WebLLMDriver):
         # control lifecycle occurred between two polls.
         return tracker["stable"] >= int(self.config.get("stable_count", 2)) + 1
 
-    def wait_complete(self, max_wait=None):
-        """Use the shared observer; completion remains DeepSeek-specific."""
-        return super().wait_complete(max_wait=max_wait)
-
     def read_result(self):
         """读取本次生成结果：锚点之后的最新助手回复全文（innerText）。
 
@@ -535,13 +447,7 @@ class DeepSeekDriver(WebLLMDriver):
             "  return msgs.length;"
             "}"
         ) % {"attr": _ANCHOR_ATTR, "msg": _MESSAGE_SELECTOR}
-        try:
-            n = self._safe_evaluate(js)
-            log.debug("web_drivers: 回复锚点已设置（当前消息 %s 条）", n)
-            return n
-        except Exception as exc:
-            log.debug("web_drivers: 锚点设置失败（按最后一条消息读取）：%s", exc)
-            return None
+        return self._safe_evaluate(js)
 
     def _read_probe(self):
         """读取锚点之后的新回复：正文全文 + 思考长度。
@@ -583,10 +489,7 @@ class DeepSeekDriver(WebLLMDriver):
             "}"
         ) % {"attr": _ANCHOR_ATTR, "msg": _MESSAGE_SELECTOR,
              "walker": MARKDOWN_REBUILD_JS}
-        try:
-            return self._safe_evaluate(js)
-        except Exception:
-            return None
+        return self._safe_evaluate(js)
 
     # ---------------- 会话 ID 探测 & 完成后删除（风控缓解） ----------------
     # 任务完成后把本次网页会话删除，避免大量聊天记录堆积触发平台风控
@@ -601,47 +504,6 @@ class DeepSeekDriver(WebLLMDriver):
     #   DOM ：侧栏 a[href='/a/chat/s/<uuid>'] → 悬停出现「⋯」按钮
     #         → 菜单「删除」→ 弹窗「删除该对话」
     _DELETE_API_PATH = "/api/v0/chat_session/delete"
-
-    def _detect_session_id(self):
-        """探测当前会话 ID。
-
-        改版后 URL 形如 https://chat.deepseek.com/a/chat/s/<uuid>
-        （首条消息发出后才带上）；旧版 ?id= / 路径段一并保留兜底。
-        """
-        try:
-            page = self._page_instance()
-            url = page.url or ""
-            m = re.search(r"/a/chat/s/([0-9a-zA-Z_-]{16,})", url)
-            if m:
-                return m.group(1)
-            m = re.search(r"[?&]id=([0-9a-zA-Z_-]{6,})", url)
-            if m:
-                return m.group(1)
-            m = re.search(r"/(?:chat|s)/[^/?#]{0,64}?([0-9a-zA-Z_-]{16,})", url)
-            if m:
-                return m.group(1)
-        except Exception:
-            pass
-        return None
-
-    def _delete_current_session_impl(self):
-        """仅在人工显式删除时走可见侧栏 UI；默认禁用读取 userToken 直调私有删除 API。"""
-        sid = self._session_id
-        if not sid and not self._deleting_pending:
-            sid = self._detect_session_id()
-            self._session_id = sid
-        if not sid:
-            return False
-        try:
-            from config.story import WEB_PRIVATE_API_ENABLED
-            allow_private_api = bool(WEB_PRIVATE_API_ENABLED)
-        except Exception:
-            allow_private_api = False
-        if allow_private_api and sid and self._delete_session_via_api(sid):
-            return True
-        if self._delete_session_via_dom():
-            return True
-        return False
 
     def _auth_token(self):
         """页面 localStorage 的 userToken（JSON：{"value": ...}）。
@@ -721,13 +583,11 @@ class DeepSeekDriver(WebLLMDriver):
         只按已跟踪的会话 ID 匹配，标题重复或缺少 ID 时不猜测删除目标。
         """
         sid = self._session_id
-        title = self._session_title
         if not sid:
             return False
         js = (
             "async function() {"
             "  const sid = arguments[0] || '';"
-            "  const title = arguments[1] || '';"
             "  const items = Array.from(document.querySelectorAll("
             "      \"a[href*='/a/chat/s/'], a[href*='/chat/s/']\"));"
             "  let item = sid ? items.find(a =>"
@@ -760,7 +620,7 @@ class DeepSeekDriver(WebLLMDriver):
             "}"
         )
         try:
-            res = self._safe_evaluate(js, sid, title)
+            res = self._safe_evaluate(js, sid)
         except Exception as exc:
             log.debug("web_drivers: DOM 删除异常：%s", exc)
             return False
@@ -788,22 +648,6 @@ class DeepSeekDriver(WebLLMDriver):
 # 浏览器本体仍属知乎域，pool 不依赖 applications）；与共享浏览器共用
 # _browser_lock 串行启动——两者都依赖 USER_DATA_DIR 持久化 cookie，
 # Chromium 单例锁禁止同目录并发。
-
-_DEEPSEEK_COOKIE_DOMAINS = ("deepseek.com",)
-
-
-def _has_deepseek_cookies(context):
-    try:
-        cookies = context.cookies()
-    except Exception:
-        return False
-    return any(
-        c.get("domain") and any(
-            d in c["domain"] for d in _DEEPSEEK_COOKIE_DOMAINS)
-        and c.get("value")
-        for c in cookies
-    )
-
 
 _LOGIN_STATE_JS = r"""() => {
     const signedOut = /(?:^|\/)(?:sign_in|sign-in|login)(?:\/|$)/i.test(location.pathname);
@@ -836,120 +680,14 @@ def _deepseek_login_state(page):
     return None
 
 
-def _check_deepseek_in_context(context):
-    """Inspect DeepSeek login readiness inside an existing browser context."""
-    from web_drivers.browser_pool import (
-        WebAccountRestricted,
-        WebLoginCheckError,
-        WebLoginRequired,
-        WebRateLimited,
-        WebVerificationRequired,
-        WorkflowCancelled,
-        _check_cancel,
-    )
-    from web_drivers.account_status import remember_status
-
-    check_status = None
-    page = context.new_page()
-    try:
-        from web_drivers.deepseek_auth import DeepSeekAuthObserver
-        auth = DeepSeekAuthObserver(page)
-        from playwright.sync_api import TimeoutError as NavigationTimeout
-        try:
-            page.goto("https://chat.deepseek.com",
-                      wait_until="domcontentloaded", timeout=20000)
-        except NavigationTimeout:
-            log.info("DeepSeek 导航等待超时，继续检查已渲染的聊天界面")
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            _check_cancel()
-            try:
-                auth.raise_if_rejected()
-            except WebRateLimited:
-                check_status = "rate_limited"
-                raise
-            except WebVerificationRequired:
-                check_status = "challenge"
-                raise
-            except WebAccountRestricted:
-                check_status = "restricted"
-                raise
-            except WebLoginRequired:
-                check_status = "logged_out"
-                remember_status("DeepSeek", "logged_out")
-                return False
-            if urlsplit(page.url).path.rstrip("/") == "/banned":
-                check_status = "restricted"
-                raise WebAccountRestricted(remember_status(
-                    "DeepSeek", "restricted")["message"])
-            state = _deepseek_login_state(page)
-            if state is not None:
-                check_status = "ready" if state else "logged_out"
-                remember_status("DeepSeek", check_status)
-                return state
-            page.wait_for_timeout(250)
-        check_status = "unknown"
-        remember_status("DeepSeek", "unknown")
-        raise WebLoginCheckError(
-            "DeepSeek 页面尚未就绪，可能正在加载或验证；请稍后重试检测")
-    except (WebLoginCheckError, WebAccountRestricted, WebRateLimited, WorkflowCancelled):
-        raise
-    except Exception as exc:
-        log.warning("DeepSeek 登录检查暂不可用：%s", type(exc).__name__)
-        check_status = "unknown"
-        remember_status("DeepSeek", "unknown")
-        raise WebLoginCheckError(
-            "DeepSeek 登录检查暂不可用（浏览器或网络异常），请稍后重试；"
-            "这不表示账号已退出登录") from exc
-    finally:
-        try:
-            page.close()
-        except Exception:
-            pass
-        if check_status is not None:
-            try:
-                from core import route_metrics
-                route_metrics.record_login_check(provider="DeepSeek", status=check_status)
-            except Exception:  # noqa: BLE001
-                pass
-
-
 def web_llm_logged_in_shared():
-    """Check DeepSeek login inside the task thread's shared browser (zero extra Edge launch)."""
-    from web_drivers.browser_pool import get_browser
-    browser = get_browser()
-    return _check_deepseek_in_context(browser.context)
+    from web_drivers.account_status import logged_in_shared
+    return logged_in_shared("DeepSeek")
 
 
 def web_llm_logged_in(use_shared_browser=False):
-    """Check the actual chat UI; infrastructure failures are not a logout.
-
-    DeepSeek keeps its account token in localStorage. Tracking cookies and a
-    stable URL alone do not establish login. A navigation timeout can occur
-    after the chat is usable, so inspect the page before rejecting the check.
-    """
-    if use_shared_browser:
-        return web_llm_logged_in_shared()
-    from web_drivers.browser_pool import (
-        _browser_lock, create_browser, live_browsers, profile_in_use,
-        WebLoginCheckError, WebAccountRestricted, WebRateLimited, WorkflowCancelled,
-    )
-    from web_drivers.account_status import remember_status
-    if profile_in_use() or live_browsers() > 0:
-        remember_status("DeepSeek", "busy")
-        raise WebLoginCheckError("浏览器正在使用中，请在当前任务结束后检查")
-    try:
-        with _browser_lock:
-            with create_browser(headless=True) as browser:
-                return _check_deepseek_in_context(browser.context)
-    except (WebLoginCheckError, WebAccountRestricted, WebRateLimited, WorkflowCancelled):
-        raise
-    except Exception as exc:
-        log.warning("DeepSeek 登录检查暂不可用：%s", type(exc).__name__)
-        remember_status("DeepSeek", "unknown")
-        raise WebLoginCheckError(
-            "DeepSeek 登录检查暂不可用（浏览器或网络异常），请稍后重试；"
-            "这不表示账号已退出登录") from exc
+    from web_drivers.account_status import logged_in
+    return web_llm_logged_in_shared() if use_shared_browser else logged_in("DeepSeek")
 
 
 def login_deepseek_web_flow(timeout=300):

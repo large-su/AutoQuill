@@ -393,19 +393,33 @@ class BrowserUtilsV62Test(unittest.TestCase):
         # 1.2 万关注 → 乘 1e4（万随捕获组进入 s）
         self.assertIn("s.includes('万')", js)
 
-    def test_workflow_source_anchors_preserved(self):
+    def test_scroll_does_not_revive_answered_or_micro_topics(self):
+        from config import story
+        from core import topic_selector, topic_ledger
+        from workflows.zhihu import ZhihuWorkflow
+        browser = mock.Mock()
+        browser.get_recommend_questions.return_value = [
+            {"qid": "33", "title": "用一句话写一个恐怖故事"},
+            {"qid": "22", "title": "候选"},
+            {"qid": "22", "title": "已答", "have_answer": True},
+            {"qid": "11", "title": "软冷却也已答", "have_answer": True},
+        ]
+        recalled = {"live": [{"qid": "11"}], "soft_cooled_qids": {"11"}}
+        with mock.patch.object(topic_selector, "recall_candidates", return_value=recalled), \
+                mock.patch.object(topic_ledger, "is_published", return_value=False), \
+                mock.patch.multiple(story, MICRO_STORY_AUTO_SKIP=True, MAX_SELECT_SCREENS=2):
+            with self.assertRaisesRegex(RuntimeError, "未发现可用新候选"):
+                ZhihuWorkflow()._select_batch(browser)
+        self.assertEqual(browser.scroll_feed.call_count, 2)
+        browser.open_new_page.assert_not_called()
+
+    def test_parallel_verification_uses_shared_selector(self):
         from workflows.zhihu import ZhihuWorkflow
         wf = ZhihuWorkflow()
-        batch_src = inspect.getsource(wf._select_batch)
-        for anchor in ("picked[:count]", "recall_candidates",
-                       "allocate_verify_batch", "MAX_SELECT_SCREENS",
-                       "RuntimeError", "_dom_score", "is_hot",
-                       "scroll_feed", "MICRO_STORY_AUTO_SKIP"):
-            self.assertIn(anchor, batch_src)
-        for forbidden in ("open_question", "open_new_page", "_pick_best("):
-            self.assertNotIn(forbidden, batch_src)
         auto_src = inspect.getsource(wf._extract_auto_parallel)
-        self.assertIn("verify_question_answers", auto_src)
+        from workflows.topic_material import verify_material
+        self.assertIn("verify_material", auto_src)
+        self.assertIn("verify_question_answers", inspect.getsource(verify_material))
         self.assertIn("select_best_verified", auto_src)
         self.assertIn("record_topic_decision", auto_src)
 
@@ -764,7 +778,7 @@ class PublishOrderV62Test(unittest.TestCase):
 
         with mock.patch("applications.zhihu_story.browser_adapter.ZhihuBrowser",
                         _ExecBrowser), \
-                mock.patch("webui.browser_tasks.browser_busy", lambda: []), \
+                mock.patch("workflows.browser_tasks.browser_busy", lambda: []), \
                 mock.patch("web_drivers.browser_pool.profile_in_use",
                            return_value=False), \
                 mock.patch("core.evolution.record_publication"), \
@@ -808,7 +822,7 @@ class _FunnelResp:
 
 class FunnelV62Test(unittest.TestCase):
     def test_fetch_realtime_funnel_extracts_fields_and_preserves_zero(self):
-        from webui import published
+        from workflows.creator import published
         url_calls = []
 
         def get(url, timeout=None):
@@ -844,7 +858,7 @@ class FunnelV62Test(unittest.TestCase):
         self.assertIn("type=answer&offset=0&limit=20", url_calls[0][0])
 
     def test_fetch_realtime_funnel_paginates_and_stops_on_repeat_or_bad(self):
-        from webui import published
+        from workflows.creator import published
         calls = []
 
         def paged_get(url, timeout=None):
@@ -879,7 +893,7 @@ class FunnelV62Test(unittest.TestCase):
         self.assertEqual(len(repeated_calls), 2)
 
     def test_fetch_realtime_funnel_safe_failures(self):
-        from webui import published
+        from workflows.creator import published
         self.assertEqual(published._fetch_realtime_funnel(object()), {})
         browser = mock.Mock()
         for resp in (_FunnelResp({}, ok=False),
@@ -891,7 +905,7 @@ class FunnelV62Test(unittest.TestCase):
             self.assertEqual(published._fetch_realtime_funnel(browser), {})
 
     def test_sidecar_merge_and_load_enrichment(self):
-        from webui import published
+        from workflows.creator import published
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp) / "data"
             root.mkdir()
@@ -901,7 +915,7 @@ class FunnelV62Test(unittest.TestCase):
                     "publish": "2026-11-01 10:00",
                     "metrics": {"阅读": "100", "赞同": "5"},
                 }], ensure_ascii=False), encoding="utf-8")
-            with mock.patch.object(published, "_DATA_DIR", root):
+            with mock.patch("workflows.creator._snapshot.data_dir", return_value=root):
                 published._merge_funnel_sidecar({"a1": {
                     "impressions": 1000, "pv": 250, "upvotes": 10,
                     "new_follows": 2, "positive_interact_rate": 0.1,
@@ -966,7 +980,7 @@ class FunnelV62Test(unittest.TestCase):
 
     def test_scrape_keeps_raw_mirror_untouched_and_enriches_shallow_copy(self):
         from core import paths
-        from webui import published
+        from workflows.creator import published
         import applications.zhihu_story.browser_adapter as browser_adapter
         from config import story as story_config
 
@@ -1024,8 +1038,8 @@ class FunnelV62Test(unittest.TestCase):
             old_root = paths.DATA_ROOT
             paths.DATA_ROOT = str(root)
             patches = [
-                mock.patch.object(published, "_DATA_DIR", root / "data"),
-                mock.patch("webui.browser_tasks._DASH_REFRESH", {
+                mock.patch("workflows.creator._snapshot.data_dir", return_value=root / "data"),
+                mock.patch("workflows.browser_tasks._DASH_REFRESH", {
                     "status": "idle", "progress": "", "count": 0,
                     "pct": None, "error": "", "need_login": False}),
                 mock.patch("core.feedback_loop._perf_path",
@@ -1270,7 +1284,7 @@ class PostAuditRadarAndPublishV62Test(unittest.TestCase):
         self.assertEqual(clicked, [])
 
     def test_realtime_funnel_nested_answer_id_and_stop_flag(self):
-        from webui import published
+        from workflows.creator import published
         from web_drivers.browser_pool import WorkflowCancelled
         calls = []
 

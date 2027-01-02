@@ -1,8 +1,8 @@
 """Shared DOM lifecycle for provider-bound text chats."""
 import logging
-import time
 
-from web_drivers.base import MARKDOWN_REBUILD_JS, WebLLMDriver
+from web_drivers.base import MARKDOWN_REBUILD_JS, WebLLMDriver, page_polls
+from web_drivers.account_status import require_ready as require_account_ready
 
 log = logging.getLogger(__name__)
 
@@ -22,66 +22,19 @@ class ConfiguredTextChatDriver(WebLLMDriver):
     copy_selectors = ()
     copy_owner_selector = ""
 
-    def _read_probe(self):
-        text = self._new_reply_text()
-        thinking = (self._safe_evaluate("""selectors => selectors.length ?
-          [...document.querySelectorAll(selectors.join(','))]
-            .filter(e => !window.__aqThinkingAnchor?.has(e))
-            .reduce((n,e)=>n+(e.textContent||'').length,0) : 0
-        """, list(self.thinking_selectors)) or 0) if self.thinking_selectors else 0
-        return {"main": text, "think_len": int(thinking),
-                "fresh": 1 if text else 0}
-
     def _raise_if_logged_out(self, require_ready=True):
         """Only explicit account outcomes alter the normal generation path."""
         from web_drivers.account_status import inspect_account
         state = inspect_account(self.provider_name, self._get_browser().context,
                                 self._page_instance()) or {}
-        status = state.get("status", "unknown")
-        if status == "ready" or (status == "unknown" and not require_ready):
-            return state
-        from web_drivers.browser_pool import WebLoginCheckError, WebLoginRequired
-        if status == "restricted":
-            from web_drivers.browser_pool import WebAccountRestricted
-            raise WebAccountRestricted(f"{self.provider_name}：{state.get('message', '网页账号受限')}")
-        if status == "rate_limited":
-            from web_drivers.browser_pool import WebRateLimited
-            raise WebRateLimited(f"{self.provider_name}：{state.get('message', '网页触发频率限制，已自动停止')}")
-        if status == "challenge":
-            from web_drivers.browser_pool import WebVerificationRequired
-            raise WebVerificationRequired(f"{self.provider_name}：{state.get('message', '网页需要人工验证')}")
-        if status in {"challenge", "unknown", "busy"}:
-            raise WebLoginCheckError(f"{self.provider_name}：{state.get('message', '网页登录状态无法确认')}")
-        if status == "logged_out":
-            raise WebLoginRequired(f"{self.provider_name} 网页需要重新登录")
-        return state
+        return require_account_ready(self.provider_name, state,
+                                     allow_loading=not require_ready)
 
-    def open_session(self):
-        """Do not use base.open_session: it follows global WEB_DRIVER_NAME."""
-        from web_drivers.browser_pool import _check_cancel
-        from web_drivers.browser_pool import WebLoginCheckError, WebLoginRequired
-        url = self.config["url"]
-        page = self._page_instance()
-        last_exc = None
-        for timeout in (20000, 35000):
-            _check_cancel()
-            try:
-                page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-                # DOMContentLoaded precedes SPA hydration. Allow the account UI
-                # to appear instead of treating every newly opened page as failure.
-                deadline = time.monotonic() + 8
-                while time.monotonic() < deadline:
-                    state = self._raise_if_logged_out(require_ready=False)
-                    if state.get("status") == "ready":
-                        return self
-                    page.wait_for_timeout(250)
-                self._raise_if_logged_out()
-                return self
-            except (WebLoginRequired, WebLoginCheckError):
-                raise
-            except Exception as exc:
-                last_exc = exc
-        raise RuntimeError(f"{self.provider_name} 网页打开失败：{url}") from last_exc
+    def _after_navigation(self, page):
+        for _ in page_polls(page):
+            if self._raise_if_logged_out(require_ready=False).get("status") == "ready":
+                return
+        self._raise_if_logged_out()
 
     def setup(self):
         self._raise_if_logged_out()
@@ -96,8 +49,7 @@ class ConfiguredTextChatDriver(WebLLMDriver):
         return delete_owned_session(self)
 
     def new_chat(self):
-        self._prepare_new_session()
-        self.open_session()
+        super().new_chat()
         selector = self._visible_selector(self.new_chat_selectors)
         if not selector:
             self._dump_page_state(f"未找到 {self.provider_name} 新对话入口")
@@ -107,12 +59,10 @@ class ConfiguredTextChatDriver(WebLLMDriver):
             page.wait_for_timeout(500)
         except Exception as exc:
             raise RuntimeError(f"{self.provider_name} 无法创建新对话") from exc
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
+        for _ in page_polls(page):
             self._raise_if_logged_out(require_ready=False)
             if self._reply_count() == 0 and self._visible(self.input_selectors):
                 return self
-            page.wait_for_timeout(250)
         raise RuntimeError(f"{self.provider_name} 未能确认空白新对话，已停止发送")
 
     def input(self, prompt):
@@ -127,9 +77,9 @@ class ConfiguredTextChatDriver(WebLLMDriver):
             normalize = lambda value: ''.join(str(value).replace('\u200b', '').split())
             if normalize(actual) != normalize(prompt):
                 raise RuntimeError(f"{self.provider_name} 输入未完整写入，已停止发送")
+        except RuntimeError:
+            raise
         except Exception as exc:
-            if isinstance(exc, RuntimeError):
-                raise
             raise RuntimeError(f"{self.provider_name} 输入失败") from exc
 
     def _mark_reply_anchor(self):
@@ -178,10 +128,8 @@ class ConfiguredTextChatDriver(WebLLMDriver):
 
     def _confirm_sent(self):
         """Do not wait for a response when the website kept an unsent draft."""
-        from web_drivers.browser_pool import WebPromptNotConfirmed, _check_cancel
-        until = time.monotonic() + 8
-        while time.monotonic() < until:
-            _check_cancel()
+        from web_drivers.browser_pool import WebPromptNotConfirmed
+        for _ in page_polls(self._page_instance()):
             self._raise_if_logged_out(require_ready=False)
             selector = self._visible_selector(self.input_selectors)
             if selector:
@@ -191,7 +139,6 @@ class ConfiguredTextChatDriver(WebLLMDriver):
                     return
             if self._stop_visible() or self._new_reply_text():
                 return
-            self._page_instance().wait_for_timeout(250)
         raise WebPromptNotConfirmed(f"{self.provider_name} 未确认网页接收提示词，请检查输入及发送入口")
 
     def _reply_count(self):
@@ -262,10 +209,6 @@ class ConfiguredTextChatDriver(WebLLMDriver):
             return False
         return self._visible(self.stop_selectors)
 
-    def _stop_button_present(self):
-        """Compatibility alias for the provider-independent scheduler."""
-        return self._stop_visible()
-
     def _done_visible(self):
         if not self.done_selectors:
             return False
@@ -277,10 +220,15 @@ class ConfiguredTextChatDriver(WebLLMDriver):
 
     def _generation_probe(self):
         self._raise_if_logged_out(require_ready=False)
-        probe = self._read_probe()
+        text = self._new_reply_text()
+        thinking = (self._safe_evaluate("""selectors => selectors.length ?
+          [...document.querySelectorAll(selectors.join(','))]
+            .filter(e => !window.__aqThinkingAnchor?.has(e))
+            .reduce((n,e)=>n+(e.textContent||'').length,0) : 0
+        """, list(self.thinking_selectors)) or 0) if self.thinking_selectors else 0
         return {
-            "text": probe.get("main") or "",
-            "thinking_chars": int(probe.get("think_len") or 0),
+            "text": text or "",
+            "thinking_chars": int(thinking),
             "generating": self._stop_visible(),
             "done": self._done_visible(),
         }
@@ -292,10 +240,6 @@ class ConfiguredTextChatDriver(WebLLMDriver):
         return (bool(facts["text"]) and not facts["generating"]
                 and tracker["stable"] >= int(self.config.get("stable_count", 2))
                 and (facts["done"] or tracker["stop_seen"]))
-
-    def wait_complete(self, max_wait=None):
-        self._completed = super().wait_complete(max_wait=max_wait)
-        return self._completed
 
     def read_result(self):
         self._raise_if_logged_out()
@@ -369,16 +313,3 @@ class ConfiguredTextChatDriver(WebLLMDriver):
                   try{if(navigator.clipboard&&capture.write)navigator.clipboard.writeText=capture.write;}catch(_){}
                   delete window.__aqCopyCapture;
                 }""")
-
-
-def generic_logged_in(provider_name, _config, use_shared_browser=False):
-    """Central account status owns profile locking and strict login evidence."""
-    from web_drivers.account_status import logged_in, logged_in_shared
-    if use_shared_browser:
-        return logged_in_shared(provider_name)
-    return logged_in(provider_name)
-
-
-def generic_login(provider_name, timeout=300):
-    from web_drivers.account_status import login_account
-    return login_account(provider_name, timeout=timeout)

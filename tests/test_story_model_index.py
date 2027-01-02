@@ -41,8 +41,8 @@ class StoryModelIndexTests(unittest.TestCase):
         self.assertIsNone(chain["options"])
 
     def test_api_chain_uses_actual_api_model(self):
-        fake_config = types.SimpleNamespace(LLM_PROVIDER="P", LLM_API_MODEL="actual")
-        with patch.dict(sys.modules, {"config": fake_config}):
+        import config
+        with patch.multiple(config, LLM_PROVIDER="P", LLM_API_MODEL="actual", LLM_MODEL_ID="alias"):
             self.assertEqual(index.api_chain(), {"channel": "api", "provider": "P", "model": "actual"})
 
     def test_unknown_settings_mode_does_not_become_api(self):

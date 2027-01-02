@@ -1,20 +1,5 @@
-# ============================================================
-# story_scoring.py — 故事质量评分（由 llm_api.py 拆分，2026-08）
-#
-# 职责：用 LLM 对多篇故事做知乎读者视角评分（6 维），
-#       附 KB 配置解析（评分用知识库模型）。
-#
-# 通道策略（与主链路「双头」一致）：
-#   - API 模式（LLM_MODE=api）：走服务商 API（KB Key / 生成 Key，
-#     401/403 自动回退重试一次）
-#   - Web 模式（LLM_MODE=web）：走 DeepSeek 网页版（共享浏览器），
-#     完全不依赖 API Key；网页版不可用（未登录/页面异常/前端改版）
-#     时回退原结果，绝不阻断流程
-#
-# 架构位置：Layer 0 (Tools) — 被 workflows/base 调用。
-# ============================================================
+"""筛选问题、给成稿排序。一次请求只使用当前任务的生成通道。"""
 
-import json
 import logging
 import math
 import re
@@ -26,23 +11,12 @@ log = logging.getLogger(__name__)
 
 
 def _prepare_api_extra_body(model, extra_body, *, mode):
-    """为 DeepSeek V4 的 API 调用补上防思考链饿死的默认预算参数（纯辅助）。
-
-    - 仅当模型名含 deepseek-v4、且调用方未显式设置 thinking / reasoning_effort 时生效；
-    - screen（问题池筛选）：thinking disabled，避免思考链吃光 max_tokens=2000 返回空串；
-    - score（故事评分）：reasoning_effort="low"（max_tokens 下限由调用方同步抬升）；
-    - 其它模型 / 用户显式覆盖：原样透传，零行为改变。
-    """
-    if "deepseek-v4" not in str(model or "").lower():
+    """仅补充缺省思考参数。保留用户设置，不修改传入配置。"""
+    if not _deepseek_v4_default_budget(model, extra_body):
         return extra_body
-    if extra_body is None:
-        body = {}
-    elif isinstance(extra_body, dict):
-        body = dict(extra_body)
-    else:
+    if extra_body is not None and not isinstance(extra_body, dict):
         return extra_body
-    if "thinking" in body or "reasoning_effort" in body:
-        return body
+    body = dict(extra_body or {})
     if mode == "screen":
         body["thinking"] = {"type": "disabled"}
     elif mode == "score":
@@ -189,7 +163,7 @@ def _web_llm_generate(prompt, what="请求", *, reuse_session=True):
 
     非复用请求由驱动新建会话并遵守自有会话的清理契约。
     """
-    from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
+    from core.task_context import WebInteractionError, WorkflowCancelled
     try:
         from web_drivers import get_driver
         driver = get_driver()
@@ -204,84 +178,124 @@ def _web_llm_generate(prompt, what="请求", *, reuse_session=True):
         return None
 
 
-def screen_question_pool(candidates, keep_best_only=False, *, topic_preference=None):
-    """大模型筛选「问题+回答」候选池（硬性规则过滤后调用）。
+def review_api(prompt, purpose, *, max_tokens, timeout):
+    """原创审核与全文编辑共用辅助配置，各自决定复核不可用时如何处理。"""
+    from core.task_context import WorkflowCancelled, check_cancel
+    import llm_client
 
-    candidates: [{index, title, answer}]
-    用 QUESTION_SCREEN_PROMPT 一次判定：排除不适合写故事/小说的，
-    并按故事潜力排序。返回过滤后的候选列表（保序：合适的在前，
-    best 置顶）；LLM 不可用/失败时原样返回（不阻断流程）。
+    check_cancel()
+    try:
+        key, base, model, extra = llm_client.resolve_kb_llm_config()
+        if not key:
+            return None, purpose + "未配置 API Key"
+        reply, _, error = llm_client.call_llm_non_streaming(
+            prompt, max_tokens=max_tokens, temperature=0.1, timeout=timeout,
+            api_key=key, base_url=base, model=model, extra_body=extra)
+        check_cancel()
+    except WorkflowCancelled:
+        raise
+    except Exception as exc:
+        log.warning("%s请求失败（%s）", purpose, type(exc).__name__)
+        return None, purpose + "请求失败"
+    if error:
+        return None, purpose + "请求失败"
+    if not reply:
+        return None, purpose + "没有返回结果"
+    return reply, ""
 
-    topic_preference: 可选 callback(title) -> 数值或 None。仅在模型评分
-        与当前第一名相差不超过 1 分时用于打破近似平局，不增加模型调用。
 
-    通道：API 模式走服务商 API；Web 模式走网页版大模型（同一结果）。
-    """
-    from applications.zhihu_story.prompts import QUESTION_SCREEN_PROMPT
+def originality_review(question_title, new_text, ref_text):
+    """当前通道给出原创判断。普通请求失败时仍保留调用方的本地信号。"""
+    from applications.zhihu_story.prompts import ORIGINALITY_AUDIT_PROMPT
     from core.llm_route import current_route
     route = current_route()
 
-    if not candidates:
-        return []
+    prompt = (ORIGINALITY_AUDIT_PROMPT
+              + f"\n\n### 知乎问题\n{(question_title or '')[:200]}\n"
+              + f"\n### 新回答（生成内容）\n{(new_text or '')[:3000]}\n"
+              + f"\n### 参考高赞回答\n{(ref_text or '')[:3000]}\n")
 
-    # v6.6/v6.7 网页模式轻量化：fail-closed 强制本地排序（仅显式 "llm" 才调网页模型，
-    # 拼写错误或任意非 llm 配置均保持 0 次额外网页发送）
+    if route == "api":
+        reply, error = review_api(prompt, "原创审核", max_tokens=800, timeout=120)
+        if error:
+            log.warning("%s（仅用本地信号）", error)
+            return None
+    else:
+        reply = _web_llm_generate(prompt, "原创审核")
+        if not reply:
+            log.warning("原创审核 Web 无结果（仅用本地信号）")
+            return None
+    if not isinstance(reply, str):
+        return None
+    try:
+        data = extract_json_block(reply)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if isinstance(data, dict) and str(data.get("verdict") or "").strip().lower() in (
+            "original", "laundered", "copied"):
+        reasons = data.get("reasons")
+        if reasons and not isinstance(reasons, list):
+            data["reasons"] = [reasons] if isinstance(reasons, str) else []
+        return data
+    return None
+
+
+def _traffic_hint(candidate):
+    if candidate.get("daily_pv") is None and candidate.get("opportunity_score") is None:
+        return ""
+    bits = []
+    for key, label in (("daily_pv", "日增阅读"), ("answers", "回答数"), ("opportunity_score", "机会分")):
+        value = _to_finite_number(candidate.get(key))
+        if value is not None:
+            text = f"{value:.1f}" if key == "opportunity_score" else str(round(value))
+            bits.append(f"{label} {text}")
+    return " [热度信号：" + " | ".join(bits) + "]" if bits else ""
+
+
+def _judge_api(prompt, count, mode, provider):
+    key, url, model, extra = provider
+    if mode == "screen":
+        tokens, temperature = max(2000, count * 120 + 200), 0.1
+    else:
+        floor = 6000 if _deepseek_v4_default_budget(model, extra) else 4000
+        tokens, temperature = max(floor, count * 350 + 500), 0.3
+    return call_llm_non_streaming(
+        prompt, max_tokens=tokens, temperature=temperature, timeout=120,
+        api_key=key, base_url=url, model=model,
+        extra_body=_prepare_api_extra_body(model, extra, mode=mode))
+
+
+def _judge(prompt, count, route, mode):
+    """筛选或评分失败时由调用方保留原顺序。仅独立知识库鉴权失败可整组换回主配置。"""
+    label = "问题池筛选" if mode == "screen" else "评分"
     if route == "web":
-        try:
-            from config.story import WEB_TOPIC_SCREEN_MODE
-        except Exception:
-            WEB_TOPIC_SCREEN_MODE = "local"
-        if str(WEB_TOPIC_SCREEN_MODE or "local").strip().lower() != "llm":
-            return _local_screen_candidates(
-                candidates, keep_best_only=keep_best_only,
-                topic_preference=topic_preference,
-            )
+        return _web_llm_generate(prompt, label)
+    import config
+    from core.task_context import WorkflowCancelled
+    try:
+        provider = resolve_kb_llm_config()
+        if not provider[0]:
+            log.warning("%s跳过（无 API Key）", label)
+            return None
+        primary = config.api_settings()
+        reply, _, error = _judge_api(prompt, count, mode, provider)
+        if (mode == "score" and error and config.api_profile(knowledge=True).key and provider[0] != primary[0]
+                and re.search(r"\b(?:401|403)\b|authentication|api[ _]?key", error, re.I)):
+            log.warning("知识库评分鉴权失败，改用故事生成服务商重试一次")
+            reply, _, error = _judge_api(prompt, count, mode, primary)
+        if error:
+            log.warning("%s请求失败，保留原顺序", label)
+            return None
+        return reply
+    except WorkflowCancelled:
+        raise
+    except Exception as exc:
+        log.warning("%s异常（%s），保留原顺序", label, type(exc).__name__)
+        return None
 
-    def _traffic_hint(candidate):
-        """把雷达流量信号折成一行预览提示；不改动候选原字典。"""
-        def _fmt_int(val):
-            if isinstance(val, bool) or val is None:
-                return None
-            try:
-                num = float(val)
-            except (TypeError, ValueError, OverflowError):
-                return None
-            if not math.isfinite(num):
-                return None
-            return str(int(round(num)))
 
-        def _fmt_score(val):
-            if isinstance(val, bool) or val is None:
-                return None
-            try:
-                num = float(val)
-            except (TypeError, ValueError, OverflowError):
-                return None
-            if not math.isfinite(num):
-                return None
-            return f"{num:.1f}"
-
-        bits = []
-        has_radar = False
-        for key in ("daily_pv", "opportunity_score"):
-            if candidate.get(key) is not None:
-                has_radar = True
-                break
-        if not has_radar:
-            return ""
-        daily_pv = _fmt_int(candidate.get("daily_pv"))
-        if daily_pv is not None:
-            bits.append(f"日增阅读 {daily_pv}")
-        answers = _fmt_int(candidate.get("answers"))
-        if answers is not None:
-            bits.append(f"回答数 {answers}")
-        score = _fmt_score(candidate.get("opportunity_score"))
-        if score is not None:
-            bits.append(f"机会分 {score}")
-        if not bits:
-            return ""
-        return " [热度信号：" + " | ".join(bits) + "]"
-
+def _question_prompt(candidates):
+    from applications.zhihu_story.prompts import QUESTION_SCREEN_PROMPT
     preview = []
     for position, c in enumerate(candidates, 1):
         if c.get("index") is None:
@@ -291,35 +305,21 @@ def screen_question_pool(candidates, keep_best_only=False, *, topic_preference=N
         hint = _traffic_hint(c)
         preview.append(
             f"[{c.get('index')}] 问题：{title}\n回答摘要：{answer}{hint}")
-    prompt = QUESTION_SCREEN_PROMPT + "\n\n--- 候选列表 ---\n" + "\n---\n".join(preview)
+    return QUESTION_SCREEN_PROMPT + "\n\n--- 候选列表 ---\n" + "\n---\n".join(preview)
 
-    if route == "api":
-        api_key, base_url, model, extra_body = resolve_kb_llm_config()
-        if not api_key:
-            log.warning("问题池筛选跳过（无 API Key）")
-            return candidates
 
-        screen_extra = _prepare_api_extra_body(model, extra_body, mode="screen")
-        try:
-            reply, _elapsed, error = call_llm_non_streaming(
-                prompt, max_tokens=max(2000, len(candidates) * 120 + 200),
-                temperature=0.1, timeout=120,
-                api_key=api_key, base_url=base_url, model=model,
-                extra_body=screen_extra)
-            if error:
-                log.warning("问题池筛选请求失败：%s（沿用原候选）", error[:120])
-                return candidates
-        except Exception as exc:
-            log.warning("问题池筛选异常：%s（沿用原候选）", exc)
-            return candidates
-    else:
-        # Web 模式：用网页版大模型完成同一筛选（失败回退原候选）
-        log.info("问题池筛选（Web 模式：网页版大模型）...")
-        reply = _web_llm_generate(prompt, "问题池筛选")
-        if not reply:
-            log.warning("问题池筛选 Web 请求无结果（沿用原候选）")
-            return candidates
-
+def screen_question_pool(candidates, keep_best_only=False, *, topic_preference=None):
+    """保留适合写故事的候选。评分相近时可使用历史反馈，筛选失败时原样返回。"""
+    from config.story import WEB_TOPIC_SCREEN_MODE
+    from core.llm_route import current_route
+    if not candidates:
+        return []
+    route = current_route()
+    if route == "web" and str(WEB_TOPIC_SCREEN_MODE).strip().lower() != "llm":
+        return _local_screen_candidates(candidates, keep_best_only, topic_preference=topic_preference)
+    reply = _judge(_question_prompt(candidates), len(candidates), route, "screen")
+    if not reply:
+        return candidates
     try:
         data = extract_json_block(reply)
         if not isinstance(data, dict):
@@ -350,12 +350,7 @@ def screen_question_pool(candidates, keep_best_only=False, *, topic_preference=N
         return candidates
 
     def _score(item):
-        value = item.get("score", 0)
-        try:
-            score = float(value)
-        except (TypeError, ValueError):
-            return 0.0
-        return score if math.isfinite(score) else 0.0
+        return _to_finite_number(item.get("score")) or 0
 
     kept.sort(key=_score, reverse=True)
     best_index = data.get("best_index")
@@ -492,143 +487,33 @@ def _normalize_score_items(scores, expected_count):
     return normalized
 
 
-def score_stories(stories_data):
-    """
-    用 LLM 对多篇故事进行质量评分（知乎读者视角）。
-
-    评分维度（6项，每项1-10分，满分60）：
-    1. 开头冲击力（3秒生死线）
-    2. 情节节奏（心跳图vs生产线）
-    3. 情绪与人物（活人vs提线木偶）
-    4. 语言人味（说人话vs播音腔）
-    5. 结尾余味（留钩vs句号）
-    6. 细节质感（毛坯房vs样板间）
-
-    参数：
-        stories_data: [{
-            'index': 序号,
-            'title': 问题标题,
-            'story': 故事全文,
-            'url': 问题链接,
-            'md_path': .md 文件路径,
-        }, ...]
-
-    返回：
-        按总分降序排列的列表，每个元素增加 'score' 和 'score_detail' 字段
-
-    通道：API 模式走服务商 API（含 KB Key 401/403 回退生成 Key）；
-    Web 模式走网页版大模型（不依赖 API Key），失败回退原顺序。
-    """
-    from core.llm_route import current_route
-
-    if not stories_data:
-        log.warning("评分跳过（无故事）")
-        return stories_data
-
-    is_web_mode = current_route() == "web"
-
-    # v6.6/v6.7 网页模式轻量化：fail-closed 强制本地评分（仅显式 "llm" 才调网页模型）
-    if is_web_mode:
-        try:
-            from config.story import WEB_BATCH_SCORE_MODE
-        except Exception:
-            WEB_BATCH_SCORE_MODE = "local"
-        if str(WEB_BATCH_SCORE_MODE or "local").strip().lower() != "llm":
-            return _local_score_stories(stories_data)
-
-    log.info(f"=" * 50)
-    log.info(f"文章质量评分（共 {len(stories_data)} 篇）")
-    log.info(f"=" * 50)
-
-    # 构建评分 prompt
+def _score_prompt(stories):
     from applications.zhihu_story.prompts import SCORE_PROMPT
-    prompt = SCORE_PROMPT
-    for i, item in enumerate(stories_data):
-        story_preview = build_score_preview(item['story'])
+    parts = [SCORE_PROMPT]
+    for index, item in enumerate(stories, 1):
+        title = str(item["title"])
+        question = title[:300] + ("（问题过长，后文未展示）" if len(title) > 300 else "")
+        parts.append(f"\n--- 故事 {index}（问题：{question}）---\n{build_score_preview(item['story'])}\n")
+    return "".join(parts)
 
-        # 保留问题里的视角和结局要求；旧 50 字截断会漏掉靠后的约束。
-        title = str(item['title'])
-        question = title[:300] + ('（问题过长，后文未展示）' if len(title) > 300 else '')
-        prompt += f"\n--- 故事 {i+1}（问题：{question}）---\n"
-        prompt += story_preview
-        prompt += "\n"
 
-    reply = None
-    error = None
-    elapsed = 0.0
-
-    if is_web_mode:
-        # ---- Web 模式：网页版大模型，无 API Key 依赖 ----
-        log.info("发送评分请求（Web 模式：网页版大模型）...")
-        reply = _web_llm_generate(prompt, "评分")
-        if not reply:
-            log.warning("Web 评分无结果（可能 DeepSeek 网页版未登录/页面异常），"
-                        "将按生成顺序择优发布")
-            return stories_data
-    else:
-        # ---- API 模式：KB Key → 401/403 回退生成 Key ----
-        api_key, base_url, _MODEL, extra_body = resolve_kb_llm_config()
-        if not api_key:
-            log.warning("评分跳过（无 API Key）")
-            return stories_data
-
-        from config import (KB_LLM_API_KEY as _kb_key,
-                             LLM_API_KEY as _root_key,
-                             LLM_API_BASE_URL as _root_url,
-                             LLM_API_MODEL as _root_model,
-                             LLM_API_EXTRA_BODY as _root_extra_body)
-
-        def _auth_error(error):
-            return bool(error and re.search(
-                r"401|403|authentication|api ?key|invalid", error, re.I))
-
-        try:
-            log.info("发送评分请求...")
-            score_extra = _prepare_api_extra_body(_MODEL, extra_body, mode="score")
-            score_floor = (6000 if _deepseek_v4_default_budget(_MODEL, extra_body)
-                           else 4000)
-            score_max_tokens = max(score_floor, len(stories_data) * 350 + 500)
-            reply, elapsed, error = call_llm_non_streaming(
-                prompt, max_tokens=score_max_tokens,
-                temperature=0.3, timeout=120,
-                api_key=api_key, base_url=base_url, model=_MODEL,
-                extra_body=score_extra)
-            # 知识库评分 key 失效（无效/过期）时，自动回退故事生成 key 重试一次
-            if _auth_error(error) and _kb_key and _kb_key != _root_key:
-                log.warning("评分请求被拒（key 无效/过期）：%s", (error or "")[:120])
-                log.warning("知识库服务商 key 无效，改用故事生成服务商 key 重试一次")
-                root_extra = dict(_root_extra_body or {})
-                root_extra_prepared = _prepare_api_extra_body(
-                    _root_model, root_extra, mode="score")
-                root_floor = (6000 if _deepseek_v4_default_budget(
-                    _root_model, root_extra) else 4000)
-                root_max_tokens = max(root_floor,
-                                      len(stories_data) * 350 + 500)
-                reply, elapsed, error = call_llm_non_streaming(
-                    prompt, max_tokens=root_max_tokens,
-                    temperature=0.3, timeout=120,
-                    api_key=_root_key, base_url=_root_url, model=_root_model,
-                    extra_body=root_extra_prepared)
-            if error:
-                log.error("评分 API 失败：%s", error)
-                log.error("提示：评分走服务商 API，请在 设置→生成通道 检查 API Key，"
-                          "或检查 config/llm_providers.json 中对应服务商的 apiKey")
-                return stories_data
-        except Exception as exc:
-            log.error(f"评分出错：{exc}")
-            return stories_data
-
-    log.info(f"评分完成（{'Web 模式' if is_web_mode else f'{elapsed:.1f}s'}）")
-
+def score_stories(stories_data):
+    """按质量降序排列。网页模式默认只做本地评分，显式选择模型时才发送请求。"""
+    from config.story import WEB_BATCH_SCORE_MODE
+    from core.llm_route import current_route
+    if not stories_data:
+        return stories_data
+    route = current_route()
+    if route == "web" and str(WEB_BATCH_SCORE_MODE).strip().lower() != "llm":
+        return _local_score_stories(stories_data)
+    reply = _judge(_score_prompt(stories_data), len(stories_data), route, "score")
+    if not reply:
+        return stories_data
     try:
         scores = parse_score_json(strip_json_fences(reply), len(stories_data))
     except Exception as exc:
-        log.error(f"评分结果解析失败：{exc}")
-        log.error(f"  原始回复（前 500 字）：{reply[:500]}")
-        log.error(f"  原始回复（后 300 字）：{reply[-300:]}")
+        log.error("评分结果解析失败（%s），保留原顺序", type(exc).__name__)
         return stories_data
-
-    # 将评分合并到 stories_data（先做健壮化规范化，防坏索引/字符串总分）
     normalized_scores = _normalize_score_items(scores, len(stories_data))
     score_map = {s['index']: s for s in normalized_scores}
 
@@ -660,7 +545,7 @@ def score_stories(stories_data):
     # 按总分降序排列
     stories_data.sort(key=lambda x: x.get('score', 0), reverse=True)
 
-    log.info(f"\n  排名：")
+    log.info("\n  排名：")
     for rank, item in enumerate(stories_data):
         log.info(f"  第{rank+1}名: [{item['score']}分] {item['title'][:40]}...")
 

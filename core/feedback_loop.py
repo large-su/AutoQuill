@@ -22,14 +22,18 @@ import pathlib
 import re
 import statistics
 import time
+import threading
 from collections import defaultdict
 from functools import lru_cache
 
-from core import paths, topic_ledger
+from core import paths, topic_ledger, release_windows
+from core.feedback_snapshot import METRICS, counts, genre_of as _genre_of_record, publication_day
+from core.jsonl import append_rows, iter_rows
 
 log = logging.getLogger(__name__)
 
 _PERF_NAME = "story_performance.jsonl"
+_PERF_LOCK = threading.Lock()
 # 题材先验最少观测数。2026-12-19：旧值 2 让仅两篇作品（含极端爆款）
 # 的冷门题材拿到 100 倍原始比值，雷达选题长期被单题材劫持；小样本必须
 # 回落/收缩到全局中位，而不是把偶然爆款当成稳定信号。
@@ -68,29 +72,8 @@ def record_story_published(url, title="", meta=None):
 def _num(v):
     try:
         return int(float(v))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
-
-
-def _norm_date_field(s):
-    """把快照的 publish / publish_date 归一成 YYYY-MM-DD；无法解析返回 ''。"""
-    s = (s or "").strip()
-    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})", s)
-    if m:
-        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
-    m = re.match(r"^(\d{2})-(\d{2})", s)
-    if m:
-        now = datetime.date.today()
-        y = now.year
-        cand = f"{y}-{m.group(1)}-{m.group(2)}"
-        try:
-            if datetime.datetime.strptime(cand, "%Y-%m-%d").date() > now:
-                y -= 1
-                cand = f"{y}-{m.group(1)}-{m.group(2)}"
-        except ValueError:
-            pass
-        return cand
-    return ""
 
 
 def _build_performance_record(url, likes=None, reads=None, comments=None,
@@ -122,190 +105,92 @@ def _build_performance_record(url, likes=None, reads=None, comments=None,
 
 
 def _performance_key(rec):
-    """幂等去重键：同 url+同观测日+同指标视为同一条观测。"""
-    return (
-        rec.get("url"), rec.get("observed"),
-        _num(rec.get("reads")), _num(rec.get("likes")),
-        _num(rec.get("comments")), _num(rec.get("collects")),
-        _num(rec.get("favors")),
-    )
+    """同一作品、观测和五项指标重复落账时只保留首条。"""
+    return (str(rec.get("url")), str(rec.get("observed")), *(_num(rec.get(k)) for k in METRICS))
 
 
-def _load_performance_keys(fp):
-    """一次读取台账构建已存在去重键集合（单行损坏跳过）。"""
-    keys = set()
-    for line in fp.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
+def _append_performance(records):
+    """单篇、整批与历史回填共用一次读和一次追加，避免并发刷新写入重复行。"""
+    path = _perf_path()
+    with _PERF_LOCK:
         try:
-            old = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(old, dict):
-            keys.add(_performance_key(old))
-    return keys
+            seen = {_performance_key(row) for row in iter_rows(path)}
+
+            def additions():
+                for record in records:
+                    key = _performance_key(record)
+                    if key not in seen:
+                        seen.add(key)
+                        yield record
+
+            return append_rows(path, additions())
+        except OSError:
+            log.warning("表现台账读写失败（不影响主流程）", exc_info=True)
+            return 0
 
 
 def attach_performance(url, likes=None, reads=None, comments=None,
                        collects=None, favors=None, aid=None, title="",
                        publish_date="", observed=None, genre=None,
                        funnel=None):
-    """追加一次互动观测（幂等：同 url+同观测日+同指标不重复写）。
-
-    返回 True 表示本次实际写入新观测；命中去重（跳过）或 url 缺失
-    返回 False。写失败仅告警不抛出。
-    """
+    """追加一次互动观测。缺少 URL、已存在或写入失败时返回 False。"""
     if not url:
         return False
-    rec = _build_performance_record(
-        url, likes=likes, reads=reads, comments=comments,
-        collects=collects, favors=favors, aid=aid, title=title,
-        publish_date=publish_date, observed=observed, genre=genre,
-        funnel=funnel)
-    fp = _perf_path()
-    try:
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        if fp.exists():
-            key = _performance_key(rec)
-            if key in _load_performance_keys(fp):
-                return False  # 已存在，幂等跳过（不算新观测）
-        with open(fp, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        return True
-    except OSError:
-        log.warning("表现台账写入失败（不影响主流程）", exc_info=True)
-        return False
+    record = _build_performance_record(
+        url, likes=likes, reads=reads, comments=comments, collects=collects,
+        favors=favors, aid=aid, title=title, publish_date=publish_date,
+        observed=observed, genre=genre, funnel=funnel)
+    return bool(_append_performance([record]))
 
 
-def _genre_of_record(r):
-    from core.detectors import classify_genre
-    return classify_genre((r.get("title") or "") + " "
-                          + (r.get("content") or ""))
+def _snapshot_records(rows, observed):
+    stamp = release_windows.timestamp(observed)
+    day = stamp.date() if stamp else datetime.date.today()
+    for row in rows or ():
+        if not isinstance(row, dict) or not row.get("url"):
+            continue
+        try:
+            published = row.get("publish_date") or publication_day(row.get("publish"), day)
+            yield _build_performance_record(
+                row["url"], aid=str(row.get("aid") or "") or None, title=row.get("title"),
+                publish_date=published, observed=observed, genre=row.get("genre") or _genre_of_record(row),
+                funnel=row.get("funnel"), **counts(row))
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            log.debug("快照单条入账失败，跳过", exc_info=True)
 
 
 def attach_snapshot_rows(rows, observed=None):
-    """把一份看板快照（两种列格式均兼容）批量入表现台账。
-
-    一次性读取现有台账构建去重键集合，所有新记录收集后一次性顺序
-    追加（避免每日刷新 500+ 作品时逐条重读文件的 O(N²)）。返回写入
-    条数；单条解析失败跳过，读/写 IO 失败仅告警不抛出。
-    """
-    fp = _perf_path()
-    try:
-        seen_keys = _load_performance_keys(fp) if fp.exists() else set()
-    except OSError:
-        log.warning("表现台账读取失败（不影响主流程）", exc_info=True)
-        return 0
-
-    new_records = []
-    for r in rows or []:
-        try:
-            if isinstance(r.get("metrics"), dict):
-                m = r["metrics"] or {}
-                rec = {
-                    "url": r.get("url") or "",
-                    "aid": str(r.get("aid") or "") or None,
-                    "title": r.get("title") or "",
-                    "publish_date": _norm_date_field(r.get("publish")),
-                    "reads": _num(m.get("阅读")),
-                    "likes": _num(m.get("赞同")),
-                    "comments": _num(m.get("评论")),
-                    "collects": _num(m.get("收藏")),
-                    "favors": _num(m.get("喜欢")),
-                }
-            else:
-                rec = {
-                    "url": r.get("url") or "",
-                    "aid": str(r.get("aid") or "") or None,
-                    "title": r.get("title") or "",
-                    "publish_date": (r.get("publish_date")
-                                     or _norm_date_field(r.get("publish"))),
-                    "reads": r.get("reads"),
-                    "likes": r.get("likes"),
-                    "comments": r.get("comments"),
-                    "collects": r.get("collects"),
-                    "favors": r.get("favors"),
-                }
-            rec["genre"] = r.get("genre") or _genre_of_record(r)
-            if not rec.get("url"):
-                continue
-            funnel = r.get("funnel") if isinstance(r.get("funnel"), dict) else None
-            full = _build_performance_record(observed=observed, funnel=funnel,
-                                             **rec)
-            key = _performance_key(full)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
-            new_records.append(full)
-        except Exception:
-            log.debug("快照单条入账失败，跳过", exc_info=True)
-            continue
-    if not new_records:
-        return 0
-    try:
-        fp.parent.mkdir(parents=True, exist_ok=True)
-        with open(fp, "a", encoding="utf-8") as f:
-            f.write("".join(
-                json.dumps(rec, ensure_ascii=False) + "\n"
-                for rec in new_records))
-        return len(new_records)
-    except OSError:
-        log.warning("表现台账写入失败（不影响主流程）", exc_info=True)
-        return 0
+    """兼容原始指标与旧版扁平字段，返回本次写入数。"""
+    return _append_performance(_snapshot_records(rows, observed))
 
 
 def seed_from_snapshots(data_dir=None, verbose=False):
-    """把 data/ 下全部 published_answers_*.json 回填进表现台账（按文件
-    时间从新到旧；观测日取文件名日期）。幂等：重复执行不会产生重复观测
-    （同 url+同观测日+同指标 跳过）。返回入账条数。
-    """
-    d = pathlib.Path(data_dir or paths.data("data"))
-    files = sorted(d.glob("published_answers_*.json"),
-                   key=lambda p: p.stat().st_mtime, reverse=True)
-    total = 0
-    for fp in files:
-        m = re.search(r"published_answers_(\d{4}-\d{2}-\d{2})\.json$",
-                      fp.name)
-        observed = m.group(1) if m else fp.stat().st_mtime
-        if not isinstance(observed, str):
-            observed = datetime.date.fromtimestamp(observed).isoformat()
-        try:
-            rows = json.loads(fp.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(rows, list):
-            continue
-        n = attach_snapshot_rows(rows, observed=observed)
-        total += n
-        if verbose:
-            log.info("回填 %s：%d 条", fp.name, n)
-    return total
+    """从新到旧回填所有看板快照，观测日取文件名，重复导入不产生新记录。"""
+    root = pathlib.Path(data_dir or paths.data("data"))
 
+    def history():
+        for fp in sorted(root.glob("published_answers_*.json"),
+                         key=lambda p: p.stat().st_mtime, reverse=True):
+            match = re.fullmatch(r"published_answers_(\d{4}-\d{2}-\d{2})\.json", fp.name)
+            day = match[1] if match else datetime.date.fromtimestamp(fp.stat().st_mtime).isoformat()
+            try:
+                rows = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(rows, list):
+                if verbose:
+                    log.info("读取 %s：%d 条", fp.name, len(rows))
+                yield from _snapshot_records(rows, day)
 
-# ============================================================
-# 表现台账读取与题材先验
-# ============================================================
+    return _append_performance(history())
+
 
 def _load_performance():
-    fp = _perf_path()
-    out = []
-    if not fp.exists():
-        return out
     try:
-        for line in fp.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(rec, dict) and rec.get("url"):
-                out.append(rec)
+        return [row for row in iter_rows(_perf_path()) if row.get("url")]
     except OSError:
         log.debug("表现台账读取失败（按空处理）", exc_info=True)
-    return out
+        return []
 
 
 def _prior_min_age_days():
@@ -327,13 +212,8 @@ def _reader_score(rec, as_of):
                               READER_SCORE_W_COLLECTS, READER_SCORE_W_HEARTS,
                               READER_SCORE_REF_AGE_DAYS,
                               READER_SCORE_DECAY_EXPONENT)
-    pd = rec.get("publish_date") or ""
-    if not pd:
-        return None
-    try:
-        y, mo, d = (int(x) for x in pd.split("-"))
-        pub = datetime.date(y, mo, d)
-    except (ValueError, TypeError):
+    pub = _pubdate(rec)
+    if not pub:
         return None
     age = max(1, (as_of - pub).days)
     ref = READER_SCORE_REF_AGE_DAYS
@@ -365,12 +245,14 @@ def summarize(genre=None, as_of=None, auto_seed=True):
 
     by_url = {}
     for rec in _load_performance():
-        by_url.setdefault(rec["url"], []).append(rec)
+        previous = by_url.get(rec["url"])
+        if not previous or (rec.get("observed") or "") > (previous.get("observed") or ""):
+            by_url[rec["url"]] = rec
     min_age = _prior_min_age_days()
     skipped_young = 0
-    arts = []
-    for url, recs in by_url.items():
-        latest = max(recs, key=lambda r: r.get("observed") or "")
+    grouped = defaultdict(list)
+    scores = []
+    for latest in by_url.values():
         # ★ 2026-09-23 复盘 P5：发布不足 N 天的篇目不计入题材先验。
         # 本期两篇爆款第 3 天只有 674 / 296 阅读（9 / 2 个赞），那时计入会得出
         # 「先婚后爱/追妻火葬场是劣质题材」——它们最终却贡献了本期 45% 的赞同。
@@ -383,47 +265,27 @@ def summarize(genre=None, as_of=None, auto_seed=True):
         if score is None:
             continue
         g = (latest.get("genre") or "").strip() or _genre_of_record(latest)
-        arts.append({
-            "url": url, "genre": g, "score": score,
-            "likes_per_day": _num(latest.get("likes")) / max(1, (
-                (as_of - _pubdate(latest)).days if _pubdate(latest) else 1)),
-            "comments_per_day": _num(latest.get("comments")) / max(1, (
-                (as_of - _pubdate(latest)).days if _pubdate(latest) else 1)),
-            "collects_per_day": _num(latest.get("collects")) / max(1, (
-                (as_of - _pubdate(latest)).days if _pubdate(latest) else 1)),
-        })
+        scores.append(score)
+        age = max(1, (as_of - pub).days)
+        grouped[g].append({"score": score, **{
+            key + "_per_day": _num(latest.get(key)) / age for key in ("likes", "comments", "collects")
+        }})
     if skipped_young:
         log.info("题材先验：跳过 %d 篇发布不足 %d 天的稿件"
                  "（数据还没稳定，别用前三天的票房否定题材）",
                  skipped_young, min_age)
-    if not arts:
-        return {"as_of": as_of.isoformat(), "n_articles": 0,
-                "overall": {"score": 0.0, "n": 0}, "genres": {}}
-
-    def med(xs):
-        return statistics.median(xs) if xs else 0.0
-
-    overall = med([a["score"] for a in arts])
+    overall = statistics.median(scores) if scores else 0.0
     genres = {}
-    for g in sorted({a["genre"] for a in arts}):
-        sub = [a for a in arts if a["genre"] == g]
-        sc = med([a["score"] for a in sub])
-        if len(sub) >= _SEED_MIN_N:
-            use = (sc * len(sub) + overall * _GENRE_SHRINK_N) / (len(sub) + _GENRE_SHRINK_N)
-        else:
-            use = overall  # 观测不足，回落全局
-        genres[g] = {
-            "n": len(sub),
-            "score": sc,
-            "likes_per_day": med([a["likes_per_day"] for a in sub]),
-            "comments_per_day": med([a["comments_per_day"] for a in sub]),
-            "collects_per_day": med([a["collects_per_day"] for a in sub]),
-            "boost_1x": (use / overall) if overall else 1.0,
-            "effective_score": use,
-        }
-    return {"as_of": as_of.isoformat(), "n_articles": len(arts),
-            "overall": {"score": overall, "n": len(arts)},
-            "genres": genres}
+    for name, rows in sorted(grouped.items()):
+        medians = {k: statistics.median(row[k] for row in rows) for k in rows[0]}
+        n = len(rows)
+        use = overall  # 观测不足，回落全局
+        if n >= _SEED_MIN_N:
+            use = (medians["score"] * n + overall * _GENRE_SHRINK_N) / (n + _GENRE_SHRINK_N)
+        genres[name] = dict(medians, n=n, boost_1x=(use / overall) if overall else 1.0,
+                            effective_score=use)
+    return {"as_of": as_of.isoformat(), "n_articles": len(scores),
+            "overall": {"score": overall, "n": len(scores)}, "genres": genres}
 
 
 def _pubdate(rec):

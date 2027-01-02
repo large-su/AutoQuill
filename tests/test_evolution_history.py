@@ -44,6 +44,26 @@ class EvolutionHistoryTest(unittest.TestCase):
         self.assertEqual(rs[1]["parent"], rs[0]["source_commit"])
         self.assertEqual(json.loads(out.read_text())["schema_version"], 1)
 
+    def test_v8_tracks_strategy_and_corpus_without_changing_old_attribution(self):
+        d = self.make_repo()
+        before = current_writing_code_id(d)
+        (d / "core").mkdir(exist_ok=True)
+        strategy = d / "core" / "writing_strategies.py"
+        strategy.write_text("strategy = 1", encoding="utf8")
+        git(d, "add", ".")
+        git(d, "commit", "-qm", "old strategy")
+        git(d, "tag", "v7.3.1")
+        strategy.write_text("strategy = 2", encoding="utf8")
+        git(d, "commit", "-qam", "new strategy")
+        git(d, "tag", "v8.0.0")
+        old, new = refresh_history(d)["releases"][-2:]
+        self.assertEqual(old["writing_code_id"], before)
+        self.assertEqual(old["change_kind"], "engineering")
+        self.assertEqual(new["change_kind"], "writing")
+        self.assertEqual(new["writing_code_id"], current_writing_code_id(d))
+        (d / "core" / "reference_corpus.py").write_text("sample = 2", encoding="utf8")
+        self.assertNotEqual(new["writing_code_id"], current_writing_code_id(d))
+
     def test_release_times_and_interval_boundaries_are_explicit(self):
         d = self.make_repo()
         rows = refresh_history(d)["releases"]

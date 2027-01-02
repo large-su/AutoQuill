@@ -9,6 +9,7 @@
 import json
 import os
 import tempfile
+import shutil
 import unittest
 from unittest import mock
 
@@ -71,16 +72,22 @@ class CollectBase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.mkdtemp(prefix="collect_")
         self.out = os.path.join(self._tmp, "collected.jsonl")
+        self.addCleanup(shutil.rmtree, self._tmp, ignore_errors=True)
         self._orig_lib = collector.STORY_LIB
         self._real_size = os.path.getsize(self._orig_lib) \
             if os.path.exists(self._orig_lib) else -1
         collector.STORY_LIB = self.out
-        # 滚动轮的 sleep(1.5) 加速，不让测试空等
-        self._sleep = mock.patch("applications.zhihu_story.collector.time.sleep")
-        self._sleep.start()
+        # 只替换采集器自己的时钟。让轮询经历和线上相同的等待次数，不忙等真实的 10 秒。
+        import time
+        self.clock = 0.0
+        timer = mock.Mock(wraps=time)
+        timer.time.side_effect = lambda: self.clock
+        timer.sleep.side_effect = lambda seconds: setattr(self, "clock", self.clock + seconds)
+        self._time = mock.patch.object(collector, "time", timer)
+        self._time.start()
 
     def tearDown(self):
-        self._sleep.stop()
+        self._time.stop()
         collector.STORY_LIB = self._orig_lib
         # 防泄漏：真实采集库在本测试期间不得被写入（曾因临时路径
         # 失效把 FakeBrowser 的假故事写进真实库，污染文风提炼）

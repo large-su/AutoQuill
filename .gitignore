@@ -1,79 +1,22 @@
-# 敏感配置（含 API Key）
-config/llm_providers.json
+# 个人设置、密钥、登录态及写入过程中可能含完整原文的临时文件
+/config/llm_providers.json
+/config/webui_model.json
+/config/web_llm_preferences.json
+/config/launcher.json
+/config/launcher_instance.json
+/config/browser_state.json
+/config/*.tmp
+/config/*.json.lock
+/.migrate-*/
 
-# 界面运行时模型切换的持久化（本机偏好）
-config/webui_model.json
-config/web_llm_preferences.json
-data/web_llm_capabilities.json
-
-# 启动器偏好（关窗行为 / 开机自启，本机偏好）
-config/launcher.json
-
-# 启动器单实例登记（pid + 控制端口，运行时生成，随进程退出清理）
-config/launcher_instance.json
-
-# 浏览器登录态（含会话 Cookie，等同账号凭证）
-config/browser_state.json
-data/browser_profile/
-
-# 运行时数据
-data/coordinates.json
-data/knowledge_base.json
-data/raw_materials.jsonl
-data/collected_stories.jsonl
-data/stories/
-data/usage_history.jsonl
-data/usage_report.png
-# 已发布内容管理快照（从知乎创作中心导出的用户数据）
-data/published_answers_*.json
-# 原始反馈归档与公共版本时间缓存（均为本机运行资料）
-data/feedback_archive/
-data/state/release_times.json
-data/state/release_times.tmp
-# 草稿箱快照（用户草稿数据，不入库）
-data/drafts_*.json
-
-# 个人资产（作者蒸馏档案、元学习知识库——只留本地，不入库）
-data/authors/
-data/meta/
-data/reference_corpus/
-
-# 运行产物
+# data/ 全部为运行数据，包括创作库、浏览器档案、排期、台账、锁和更新缓存。
+/data/
 logs/
 output/
 screenshots/
 
-# DeepSeek 历史会话清理产物（扫描报告 + 逐条正文备份，含个人会话内容）
-data/cleanup/
-
-# 自动化模块运行状态（计划 / 当日排班 / 台账，属于本机运行数据）
-data/state/automation/
-# 本机选题去重与效果台账，生产代码会持续追加
-data/state/published_topics.jsonl
-data/state/story_performance.jsonl
-data/state/evolution.json
-data/state/evolution.tmp
-data/state/story_models.jsonl
-data/state/account_metrics.jsonl
-data/state/story_diversity.json
-data/state/story_diversity.tmp
-data/state/story_diversity.json.*.tmp
-data/state/funnel_metrics.json
-data/state/funnel_metrics.tmp
-data/state/funnel_metrics.json.*.tmp
-data/state/route_metrics.json
-data/state/route_metrics.tmp
-data/state/route_metrics.json.*.tmp
-data/state/relay_tasks.json
-data/state/relay_tasks.json.tmp
-data/state/route_metrics.lock
-data/state/exemplar_recent.json
-data/state/exemplar_recent.tmp
-data/state/exemplar_recent.json.*
-data/state/story_tropes.json
-data/state/story_tropes.*
-
 # Python
+.venv/
 __pycache__/
 *.pyc
 
@@ -97,9 +40,6 @@ AutoQuill.exe
 
 # Claude Code 个人配置（权限白名单等，仅本机）
 .claude/settings.local.json
-
-# 一键更新的运行时产物（安装包/状态/日志）——不属于源码
-data/update/
 
 # ── 第三方 AI 工具包（vendored，仅本机） ──────────────────────
 # .claude/skills/ 下是第三方 skill 包（superpowers、code-review-skill），

@@ -16,12 +16,14 @@
 # ============================================================
 
 import logging
-import re
+from contextlib import closing, nullcontext
+from functools import partial
 import time
 from urllib.parse import urlsplit
 
 from core import checkin
-from web_drivers.browser_pool import WorkflowCancelled
+from core.task_context import check_cancel
+from .browser_utils import INTERACTION_ABORTS, extract_answer_id, report_progress, require_answer_target
 
 from applications.zhihu_story import comment_fallback
 
@@ -30,13 +32,7 @@ log = logging.getLogger(__name__)
 KIND_LABEL = {'follow': '关注', 'vote': '赞同'}
 
 
-def _say(progress, text):
-    log.info('打卡互动：%s', text)
-    if progress:
-        try:
-            progress(text)
-        except Exception:                # noqa: BLE001
-            pass
+_say = partial(report_progress, log, "打卡互动")
 
 
 def pick_target(items, prefer_index=0):
@@ -44,14 +40,8 @@ def pick_target(items, prefer_index=0):
 
     items 来自 browser.list_interact_targets() 的 items 字段。
     '''
-    items = list(items or [])
-    for it in items:
-        if it.get('index') == prefer_index and (it.get('has_follow') or it.get('has_vote')):
-            return it
-    for it in items:
-        if it.get('has_follow') or it.get('has_vote'):
-            return it
-    return None
+    usable = [it for it in items or [] if it.get('has_follow') or it.get('has_vote')]
+    return next((it for it in usable if it.get('index') == prefer_index), usable[0] if usable else None)
 
 
 def apply_action(browser, kind, index, action, pause=2.0):
@@ -60,23 +50,70 @@ def apply_action(browser, kind, index, action, pause=2.0):
     toggle = 先取消再重做（取关→关注 / 取消赞同→赞同）——只在当天最后
     一个写草稿、且打卡仍未达成时才会走到这里。
     '''
-    if action == 'do':
-        r = (browser.set_follow(True, index) if kind == 'follow'
-             else browser.set_vote(True, index))
-        return {'ok': bool(r.get('ok')), 'detail': r.get('detail') or '',
-                'result': r}
-    if action == 'toggle':
-        back = (browser.set_follow(False, index) if kind == 'follow'
-                else browser.set_vote(False, index))
-        if not back.get('ok'):
-            return {'ok': False, 'detail': '取消失败：' + (back.get('detail') or ''),
-                    'result': back}
+    if action not in ("do", "toggle") or kind not in KIND_LABEL:
+        return {"ok": False, "detail": "未知动作：%s" % action}
+    apply = browser.set_follow if kind == "follow" else browser.set_vote
+    check_cancel()
+    if action == "toggle":
+        back = apply(False, index)
+        if not back.get("ok"):
+            return {"ok": False, "detail": "取消失败：" + (back.get("detail") or ""), "result": back}
         time.sleep(pause)
-        again = (browser.set_follow(True, index) if kind == 'follow'
-                 else browser.set_vote(True, index))
-        return {'ok': bool(again.get('ok')),
-                'detail': '翻转：' + (again.get('detail') or ''), 'result': again}
-    return {'ok': False, 'detail': '未知动作：%s' % action}
+    result = apply(True, index)
+    prefix = "翻转：" if action == "toggle" else ""
+    return {"ok": bool(result.get("ok")), "detail": prefix + (result.get("detail") or ""), "result": result}
+
+
+def _check_readers(browser, ctx, progress, now):
+    """读者回复和兜底评论共享当天状态，先看前者是否已经达成任务。"""
+    from . import reply_task
+    try:
+        result = reply_task.run_reply_job(browser, count=ctx.get("reader_count") or 1,
+                                          dry_run=bool(ctx.get("comment_dry_run")), now=now,
+                                          progress=progress)
+    except INTERACTION_ABORTS:
+        raise
+    except Exception as exc:
+        _say(progress, f"自有故事评论检查失败（稍后可重试）：{exc}")
+        return checkin.load_state(now=now)
+    state = checkin.load_state(now=now)
+    detail = "评论仍未达成，尝试已读到的参考故事" if checkin.needs(state, "comment") else "当天已评论"
+    _say(progress, "自有故事评论检查：%s；%s" % (result.get("detail") or "检查结束", detail))
+    return state
+
+
+def _update_interactions(browser, target, kinds, is_last, state, now, progress):
+    """关注与赞同共用同一目标。成功才记完成，无需操作或失败只记尝试。"""
+    index = target.get("index") or 0
+    author = target.get("author")
+    _say(progress, f"目标：{author or '未知作者'}（第 {index} 条回答）")
+    handled, skipped, details = [], [], []
+    for kind in kinds:
+        label = KIND_LABEL[kind]
+        action = checkin.target_action(kind, target, is_last=is_last)
+        if action == "skip":
+            reason = "状态不可操作" if is_last else "已是目标状态"
+            message = f"{label}：跳过（{reason}）"
+        else:
+            result = apply_action(browser, kind, index, action)
+            if result.get("ok"):
+                reason = ""
+                message = f"{label}：" + ("完成" if action == "do" else "翻转完成")
+            else:
+                reason = result.get("detail") or "失败"
+                message = f"{label}：失败（{result.get('detail') or ''}）"
+        if reason:
+            checkin.mark_tried(state, kind, author=author, reason=reason)
+            skipped.append(kind)
+        else:
+            checkin.mark_done(state, kind, detail=f"{label} {author or ''}", now=now)
+            handled.append(kind)
+        details.append(message)
+        if action != "skip":
+            _say(progress, message)
+    # 先落成功动作，后续生成评论时即使被取消，下一次也不会重复操作。
+    checkin.save_state(state)
+    return handled, skipped, details
 
 
 def run_interaction(browser, question_url, ctx=None, state=None, now=None,
@@ -86,13 +123,13 @@ def run_interaction(browser, question_url, ctx=None, state=None, now=None,
     ctx: {'follow': 'do'|'toggle'|'done'|'skip', 'vote': 同上,
           'comment': 同上, 'is_last': bool,
           'story': {'title','text','url'} 可选 —— 参考故事，供评论兜底用}
-    返回 {ok, handled, skipped, detail}；ctx 为空时立刻返回，零开销。
+    返回 {ok, handled, skipped, detail}。
 
     自有故事评论成功检查一次后复用当日结果；评论仍未达成就尝试当前
     参考故事。关注/赞同的翻转仍只允许末班。
     '''
     ctx = dict(ctx or {})
-    kinds = [k for k in ('follow', 'vote') if ctx.get(k) in ('do', 'toggle')]
+    kinds = [k for k in KIND_LABEL if ctx.get(k) in ('do', 'toggle')]
     is_last = bool(ctx.get('is_last'))
     state = state if state is not None else checkin.load_state(now=now)
     story = dict(ctx.get('story') or {})
@@ -102,97 +139,44 @@ def run_interaction(browser, question_url, ctx=None, state=None, now=None,
             'text': str(story['text'])[:1200], 'url': story['url'],
         }
         checkin.save_state(state)
-    if ctx.get('reader_check'):
-        # 在当前工作流线程内使用已有浏览器，避免调度线程创建实例后跨线程使用。
-        from applications.zhihu_story import reply_task
+    if ctx.get("reader_check"):
+        state = _check_readers(browser, ctx, progress, now)
+    if ctx.get("reader_check") or (kinds and question_url):
         try:
-            result = reply_task.run_reply_job(
-                browser, count=ctx.get('reader_count') or 1,
-                dry_run=bool(ctx.get('comment_dry_run')), now=now,
-                progress=progress)
-            _say(progress, '自有故事评论检查：%s；%s'
-                 % (result.get('detail') or '检查结束',
-                    '当天已评论' if not checkin.needs(checkin.load_state(now=now), 'comment')
-                    else '评论仍未达成，尝试已读到的参考故事'))
-        except Exception as exc:                      # noqa: BLE001
-            from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
-            if isinstance(exc, (WebInteractionError, WorkflowCancelled)):
-                raise
-            _say(progress, '自有故事评论检查失败（稍后可重试）：%s' % exc)
-        state = checkin.load_state(now=now)
-        # 评论管理页/打卡页导航会离开参考故事。成功回复也必须回到原页再做互动。
-        try:
-            _open_reference_story(browser, story.get('url') or question_url)
-        except Exception as exc:                      # noqa: BLE001
-            _say(progress, '回到参考故事失败：%s' % exc)
-            return {'ok': False, 'handled': [], 'skipped': kinds + ['comment'],
-                    'detail': '回到参考故事失败，后续读取时再补互动'}
-    if not kinds:
-        # 关注/赞同今天都达成了——但「发布评论」可能还欠着（用户 2026-09-29
-        # 口径：回复读者评论会因「挑不出合适的评论」整体跳过，打卡就永远差一项）。
-        # 所以这里不能直接返回，仍要给评论兜底一次机会。
-        r = maybe_comment_fallback(browser, ctx=ctx, state=state, now=now,
-                                   progress=progress, ask=ask)
-        return {'ok': bool(r.get('ok') or r.get('skipped')),
-                'handled': ['comment'] if r.get('sent') else [],
-                'skipped': [] if r.get('sent') else kinds,
-                'detail': r.get('detail') or '无需互动'}
-    _say(progress, '本次要完成：%s%s'
-         % ('、'.join(KIND_LABEL[k] for k in kinds),
-            '（当天最后一班，允许翻转）' if is_last else ''))
-    if question_url:
-        try:
-            _open_reference_story(browser, story.get('url') or question_url)
-        except Exception as exc:                         # noqa: BLE001
-            log.warning('打卡互动：打开问题页失败：%s', exc)
-    info = browser.list_interact_targets() or {}
-    target = pick_target(info.get('items') or [])
-    if target is None:
-        detail = '页面上没有可操作的回答条目（没有关注/赞同按钮）'
-        _say(progress, detail)
-        # 关注/赞同没有目标，不该连带阻断独立的评论入口。
-        fb = maybe_comment_fallback(browser, ctx=ctx, state=state, now=now,
-                                    progress=progress, ask=ask)
-        return {'ok': False, 'handled': ['comment'] if fb.get('sent') else [],
-                'skipped': kinds, 'detail': detail + '；' + fb.get('detail', '')}
-    index = target.get('index') or 0
-    _say(progress, '目标：%s（第 %s 条回答）'
-         % (target.get('author') or '未知作者', index))
+            _open_reference_story(browser, story.get("url") or question_url)
+        except INTERACTION_ABORTS:
+            raise
+        except Exception as exc:
+            # 不能把关注、赞同或评论误用在之前停留的回答页。
+            _say(progress, f"回到参考故事失败：{exc}")
+            return {"ok": False, "handled": [], "skipped": kinds + ["comment"],
+                    "detail": "回到参考故事失败，后续读取时再补互动"}
     handled, skipped, details = [], [], []
-    for kind in kinds:
-        action = checkin.target_action(kind, target, is_last=is_last)
-        if action == 'skip':
-            reason = '已是目标状态' if not is_last else '状态不可操作'
-            checkin.mark_tried(state, kind, author=target.get('author'),
-                               reason=reason)
-            skipped.append(kind)
-            details.append('%s：跳过（%s）' % (KIND_LABEL[kind], reason))
-            continue
-        r = apply_action(browser, kind, index, action)
-        if r.get('ok'):
-            checkin.mark_done(state, kind, detail='%s %s'
-                              % (KIND_LABEL[kind], target.get('author') or ''), now=now)
-            handled.append(kind)
-            details.append('%s：%s'
-                           % (KIND_LABEL[kind],
-                              '完成' if action == 'do' else '翻转完成'))
+    target = None
+    if kinds:
+        labels = "、".join(KIND_LABEL[k] for k in kinds)
+        _say(progress, f"本次要完成：{labels}" + ("（当天最后一班，允许翻转）" if is_last else ""))
+        target = pick_target((browser.list_interact_targets() or {}).get("items"))
+        if target is None:
+            details.append("页面上没有可操作的回答条目（没有关注/赞同按钮）")
+            _say(progress, details[-1])
         else:
-            checkin.mark_tried(state, kind, author=target.get('author'),
-                               reason=r.get('detail') or '失败')
-            skipped.append(kind)
-            details.append('%s：失败（%s）' % (KIND_LABEL[kind], r.get('detail') or ''))
-        _say(progress, details[-1])
-    checkin.save_state(state)
-    # 关注/赞同做完后，评论仍欠着就尝试当前故事，失败留给下一次读取。
-    fb = maybe_comment_fallback(browser, ctx=ctx, state=state, now=now,
-                                progress=progress, ask=ask)
+            handled, skipped, details = _update_interactions(
+                browser, target, kinds, is_last, state, now, progress)
+
+    # 评论单独判定：关注/赞同已经达标或没有可操作按钮也应检查，最多一次。
+    fb = maybe_comment_fallback(browser, ctx=ctx, state=state, now=now, progress=progress, ask=ask)
+    if target is None:
+        detail = fb.get("detail") or ""
+        return {"ok": not kinds and bool(fb.get("ok") or fb.get("skipped")),
+                "handled": ["comment"] if fb.get("sent") else [], "skipped": kinds,
+                "detail": "；".join(details + [detail]) if kinds else detail or "无需互动"}
     if fb.get('sent'):
         handled.append('comment')
         details.append(fb.get('detail') or '评论兜底已发送')
     elif not fb.get('skipped'):
         skipped.append('comment')
         details.append(fb.get('detail') or '评论兜底未完成')
-    checkin.save_state(state)
     return {'ok': bool(handled) or not skipped, 'handled': handled,
             'skipped': skipped, 'detail': '；'.join(details) or '完成'}
 
@@ -203,33 +187,15 @@ def run_interaction(browser, question_url, ctx=None, state=None, now=None,
 
 def maybe_comment_fallback(browser, ctx=None, state=None, now=None,
                            progress=None, ask=None, dry_run=False):
-    own_ask = ask is None
-    compose = _default_ask(browser) if own_ask else ask
-    try:
-        return _maybe_comment_fallback_impl(
-            browser, ctx=ctx, state=state, now=now, progress=progress,
-            ask=compose, dry_run=dry_run)
-    finally:
-        if own_ask:
-            close = getattr(compose, 'close', None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:                   # noqa: BLE001
-                    pass
+    """当天尚未打卡时在已读参考故事下评论。只有自行创建的模型会话需要关闭。"""
+    compose = _default_ask(browser) if ask is None else ask
+    owned = ask is None and callable(getattr(compose, "close", None))
+    with closing(compose) if owned else nullcontext():
+        return _maybe_comment_fallback_impl(browser, ctx, state, now, progress, compose, dry_run)
 
 
-def _maybe_comment_fallback_impl(browser, ctx=None, state=None, now=None,
-                                 progress=None, ask=None, dry_run=False):
-    '''当天「发布评论」还没达成时，在参考故事下补一条贴题评论。
-
-    触发条件：自动化上下文要求补评论、当天评论未达成、已读到参考故事。
-    失败不记完成，下一次读故事继续尝试；真实发出后当天不再补做。
-    ★ 刻意不做的事：不在此处读打卡页。打卡快照由 `_refresh_checkin_after_reply`
-      与独立巡检任务刷新；这里读的是**已保存的当日进度**，省一次导航。
-
-    返回 {ok, sent, skipped, detail}；不满足条件时 skipped=True 且零开销。
-    '''
+def _maybe_comment_fallback_impl(browser, ctx, state, now, progress, ask, dry_run):
+    # 只读已保存的当日进度。由评论回复和独立巡检刷新打卡页，避免多次导航。
     ctx = dict(ctx or {})
     if not (ctx.get('is_last') or ctx.get('reader_check')
             or ctx.get('comment') in ('do', 'toggle')):
@@ -247,31 +213,38 @@ def _maybe_comment_fallback_impl(browser, ctx=None, state=None, now=None,
     if not (text_src and url):
         return {'ok': True, 'sent': False, 'skipped': True,
                 'detail': '没拿到参考故事正文，跳过评论兜底'}
+    def failed(reason, detail):
+        checkin.mark_tried(state, "comment", reason=reason, now=now)
+        checkin.save_state(state)
+        return {"ok": False, "sent": False, "skipped": False, "detail": detail}
+
     try:
         _open_reference_story(browser, url)
+    except INTERACTION_ABORTS:
+        raise
     except Exception as exc:                          # noqa: BLE001
         log.warning('评论兜底：回到参考回答页失败：%s', exc)
         detail = '评论兜底：打开参考故事失败，后续读取时重试'
-        checkin.mark_tried(state, 'comment', reason=detail, now=now)
-        checkin.save_state(state)
-        return {'ok': False, 'sent': False, 'skipped': False, 'detail': detail}
+        return failed(detail, detail)
     already = _reply_texts_today(now=now)             # 今天已发过的评论（去重用）
     got = comment_fallback.compose(
         ask, story.get('title') or '', text_src,
         avoid_texts=already, progress=lambda t: _say(progress, t))
     if not got.get('ok'):
         detail = '评论兜底：生成不达标（%s），未发送' % '；'.join(got.get('issues') or [])
-        checkin.mark_tried(state, 'comment', reason=detail, now=now)
-        checkin.save_state(state)
         _say(progress, detail)
-        return {'ok': False, 'sent': False, 'skipped': False, 'detail': detail}
+        return failed(detail, detail)
     comment = got['comment']
     page = getattr(browser, 'page', None)
     log.info('评论兜底：目标 %s；当前页 %s', url, getattr(page, 'url', '未知'))
     _say(progress, '评论兜底：将在参考故事下评论：%s' % comment[:40])
     dry_run = bool(dry_run or ctx.get('comment_dry_run'))
     try:
+        check_cancel()
+        require_answer_target(browser.page, url)
         r = browser.send_answer_comment(comment, dry_run=dry_run)
+    except INTERACTION_ABORTS:
+        raise
     except Exception as exc:                          # noqa: BLE001
         log.warning('评论兜底：发送异常：%s', exc)
         r = {'ok': False, 'sent': False, 'detail': str(exc)}
@@ -292,48 +265,25 @@ def _maybe_comment_fallback_impl(browser, ctx=None, state=None, now=None,
     if dry_run and r.get('ok'):
         return {'ok': True, 'sent': False, 'skipped': True,
                 'detail': '评论兜底演练完成（未发送，评论打卡仍未达成）'}
-    checkin.mark_tried(state, 'comment',
-                       reason=(r.get('detail') or '发送失败'), now=now)
-    checkin.save_state(state)
-    return {'ok': False, 'sent': False, 'skipped': False,
-            'detail': '评论兜底未发出：%s；后续读取故事时继续补做'
-                      % (r.get('detail') or '未知原因')}
+    return failed(r.get("detail") or "发送失败",
+                  "评论兜底未发出：%s；后续读取故事时继续补做" % (r.get("detail") or "未知原因"))
 
 
 def _open_reference_story(browser, url):
     '''回答链接原样导航，避免 open_question 把回答 ID 丢掉。'''
-    if re.search(r'/answer/\d+', str(url or '')):
+    if extract_answer_id(str(url or '')):
         if browser.page.url != url:
             browser.page.goto(url, wait_until='domcontentloaded', timeout=45000)
         browser._settle_answer_page(timeout=15)
     else:
         browser.open_question(url)
+    require_answer_target(browser.page, url)
 
 
 def _default_ask(browser):
-    '''默认提问通道：惰性创建本兜底独立驱动，并附带 close。'''
-    holder = {'driver': None}
-
-    def close():
-        driver = holder['driver']
-        if driver is None:
-            return
-        try:
-            driver.close_session()
-        except Exception:                           # noqa: BLE001
-            pass
-        holder['driver'] = None
-
-    def ask(prompt, reuse_session=True):
-        from applications.zhihu_story import reply_task
-        from core.llm_route import current_route
-        if current_route() != 'api' and holder['driver'] is None:
-            from web_drivers import create_driver
-            holder['driver'] = create_driver()
-        return reply_task.ask_llm(prompt, driver=holder['driver'],
-                                  reuse_session=reuse_session)
-    ask.close = close
-    return ask
+    """与评论挑选共用惰性会话。没有发起提问时不创建任何驱动。"""
+    from .reply_task import ReplyWriter
+    return ReplyWriter()
 
 
 def _reply_texts_today(now=None):
@@ -356,7 +306,9 @@ def _first_recommend_question(browser, max_cards=6):
         for q in qs:
             if q.get('href'):
                 return q['href']
-    except Exception as exc:                             # noqa: BLE001
+    except INTERACTION_ABORTS:
+        raise
+    except Exception as exc:
         log.warning('打卡巡检：取推荐问题失败：%s', exc)
     return ''
 
@@ -368,7 +320,7 @@ def read_current_checkin_tasks(browser, state, url='', progress=None):
     if campaign:
         try:
             info = browser.read_checkin_tasks(campaign) or {}
-        except WorkflowCancelled:
+        except INTERACTION_ABORTS:
             raise
         except Exception as exc:                     # noqa: BLE001
             return {}, '读取打卡页失败：%s' % exc
@@ -381,7 +333,7 @@ def read_current_checkin_tasks(browser, state, url='', progress=None):
     prefix = first_detail + '。' if first_detail else ''
     try:
         found = browser.discover_campaign_url() or {}
-    except WorkflowCancelled:
+    except INTERACTION_ABORTS:
         raise
     except Exception as exc:                         # noqa: BLE001
         step = '刷新当期入口' if campaign else '创作中心当期入口读取'
@@ -403,7 +355,7 @@ def read_current_checkin_tasks(browser, state, url='', progress=None):
         seen.add(key)
         try:
             info = browser.read_checkin_tasks(candidate) or {}
-        except WorkflowCancelled:
+        except INTERACTION_ABORTS:
             raise
         except Exception as exc:                     # noqa: BLE001
             detail = f'读取候选活动失败：{exc}'
@@ -449,6 +401,20 @@ def _checkin_empty_detail(info):
     return '打卡页没解析到今日任务'
 
 
+def merge_task_state(state, info, now):
+    """页面读数只升级当天状态，已记账的完成记录不被页面统计延迟覆盖。"""
+    checkin.update_tasks(state, info["tasks"], now=now)
+    checkin.heal_from_ledger(state, now=now)
+    if info.get("title"):
+        state["campaign_title"] = info["title"]
+
+
+def save_checkin_result(state, summary, now, *, failure=""):
+    """巡检和回复都按合并后的任务摘要更新当天结果。"""
+    checkin.set_result(state, False if failure else summary["ok"], failure or summary["line"], now=now)
+    checkin.save_state(state)
+
+
 def run_checkin_job(browser, url='', progress=None, now=None, is_last=True,
                     question_url='', comment_ctx=None, ask=None):
     '''晚间兜底巡检：刷新打卡状态；仍未达成时自己找个目标补做。
@@ -466,30 +432,25 @@ def run_checkin_job(browser, url='', progress=None, now=None, is_last=True,
         return {'ok': False, 'units': 0,
                 'detail': failure or '打卡页没解析到今日任务',
                 'summary': checkin.summary(state)}
-    checkin.update_tasks(state, tasks, now=now)
-    checkin.heal_from_ledger(state, now=now)
-    if info.get('title'):
-        state['campaign_title'] = info['title']
-    need = [k for k in ('follow', 'vote', 'comment') if checkin.needs(state, k)]
+    merge_task_state(state, info, now)
+    need = checkin.pending_kinds(state)
     summary = checkin.summary(state)
     _say(progress, summary['line'])
     if not need:
-        checkin.set_result(state, summary['ok'], summary['line'], now=now)
-        checkin.save_state(state)
+        save_checkin_result(state, summary, now)
         return {'ok': True, 'units': 0, 'detail': summary['line'],
                 'summary': summary}
     ctx = dict(comment_ctx or {})
     ctx.update({k: checkin.decide(state, k, is_last=is_last)
-                for k in ('follow', 'vote', 'comment')})
+                for k in checkin.TRACKED})
     ctx['is_last'] = is_last
     ctx['story'] = state.get('reference_story') or {}
     q = question_url or ctx['story'].get('url')
-    if not q and any(k in need for k in ('follow', 'vote')):
+    if not q and any(k in need for k in KIND_LABEL):
         q = _first_recommend_question(browser)
     if not q:
         detail = '评论仍未达成，尚无已读取的参考故事；后续读取时补做'
-        checkin.set_result(state, False, detail, now=now)
-        checkin.save_state(state)
+        save_checkin_result(state, summary, now, failure=detail)
         return {'ok': False, 'units': 0,
                 'incomplete': True,
                 'detail': detail,
@@ -498,8 +459,7 @@ def run_checkin_job(browser, url='', progress=None, now=None, is_last=True,
                         progress=progress, ask=ask)
     state = checkin.load_state(now=now)
     summary = checkin.summary(state)
-    checkin.set_result(state, summary['ok'], summary['line'], now=now)
-    checkin.save_state(state)
+    save_checkin_result(state, summary, now)
     return {'ok': summary['ok'], 'units': len(r.get('handled') or []),
             'incomplete': not summary['ok'],
             'detail': (r.get('detail') or '') + '；' + summary['line'],

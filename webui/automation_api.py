@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from automation import store as _store
-from automation.model import TASK_TYPES, normalize_plan
+from automation.model import TASK_TYPES, initial_plan
 from automation.scheduler import get_scheduler
 
 log = logging.getLogger(__name__)
@@ -42,7 +42,7 @@ def api_automation_status():
 def api_automation_types():
     """任务类型目录（UI 用它渲染泳道与配置表；未实现的类型也返回，标 implemented=false）。"""
     return {"types": [dict(id=k, **v) for k, v in TASK_TYPES.items()],
-            "default_plan": normalize_plan({"schedule_mode": "independent"})}
+            "default_plan": initial_plan()}
 
 
 @router.post("/api/automation/plan")
@@ -59,31 +59,23 @@ def api_automation_plan(body: _PlanBody):
 @router.post("/api/automation/start")
 def api_automation_start():
     """开始（按台账续做剩余配额）。"""
-    sched = get_scheduler()
-    sched.start()
-    return {"ok": True, "status": sched.status()}
+    return {"ok": True, "status": get_scheduler().start()}
 
 
 @router.post("/api/automation/stop")
 def api_automation_stop():
     """停止（会请求中断正在执行的作业；已完成记录保留）。"""
-    sched = get_scheduler()
-    sched.stop()
-    return {"ok": True, "status": sched.status()}
+    return {"ok": True, "status": get_scheduler().stop()}
 
 
 @router.post("/api/automation/pause")
 def api_automation_pause(body: _PauseBody):
-    sched = get_scheduler()
-    sched.pause(body.reason or "手动暂停")
-    return {"ok": True, "status": sched.status()}
+    return {"ok": True, "status": get_scheduler().pause(body.reason or "手动暂停")}
 
 
 @router.post("/api/automation/resume")
 def api_automation_resume():
-    sched = get_scheduler()
-    sched.resume()
-    return {"ok": True, "status": sched.status()}
+    return {"ok": True, "status": get_scheduler().resume()}
 
 
 @router.post("/api/automation/run-now")
@@ -92,9 +84,10 @@ def api_automation_run_now(body: _RunNowBody):
     task_type = (body.type or "").strip()
     if task_type and task_type not in TASK_TYPES:
         raise HTTPException(400, "未知任务类型：%s" % task_type)
-    r = get_scheduler().run_now(task_type, dry_run=bool(body.dry_run))
+    sched = get_scheduler()
+    r = sched.run_now(task_type, dry_run=bool(body.dry_run))
     return {"ok": bool(r.get("ok")), "message": r.get("message", ""),
-            "status": get_scheduler().status()}
+            "status": sched.status()}
 
 
 @router.get("/api/automation/route-stats")

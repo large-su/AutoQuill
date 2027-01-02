@@ -7,7 +7,7 @@
 | **状态** | 活跃 |
 | **说明** | 自动化模块（排班 / 配额 / 单次任务轴）的整体规划与决策记录 |
 
-> 状态：**讨论稿**（等你拍板第 9 节的决策点后转实施；实施细节可能随真机探针调整）。
+> 保留当时的设计取舍。V8 的排班、创作和发布路径见[重构与验证记录](V8-ARCHITECTURE.md)。
 > 目标读者：本项目的开发者 / AI 会话。用户视角说明见 README，架构说明见 DEVELOPER.md。
 
 ---
@@ -53,11 +53,11 @@
 
 | 能力 | 现状 | 复用方式 |
 |---|---|---|
-| 任务执行器 | `webui/run_manager.TaskRunner`（start/stop/status/看门狗/模式分发） | 自动化调度器**入队到它**，不另起执行栈 |
-| 浏览器互斥 | `webui/browser_tasks.browser_busy()` + 四个后台任务状态 | 现成的「冲突排队」原语，扩展到自动化任务 |
+| 任务执行器 | `workflows/runner.TaskRunner`（start/stop/status/看门狗/模式分发） | 自动化调度器**入队到它**，不另起执行栈 |
+| 浏览器互斥 | `workflows/browser_tasks.browser_busy()` + 四个后台任务状态 | 现成的「冲突排队」原语，扩展到自动化任务 |
 | 全链路撰写 | `workflows/base.py` 的 run_single / run_batch / run_clean（经典/纯净、多轮） | 直接作为一个任务类型调用 |
 | 发布写回答 | `applications/zhihu_story/browser_write.publish_story()`（编辑器通道 + 服务端草稿 API 确认） | 写草稿链路；「发布草稿箱」已在同文件扩展为 `list_draft_cards()` / `publish_draft()`（M2） |
-| 草稿箱/看板 | `webui/drafts.py` / `webui/published.py`（抓取/筛选/删除快照） | 作为「刷新快照」任务与配额数据源 |
+| 草稿箱/看板 | `workflows/creator/drafts.py` / `workflows/creator/published.py`（抓取/筛选/删除快照） | 作为「刷新快照」任务与配额数据源 |
 | 登录态与失效识别 | `browser_adapter.page_needs_login/verify_zhihu_login` + 设置里的「知乎账号」 | 自动化前置检查 + 需要人工时托盘通知 |
 | 台账 | `data/state/published_topics.jsonl`、`story_performance.jsonl` | 幂等与配额统计的补充数据源 |
 | 进程与窗口 | `tools/launcher.py`（pywebview/WinForms，已能拿到 `window.native.Handle`） | 托盘常驻的落点（M4 spike 验证） |
@@ -294,4 +294,3 @@ dry_run         只演练不真做（首次启用默认开）
 工作流读取；控制台手点的经典/纯净/批量链路从不写上下文，钩子第一行即返回，连浏览器都不碰。
 三道保险：执行器 `try/finally` 清理、上下文 2 小时过期、`tests/test_checkin.py` 的源码级守护测试
 （扫描全仓库，只允许 `automation/executor.py` 写上下文）。
-

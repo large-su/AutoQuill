@@ -5,7 +5,7 @@ import unittest
 from unittest import mock
 
 from web_drivers import browser_pool
-from webui import run_manager
+from workflows import runner as run_manager
 from webui.run_manager import TaskRunner, _RunSpec
 
 
@@ -90,13 +90,14 @@ class TaskRunnerCancellationTest(unittest.TestCase):
         runner = TaskRunner()
         runner._set_state("running", "test")
         reset, close = self._cleanup_patches()
-        with mock.patch("webui.run_manager._llm_configured", return_value=False), \
+        with mock.patch("workflows.runner._llm_configured", return_value=False), \
                 mock.patch("config.LLM_MODE", "api"), reset, close:
             runner._run_task(_RunSpec(mode="generate"))
         status = runner.status()
         self.assertEqual(status["state"], "error")
         self.assertEqual(status["guide_needed"], "api_key")
 
+    @mock.patch("config.LLM_MODE", "web")
     def test_terminal_state_waits_for_owned_cleanup(self):
         runner = TaskRunner()
         runner._set_state("running", "test")
@@ -173,9 +174,9 @@ class TaskRunnerCancellationTest(unittest.TestCase):
         control = {"id": None, "stop": threading.Event(), "finished": NoWait(),
                    "watchdog_stop": threading.Event(), "timeout": None}
         runner._set_state("running", "test")
-        run_manager._last_log_ts[0] = 0
-        with mock.patch("webui.run_manager.STALL_LIMIT", 0), \
-                mock.patch("webui.run_manager.time.time", return_value=1):
+        control["last_log_ts"] = 0
+        with mock.patch("workflows.runner.STALL_LIMIT", 0), \
+                mock.patch("workflows.runner.time.time", return_value=1):
             runner._watchdog(_RunSpec(mode="select"), control)
         self.assertIn("无进展", control["timeout"])
 

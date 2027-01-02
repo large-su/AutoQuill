@@ -3,7 +3,9 @@ import logging
 import time
 from urllib.parse import urlsplit
 
-from web_drivers.text_chat import ConfiguredTextChatDriver, generic_logged_in, generic_login
+from web_drivers.base import page_polls
+from web_drivers.account_status import account_entrypoints
+from web_drivers.text_chat import ConfiguredTextChatDriver
 
 log = logging.getLogger(__name__)
 PORTAL = "https://aizex.net/plusPool"
@@ -21,7 +23,7 @@ def enter_chat(context, portal_page, login=False, timeout=40):
     The verified origin lives only in this context, allowing independent chat
     tabs without repeatedly refreshing the portal's shared authorization.
     """
-    from web_drivers.browser_pool import _check_cancel, WebLoginRequired, WebLoginCheckError
+    from web_drivers.browser_pool import WebLoginRequired, WebLoginCheckError
     origin = getattr(context, '_aq_aizex_authorized_origin', None)
     if origin and is_chat_url(origin):
         portal_page.goto(origin, wait_until='domcontentloaded', timeout=20000)
@@ -31,23 +33,19 @@ def enter_chat(context, portal_page, login=False, timeout=40):
         except Exception:
             context._aq_aizex_authorized_origin = None
     portal_page.goto(PORTAL, wait_until='domcontentloaded', timeout=25000)
-    deadline = time.monotonic() + timeout
+    login_attempt_at = time.monotonic() + 3
     entry = portal_page.get_by_role('button', name='立即进入 Web 使用页面', exact=True)
-    while time.monotonic() < deadline:
-        _check_cancel()
+    for _ in page_polls(portal_page, seconds=timeout, interval_ms=300):
         if entry.count() and entry.is_visible():
             break
         if (not login and portal_page.locator('input[type="password"]').filter(visible=True).count()
-                and time.monotonic() > deadline - timeout + 3):
+                and time.monotonic() > login_attempt_at):
             raise WebLoginRequired('Aizex 中转站需要登录，请从中转站入口登录后再一键使用')
-        portal_page.wait_for_timeout(300)
     else:
         raise WebLoginCheckError('Aizex 中转站尚未确认授权入口，请打开网页检查登录或验证状态')
     previous = {page: page.url for page in context.pages}
     entry.click(timeout=6000)
-    deadline = time.monotonic() + 40
-    while time.monotonic() < deadline:
-        _check_cancel()
+    for _ in page_polls(portal_page, seconds=40, interval_ms=300):
         for page in context.pages:
             if page is portal_page or page not in previous or page.url != previous[page]:
                 if is_chat_url(page.url) and page.locator('#prompt-textarea').count():
@@ -56,7 +54,6 @@ def enter_chat(context, portal_page, login=False, timeout=40):
                     context._aq_aizex_authorized_origin = f'{parsed.scheme}://{parsed.netloc}/'
                     log.info('Aizex 一键使用已进入聊天站点：%s', urlsplit(page.url).hostname)
                     return page
-        portal_page.wait_for_timeout(300)
     states = []
     for page in context.pages:
         if page is portal_page or page not in previous or page.url != previous[page]:
@@ -111,11 +108,9 @@ class AizexDriver(ConfiguredTextChatDriver):
         # The fresh authorized landing page must contain no previous reply.
         if self._reply_count():
             page.get_by_role('link', name='创建新聊天', exact=True).filter(visible=True).first.click(timeout=5000)
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
+        for _ in page_polls(page):
             if not self._reply_count() and self._visible(self.input_selectors):
                 return self
-            page.wait_for_timeout(250)
         raise RuntimeError('Aizex 未能确认空白新聊天，已停止发送')
 
     def _detect_session_id(self):
@@ -146,9 +141,4 @@ class AizexDriver(ConfiguredTextChatDriver):
         return True
 
 
-def web_llm_logged_in(use_shared_browser=False):
-    return generic_logged_in('Aizex', {}, use_shared_browser=use_shared_browser)
-
-
-def login_web_flow(timeout=300):
-    return generic_login('Aizex', timeout)
+web_llm_logged_in, login_web_flow = account_entrypoints(AizexDriver.provider_name)

@@ -15,6 +15,9 @@ import math
 import re
 import time
 
+from core.zhihu_links import question_key
+from core.task_context import WebInteractionError, WorkflowCancelled, check_cancel
+
 log = logging.getLogger(__name__)
 
 _RADAR_HEADERS = {
@@ -23,7 +26,7 @@ _RADAR_HEADERS = {
 }
 
 _RADAR_CACHE_TTL = 900.0          # 15 分钟进程级缓存
-_RADAR_CACHE = {}                 # domain -> {"ts": monotonic, "records": [...]}
+_RADAR_CACHE = {}                 # domain -> {"ts": time.time(), "records": [...]}
 
 _DEFAULT_DOMAIN = "1000031"
 _MICRO_TITLE_RE = re.compile(
@@ -73,20 +76,12 @@ def clear_cache():
 # ============================================================
 
 def canonical_qid(value):
-    """从 qid / URL / 混合文本提取规范数字 qid；URL 优先匹配 /question/<id>。"""
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    m = re.search(r"/question/(\d+)", text)
-    if m:
-        return m.group(1)
-    if text.isdigit():
-        return text
-    m = re.search(r"(\d{5,})", text)
-    if m:
-        return m.group(1)
-    m = re.search(r"(\d+)", text)
-    return m.group(1) if m else ""
+    return question_key(value, prefer_long=True)
+
+
+def question_ids(values):
+    """跨来源按题号去重，保留旧 URL / 纯数字输入。"""
+    return {qid for value in values if (qid := canonical_qid(value))}
 
 
 def parse_rate_ratio(val):
@@ -239,16 +234,16 @@ def _normalize_observation(entry, pool, period):
     }
 
 
-def _slot_for(pool, period):
-    if pool == "recommend":
-        return "obs_recommend"
-    if pool == "potential":
-        return "obs_potential"
-    if period == "hour":
-        return "obs_hour"
-    if period == "week":
-        return "obs_week"
-    return "obs_day"
+_WINDOWS = {
+    "obs_hour": ("hot", "hour"),
+    "obs_day": ("hot", "day"),
+    "obs_week": ("hot", "week"),
+    "obs_potential": ("potential", "day"),
+    "obs_recommend": ("recommend", "day"),
+}
+_ANSWER_ORDER = ("obs_day", "obs_potential", "obs_recommend", "obs_hour", "obs_week")
+_FOLLOWER_ORDER = ("obs_recommend", "obs_potential", "obs_day", "obs_hour", "obs_week")
+_METRIC_ORDER = ("obs_day", "obs_potential", "obs_hour", "obs_week", "obs_recommend")
 
 
 def _merge_slot(old, new):
@@ -296,149 +291,55 @@ def _extract_qid(entry):
 
 
 def merge_radar_observations(raw_entries):
-    """按规范 qid 聚合原始雷达观测，保留分周期观测。
-
-    每个 qid 输出一条记录，包含 `obs_hour` / `obs_day` / `obs_week` /
-    `obs_potential` / `obs_recommend`（缺失为 None），以及合并后的
-    `followers` / `answers` / `is_hot` / `have_answer` 等字段。
-    """
+    """同一题在每个时间窗内独立合并，保留初次出现顺序，不能跨窗拼出日增量。"""
     grouped = {}
-    order = []
-    for entry in raw_entries or []:
-        if not isinstance(entry, dict):
+    for entry in raw_entries or ():
+        if not isinstance(entry, dict) or not (qid := _extract_qid(entry)):
             continue
-        qid = _extract_qid(entry)
-        if not qid:
-            continue
-        pool = _pool_of(entry)
-        period = _period_of(entry)
+        pool, period = _pool_of(entry), _period_of(entry)
         obs = _normalize_observation(entry, pool, period)
-        slot = _slot_for(pool, period)
-        rec = grouped.get(qid)
-        if rec is None:
-            rec = {
-                "qid": qid,
-                "title": "",
-                "href": "",
-                "obs_hour": None,
-                "obs_day": None,
-                "obs_week": None,
-                "obs_potential": None,
-                "obs_recommend": None,
-                "followers": None,
-                "answers": None,
-                "is_hot": False,
-                "have_answer": False,
-                "radar_pools": [],
-                "radar_periods": [],
-                "radar_source": "",
-            }
-            grouped[qid] = rec
-            order.append(qid)
-        rec[slot] = _merge_slot(rec.get(slot), obs)
-        if obs.get("title") and not rec.get("title"):
-            rec["title"] = obs["title"]
+        slot = "obs_" + (period if pool == "hot" else pool)
+        if qid not in grouped:
+            grouped[qid] = {"qid": qid, "title": "", "href": f"https://www.zhihu.com/question/{qid}",
+                            **dict.fromkeys(_WINDOWS)}
+        row = grouped[qid]
+        row[slot] = _merge_slot(row[slot], obs)
+        if not row["title"]:
+            row["title"] = obs["title"]
 
-    records = []
-    for qid in order:
-        rec = grouped[qid]
-        title = rec.get("title") or ""
-        href = f"https://www.zhihu.com/question/{qid}"
-        pools, periods = [], []
-        is_hot = False
-        have_answer = False
-        for slot, pool_name, period_name in (
-                ("obs_hour", "hot", "hour"),
-                ("obs_day", "hot", "day"),
-                ("obs_week", "hot", "week"),
-                ("obs_potential", "potential", "day"),
-                ("obs_recommend", "recommend", "day")):
-            obs = _obs(rec, slot)
-            if obs is None:
-                continue
-            pools.append(pool_name)
-            periods.append(period_name)
-            if pool_name in ("hot", "potential"):
-                is_hot = True
-            try:
-                if int(obs.get("hot_label_type") or 0) > 0:
-                    is_hot = True
-            except (TypeError, ValueError):
-                pass
-            if obs.get("have_answer") is True:
-                have_answer = True
-        followers = _pick_from_observations(
-            rec, "followers",
-            order=("obs_recommend", "obs_potential", "obs_day",
-                   "obs_hour", "obs_week"))
-        answers = _pick_from_observations(
-            rec, "answer_num",
-            order=("obs_day", "obs_potential", "obs_recommend",
-                   "obs_hour", "obs_week"))
-        if answers is None:
-            answers = _pick_from_observations(
-                rec, "answers",
-                order=("obs_day", "obs_potential", "obs_recommend",
-                       "obs_hour", "obs_week"))
-        if any(p == "hot" for p in pools):
-            source = "hot"
-        elif any(p == "potential" for p in pools):
-            source = "potential"
-        elif any(p == "recommend" for p in pools):
-            source = "recommend"
-        else:
-            source = ""
-        rec.update({
-            "title": title,
-            "href": href,
-            "followers": followers,
-            "answers": answers,
-            "is_hot": bool(is_hot),
-            "have_answer": bool(have_answer),
-            "radar_pools": sorted(set(pools)),
-            "radar_periods": sorted(set(periods)),
-            "radar_source": source,
-        })
-        records.append(rec)
-    return records
+    for row in grouped.values():
+        seen = [slot for slot in _WINDOWS if row[slot] is not None]
+        pools = {_WINDOWS[slot][0] for slot in seen}
+        answers = _pick_from_observations(row, "answer_num", _ANSWER_ORDER)
+        row.update(
+            followers=_pick_from_observations(row, "followers", _FOLLOWER_ORDER),
+            answers=answers if answers is not None else _pick_from_observations(row, "answers", _ANSWER_ORDER),
+            is_hot=_record_is_hot(row),
+            have_answer=any(row[slot].get("have_answer") is True for slot in seen),
+            radar_pools=sorted(pools),
+            radar_periods=sorted({_WINDOWS[slot][1] for slot in seen}),
+            radar_source=next((p for p in ("hot", "potential", "recommend") if p in pools), ""),
+        )
+    return list(grouped.values())
 
 
-# ============================================================
-# 机会评分（纯函数）
-# ============================================================
-
-def _positive_float(val):
-    if val is None or isinstance(val, bool):
+def nonnegative_float(value):
+    """未采集、无效值与实际的 0 必须区分。"""
+    if value is None or isinstance(value, bool):
         return None
     try:
-        num = float(val)
+        num = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
-    if not math.isfinite(num) or num <= 0:
-        return None
-    return num
+    return num if math.isfinite(num) and num >= 0 else None
 
 
-def _num_or_zero(val):
-    if val is None or isinstance(val, bool):
-        return 0.0
-    try:
-        num = float(val)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    return num if math.isfinite(num) and num > 0 else 0.0
+def positive_float(value):
+    return nonnegative_float(value) or None
 
 
-def _nonneg_float(val):
-    if val is None or isinstance(val, bool):
-        return None
-    try:
-        num = float(val)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    if not math.isfinite(num) or num < 0:
-        return None
-    return num
+def _num_or_zero(value):
+    return nonnegative_float(value) or 0.0
 
 
 def _paired_daily_metrics(record):
@@ -459,13 +360,13 @@ def _paired_daily_metrics(record):
         obs = _obs(record, slot)
         if obs is None:
             continue
-        raw_pv = _nonneg_float(obs.get("new_pv"))
+        raw_pv = nonnegative_float(obs.get("new_pv"))
         if raw_pv is None:
             continue
         daily_pv = raw_pv * scale
         if pv_cap is not None:
             daily_pv = min(daily_pv, pv_cap)
-        raw_na = _nonneg_float(obs.get("new_answer_num"))
+        raw_na = nonnegative_float(obs.get("new_answer_num"))
         daily_na = (raw_na * scale) if raw_na is not None else None
         return daily_pv, daily_na, conf, src
     return None, None, 0.0, None
@@ -511,9 +412,7 @@ def _daily_upvotes(record):
 
 
 def _answer_num(record):
-    value = _pick_from_observations(
-        record, "answer_num",
-        order=("obs_day", "obs_potential", "obs_recommend", "obs_hour", "obs_week"))
+    value = _pick_from_observations(record, "answer_num", _ANSWER_ORDER)
     if value is None:
         value = record.get("answers")
     return _to_int_or_none(value)
@@ -527,14 +426,12 @@ def _daily_new_answers(record):
     # 仅在完全无实时 PV 窗口时，按单一推荐观测读取
     rec = _obs(record, "obs_recommend")
     if rec and rec.get("new_answer_num") is not None:
-        return _nonneg_float(rec.get("new_answer_num"))
+        return nonnegative_float(rec.get("new_answer_num"))
     return None
 
 
 def _recommend_fallback_score(record):
-    followers = _pick_from_observations(
-        record, "followers",
-        order=("obs_recommend", "obs_potential", "obs_day", "obs_hour", "obs_week"))
+    followers = _pick_from_observations(record, "followers", _FOLLOWER_ORDER)
     if followers is None:
         followers = record.get("followers")
     answers = _answer_num(record)
@@ -567,7 +464,7 @@ def compute_opportunity_score(record, pool_daily_pvs=None):
     values = []
     if pool_daily_pvs:
         for raw in pool_daily_pvs:
-            val = _positive_float(raw)
+            val = positive_float(raw)
             if val is not None:
                 values.append(val)
     if values:
@@ -777,24 +674,13 @@ def is_narrative_story_reference(answer_text, min_chars=1200):
 # 只读 API 抓取 + 15 分钟进程级缓存
 # ============================================================
 
-def _check_cancel_if_available():
-    try:
-        from web_drivers.browser_pool import WorkflowCancelled, _check_cancel
-    except Exception:
-        return
-    try:
-        _check_cancel()
-    except WorkflowCancelled:
-        raise
-    except Exception:
-        log.debug("热题雷达取消检查失败（忽略）", exc_info=True)
-
-
 def _safe_get_data(browser, url):
     """只读 GET 并校验 JSON 结构；任何异常都返回空列表（非致命）。"""
     try:
         request = browser.context.request
         resp = request.get(url, headers=dict(_RADAR_HEADERS), timeout=8000)
+    except (WebInteractionError, WorkflowCancelled):
+        raise
     except Exception as exc:
         log.debug("热题雷达请求失败 %s：%s", url, exc)
         return []
@@ -815,29 +701,20 @@ def _safe_get_data(browser, url):
 
 def _radar_requests(domain):
     base = "https://www.zhihu.com/api/v4/creators"
-    domain = str(domain)
     urls = []
-    for offset in (0, 20, 40):
-        urls.append((f"{base}/rank/hot?domain={domain}&period=day&limit=20&offset={offset}",
-                     "hot", "day"))
-    for offset in (0, 20):
-        urls.append((f"{base}/rank/hot?domain={domain}&period=hour&limit=20&offset={offset}",
-                     "hot", "hour"))
-    for offset in (0, 20):
-        urls.append((f"{base}/rank/hot?domain={domain}&period=week&limit=20&offset={offset}",
-                     "hot", "week"))
-    urls.append((f"{base}/rank/potential?domain={domain}&period=day&limit=20&offset=0",
-                 "potential", "day"))
-    for offset in (0, 20):
-        urls.append((f"{base}/question_route/author_related/recommend?limit=20&offset={offset}",
-                     "recommend", "day"))
+    for pool, period, pages in (("hot", "day", 3), ("hot", "hour", 2), ("hot", "week", 2),
+                                ("potential", "day", 1), ("recommend", "day", 2)):
+        prefix = (f"{base}/question_route/author_related/recommend?" if pool == "recommend" else
+                  f"{base}/rank/{pool}?domain={domain}&period={period}&")
+        for offset in range(0, pages * 20, 20):
+            urls.append((f"{prefix}limit=20&offset={offset}", pool, period))
     return urls
 
 
 def _fetch_raw_entries(browser, domain):
     raw = []
     for url, pool, period in _radar_requests(domain):
-        _check_cancel_if_available()
+        check_cancel()
         items = _safe_get_data(browser, url)
         for item in items:
             if not isinstance(item, dict):
@@ -849,118 +726,60 @@ def _fetch_raw_entries(browser, domain):
     return raw
 
 
-def _first_obs_value(record, field):
-    for key in ("obs_day", "obs_potential", "obs_hour", "obs_week", "obs_recommend"):
-        obs = _obs(record, key)
-        if obs is not None and obs.get(field) is not None:
-            return obs[field]
-    return None
+def _radar_records(browser, domain, refresh):
+    now = time.time()
+    cached = _RADAR_CACHE.get(domain)
+    if not refresh and cached and 0 <= now - cached["ts"] < _RADAR_CACHE_TTL:
+        return cached["records"]
+    try:
+        entries = _fetch_raw_entries(browser, domain)
+    except (WorkflowCancelled, WebInteractionError):
+        raise
+    except Exception as exc:
+        log.warning("热题雷达抓取失败（回退 DOM 推荐页）：%s", exc)
+        return []
+    records = merge_radar_observations(entries)
+    if records:
+        _RADAR_CACHE[domain] = {"ts": now, "records": records}
+    return records
+
+
+def _radar_candidate(record, daily_pvs):
+    daily_pv, confidence, source = _normalized_daily_pv(record)
+    metrics = {k: _pick_from_observations(record, k, _METRIC_ORDER)
+               for k in ("new_pv", "new_upvote_num", "new_answer_num")}
+    return {
+        **{k: record[k] for k in ("qid", "href", "followers", "answers", "is_hot", "radar_source")},
+        "title": record["title"].strip(),
+        "daily_pv": daily_pv,
+        "daily_new_answers": _daily_new_answers(record),
+        **metrics,
+        "opportunity_score": compute_opportunity_score(record, pool_daily_pvs=daily_pvs),
+        "radar_meta": {
+            "qid": record["qid"], "daily_pv": daily_pv, "pv_source": source, "confidence": confidence,
+            "pools": list(record["radar_pools"]), "periods": list(record["radar_periods"]),
+            "new_pv": metrics["new_pv"], "is_hot": record["is_hot"], "have_answer": record["have_answer"],
+            **{key: record[key] for key in _WINDOWS},
+        },
+    }
 
 
 def fetch_radar_candidates(browser, avoid=None, *, domain=None, force_refresh=False,
                            answered_qids_out=None):
-    """拉取并返回热题雷达候选（兼容 _select_batch 的候选字典结构）。
-
-    answered_qids_out: 可选 set，收集雷达明确标为 have_answer=True 的 qid，
-    供多源召回层做全局排除（防止已答题从 DOM 推荐页或作者池重进）。
-    """
-    try:
-        from config import story as story_config
-    except Exception:
-        story_config = None
+    """按完整雷达池归一化，已答题传给其他来源共同排除。"""
     if domain is None:
-        domain = getattr(story_config, "TOPIC_RADAR_STORY_DOMAIN", _DEFAULT_DOMAIN)
-    domain = str(domain or _DEFAULT_DOMAIN)
-
-    now = time.time()
-    cached = _RADAR_CACHE.get(domain)
-    records = None
-    if (not force_refresh and isinstance(cached, dict)
-            and now - float(cached.get("ts") or 0.0) < _RADAR_CACHE_TTL):
-        records = cached.get("records")
-    if records is None:
-        try:
-            raw_entries = _fetch_raw_entries(browser, domain)
-        except Exception as exc:      # noqa: BLE001 雷达失败绝不拖垮主流程
-            try:
-                from web_drivers.browser_pool import (
-                    WebInteractionError, WorkflowCancelled)
-                if isinstance(exc, (WorkflowCancelled, WebInteractionError)):
-                    raise
-            except ImportError:
-                pass
-            log.warning("热题雷达抓取失败（回退 DOM 推荐页）：%s", exc)
-            raw_entries = []
-        records = merge_radar_observations(raw_entries)
-        if records:
-            _RADAR_CACHE[domain] = {"ts": now, "records": records}
-
+        from config import story
+        domain = getattr(story, "TOPIC_RADAR_STORY_DOMAIN", _DEFAULT_DOMAIN)
+    records = _radar_records(browser, str(domain or _DEFAULT_DOMAIN), force_refresh)
     avoid_set = set(avoid or ())
-    avoid_qids = {canonical_qid(item) for item in avoid_set}
-    avoid_qids.discard("")
-
-    daily_pvs = []
-    for record in records:
-        pv, _conf, _source = _normalized_daily_pv(record)
-        if pv is not None:
-            daily_pvs.append(pv)
-
+    avoid_qids = question_ids(avoid_set)
+    daily_pvs = [pv for row in records if (pv := _normalized_daily_pv(row)[0]) is not None]
     candidates = []
-    for record in records:
-        qid = str(record.get("qid") or "")
-        if record.get("have_answer") is True:
-            if isinstance(answered_qids_out, set) and qid:
+    for row in records:
+        qid = row["qid"]
+        if row["have_answer"]:
+            if isinstance(answered_qids_out, set):
                 answered_qids_out.add(qid)
-            continue
-        title = (record.get("title") or "").strip()
-        if not qid or not title:
-            continue
-        href = record.get("href") or f"https://www.zhihu.com/question/{qid}"
-        if href in avoid_set or qid in avoid_qids:
-            continue
-        daily_pv, confidence, pv_source = _normalized_daily_pv(record)
-        daily_new_answers = _daily_new_answers(record)
-        score = compute_opportunity_score(record, pool_daily_pvs=daily_pvs)
-        day_obs = _obs(record, "obs_day") or {}
-        new_pv = day_obs.get("new_pv")
-        if new_pv is None:
-            new_pv = _first_obs_value(record, "new_pv")
-        candidate = {
-            "title": title,
-            "href": href,
-            "qid": qid,
-            "followers": record.get("followers"),
-            "answers": record.get("answers"),
-            "is_hot": bool(record.get("is_hot")),
-            "radar_source": record.get("radar_source") or "",
-            "daily_pv": daily_pv,
-            "daily_new_answers": daily_new_answers,
-            "new_pv": new_pv,
-            "new_upvote_num": _first_obs_value(record, "new_upvote_num"),
-            "new_answer_num": _first_obs_value(record, "new_answer_num"),
-            "opportunity_score": score,
-            "radar_meta": {
-                "qid": qid,
-                "daily_pv": daily_pv,
-                "pv_source": pv_source,
-                "confidence": confidence,
-                "pools": list(record.get("radar_pools") or []),
-                "periods": list(record.get("radar_periods") or []),
-                "new_pv": new_pv,
-                "is_hot": bool(record.get("is_hot")),
-                "have_answer": bool(record.get("have_answer")),
-                "obs_hour": record.get("obs_hour"),
-                "obs_day": record.get("obs_day"),
-                "obs_week": record.get("obs_week"),
-                "obs_potential": record.get("obs_potential"),
-                "obs_recommend": record.get("obs_recommend"),
-            },
-        }
-        candidates.append(candidate)
-    candidates.sort(
-        key=lambda c: (
-            -float(c.get("opportunity_score") or 0.0),
-            -float(c.get("daily_pv") or 0.0),
-        )
-    )
-    return candidates
+        elif row["title"].strip() and row["href"] not in avoid_set and qid not in avoid_qids:
+            candidates.append(_radar_candidate(row, daily_pvs))
+    return sorted(candidates, key=lambda q: (q["opportunity_score"] or 0, q["daily_pv"] or 0), reverse=True)

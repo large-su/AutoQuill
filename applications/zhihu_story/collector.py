@@ -12,13 +12,14 @@
 # get_author_answer / eval_js），不触碰私有实现。
 # ============================================================
 
-import json
+from collections import Counter
 import logging
-import os
 import time
 
 log = logging.getLogger(__name__)
 
+from core.file_lock import exclusive_file_lock
+from core.jsonl import append_row, iter_rows, remove_rows
 from core.paths import data as _data_path
 
 STORY_LIB = _data_path("data", "collected_stories.jsonl")
@@ -43,55 +44,59 @@ _SCROLL_LOAD_JS = r"""
 
 
 def _norm_url(url):
-    """答案链接规范化（去 hash/query），保证去重键跨通道一致。"""
-    if not url:
-        return ""
-    url = url.split("#")[0]
-    return url.split("?")[0]
+    """答案链接去掉查询参数和锚点，旧记录仍可用来去重。"""
+    return str(url or "").partition("#")[0].partition("?")[0]
+
+
+def _record_url(record):
+    footer = record.get("footer")
+    nested = footer.get("answer_url") if isinstance(footer, dict) else None
+    return _norm_url(nested or record.get("answer_url"))
 
 
 def iter_collected_stories(out_file=None):
-    """逐条读取采集库 JSONL（跳过空行/坏行），yield 每条记录 dict。
+    yield from iter_rows(out_file or STORY_LIB)
 
-    采集库统一读取入口（collector 采集写入、author_profiler 读样本、
-    webui storylib/profile-sources 读列表共用同一格式）。"""
-    out_file = out_file or STORY_LIB
-    if not os.path.exists(out_file):
-        return
-    with open(out_file, encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                continue
+
+def append_story(record, out_file=None):
+    path = out_file or STORY_LIB
+    with exclusive_file_lock(f"{path}.lock"):
+        append_row(path, record)
+
+
+def delete_stories(*, author="", url=""):
+    """控制台和命令行写入共享锁，清理时只移除明确命中的行。"""
+    target = _norm_url(url)
+
+    def selected(row):
+        if author:
+            return str(row.get("author") or "").strip() == author
+        return target and _record_url(row) == target
+
+    with exclusive_file_lock(f"{STORY_LIB}.lock"):
+        return remove_rows(STORY_LIB, selected)
+
+
+def _library_index(out_file):
+    urls, counts = set(), Counter()
+    for record in iter_collected_stories(out_file):
+        url = _record_url(record)
+        if url:
+            urls.add(url)
+        author = str(record.get("author") or "").strip()
+        if author:
+            counts[author] += 1
+    return urls, dict(counts)
 
 
 def load_done_urls(out_file):
-    """从已有 JSONL 读出已采集的 answer_url（断点续采集合）。"""
-    done = set()
-    for rec in iter_collected_stories(out_file):
-        footer = rec.get("footer") or {}
-        url = _norm_url(footer.get("answer_url") or rec.get("answer_url"))
-        if url:
-            done.add(url)
-    return done
+    return _library_index(out_file)[0]
 
 
 def load_author_counts(out_file):
-    """统计库中各作者的现有篇数（新作者判定与追加日志用）。"""
-    counts = {}
-    for rec in iter_collected_stories(out_file):
-        author = (rec.get("author") or "").strip()
-        if author:
-            counts[author] = counts.get(author, 0) + 1
-    return counts
+    return _library_index(out_file)[1]
 
 
-# 昵称里常见的不可见字符（零宽空格等），页面渲染可见但会污染
-# 作者名/建档文件名，识别后一律剥离
 _ZERO_WIDTH_CHARS = "​‌‍⁠﻿"
 
 
@@ -138,8 +143,8 @@ def _scroll_load_more(browser, url, done, seen):
         while time.time() < deadline:
             _check_cancel()
             links = browser.eval_js(_AUTHOR_LINKS_JS) or []
-            if any(_norm_url(l.get("href")) not in done
-                   and _norm_url(l.get("href")) not in seen for l in links):
+            if any((href := _norm_url(link.get("href"))) and href not in done and href not in seen
+                   for link in links):
                 return links
             time.sleep(0.8)
     return []
@@ -168,13 +173,11 @@ def collect_author_stories(url, count=10, min_length=None,
     if browser is None:
         from applications.zhihu_story.browser_adapter import get_browser
         browser = get_browser()
-    from applications.zhihu_story.browser_adapter import (
-        _AUTHOR_LINKS_JS, _check_cancel)
+    from applications.zhihu_story.browser_adapter import _check_cancel
 
     if progress:
-        progress(f"已采集库去重加载中…")
-    done = load_done_urls(out_file)
-    counts = load_author_counts(out_file)
+        progress("正在载入采集库…")
+    done, counts = _library_index(out_file)
     log.info("采集启动：%s（本次最多新增 %d 篇，已有 %d 篇去重）",
              url, count, len(done))
 
@@ -190,9 +193,8 @@ def collect_author_stories(url, count=10, min_length=None,
     seen = set()
     while len(collected) < count:
         _check_cancel()
-        fresh = [l for l in links
-                 if _norm_url(l.get("href")) not in done
-                 and _norm_url(l.get("href")) not in seen]
+        fresh = [link for link in links if (href := _norm_url(link.get("href")))
+                 and href not in done and href not in seen]
         if not fresh:
             links = _scroll_load_more(browser, url, done, seen)
             if not links:
@@ -204,6 +206,9 @@ def collect_author_stories(url, count=10, min_length=None,
             if len(collected) >= count:
                 break
             href = _norm_url(link.get("href"))
+            if not href or href in seen or href in done:
+                continue
+            _check_cancel()
             seen.add(href)
             data = browser.get_author_answer(href, author,
                                              min_length=min_length)
@@ -220,10 +225,8 @@ def collect_author_stories(url, count=10, min_length=None,
                 "footer": footer,
                 "collected_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             }
-            with open(out_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
-            if _norm_url(footer.get("answer_url")):
-                done.add(_norm_url(footer.get("answer_url")))
+            append_story(record, out_file)
+            done.add(_record_url(record) or href)
             log.info("  ✓ [%d/%d] %s（%d 字，赞同=%s）",
                      len(collected) + 1, count,
                      record["title"][:32], len(record["answer"]),

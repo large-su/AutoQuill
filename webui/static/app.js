@@ -1,9 +1,4 @@
-
 "use strict";
-
-const $ = (id) => document.getElementById(id);
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g,
-  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 const STATE_TEXT = {
   idle: "空闲", running: "运行中", stopping: "停止中",
@@ -22,12 +17,10 @@ const CFG_LABELS = {
   MAX_TOPIC_RETRY: "选题重试",
   ENABLE_STORY_FILTER: "故事过滤", ENABLE_MATERIAL_LIKES_GATE: "点赞门槛",
   MATERIAL_MIN_LIKES: "最低点赞",
-  KB_ENABLE: "知识库",
 };
 
 let es = null;
 let currentMode = "extract";
-let genChars = 0;
 let formatScore = null;
 let genMode = null;
 let browserHeadless = false;
@@ -38,9 +31,8 @@ let taskState = "idle";
 function setState(state, message, guide) {
   taskState = state;
   const pill = $("statusPill");
-  pill.className = "status-pill " + (state === "running" ? "running" : state);
+  pill.className = "status-pill " + state;
   $("statusText").textContent = STATE_TEXT[state] || state;
-  if (message && state !== "running") $("statusText").textContent = STATE_TEXT[state] || state;
   $("btnRun").disabled = (state === "running" || state === "stopping");
   $("btnStop").disabled = !(state === "running" || state === "stopping");
   const logBtn = $("btnLogDrawerToggle");
@@ -79,16 +71,15 @@ async function showSetupGuide(need) {
   const ready = need === "api_key" ? !!st.llm_configured
                                    : !!st.web_llm_logged_in;
   if (ready) {
-    manualGuideOpen = false;
     hideSetupWizard();  // loadSetupStatus 内部可能已显示引导窗，关掉
     return;
   }
   // loadSetupStatus 可能已因整体配置完成而自动收尾关闭窗口——重新打开
   manualGuideOpen = true;
   $("setupMask").classList.add("show");
-  renderModeCardState(setupCache);
-  selectModeCard(setupCache);
-  const wd = (setupCache && setupCache.web_driver) || "网页版大模型";
+  renderModeCardState(st);
+  selectModeCard(st);
+  const wd = st.web_driver || "网页版大模型";
   showStStatus(need === "api_key"
     ? "API 模式需要先配置 API Key（见引导窗口）"
     : "Web 模式需要先登录" + wd + " 网页版（见引导窗口）", "err");
@@ -113,26 +104,42 @@ function applyTaskProgress(p) {
   }
 }
 
-async function pollTaskProgress() {
-  if (document.hidden && taskState !== "running") return;
-  // SSE 断连时（任务由命令行/其他页面触发）轮询 /api/status 兜底：
-  // 以服务端状态为准同步本地状态，并应用当前阶段进度
+function renderTaskResult({ context, story }) {
+  if (context && (context.title || context.profile || context.collect)) renderContext(context);
+  if (story?.text) renderStory(story, context?.title || null);
+}
+
+function refreshTaskLists() {
+  loadStories();
+  loadAuthors();
+  loadProfileSources();
+}
+
+// 启动和轮询复用 /api/status 的完整响应。SSE 先到时不允许旧查询回退任务状态。
+let statusVersion = 0;
+let statusPending = false;
+async function pollTaskProgress(initial = false, resultOnly = false) {
+  if (!resultOnly && (statusPending || (!initial && document.hidden && taskState !== "running"))) return;
+  const revision = statusVersion;
+  statusPending = true;
   try {
-    const r = await fetch("/api/status");
-    const st = await r.json();
-    if (st.state !== taskState) {
-      setState(st.state, st.message, st.guide_needed);
-      if (st.state === "running") {
-        if (!es) connectSSE();
-      } else {
-        refreshStatus();
-        loadStories();
-        loadAuthors();
-        loadProfileSources();
-      }
+    const st = await getJson("/api/status");
+    if (revision !== statusVersion) return;
+    if (resultOnly) return renderTaskResult(st);
+    const changed = taskState !== st.state;
+    if (initial || changed) setState(st.state, st.message, st.guide_needed);
+    if (st.state === "running") {
+      if (!es) connectSSE();
+      if (st.progress) applyTaskProgress(st.progress);
+    } else if (initial || changed) {
+      renderTaskResult(st);
+      if (!initial) refreshTaskLists();
     }
-    if (st.state === "running" && st.progress) applyTaskProgress(st.progress);
-  } catch (e) { /* ignore */ }
+  } catch (_) {
+    if (initial && revision === statusVersion) setState("error", "无法连接后端");
+  } finally {
+    if (revision === statusVersion) statusPending = false;
+  }
 }
 
 setInterval(pollTaskProgress, 5000);
@@ -142,8 +149,8 @@ setInterval(pollTaskProgress, 5000);
 async function loadLogHistory() {
   if (window.__logCleared) return;  // 用户已手动清空：不回放历史，只显示清空后的新日志
   try {
-    const r = await fetch("/api/logs/latest?lines=150");
-    const d = await r.json();
+    const d = await getJson("/api/logs/latest?lines=150");
+    if (window.__logCleared) return;
     if (d.path) $("logFile").textContent = "日志文件：" + d.path.split(/[\\/]/).pop();
     (d.lines || []).forEach((ln) => {
       if (ln.trim()) {
@@ -173,41 +180,19 @@ function clearLog() {
   window.__logCleared = true;  // 本次会话内不再回放历史日志，新日志从头开始
 }
 
-function copyLog() {
-  const box = $("logBox");
-  const text = [...box.querySelectorAll(".log-line")].map((l) => l.textContent).join("\n");
-  if (!text) { showStStatus("日志为空", "err"); return; }
-  const lines = text.split("\n").length;
-  const ok = () => showStStatus(`日志已复制（${lines} 行）`, "ok");
-  const fail = () => showStStatus("复制失败：剪贴板不可用", "err");
-  // 主路径：Clipboard API（要求页面焦点）
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(ok, () => legacyCopy(text) ? ok() : fail());
-  } else {
-    legacyCopy(text) ? ok() : fail();
-  }
-}
-
-function legacyCopy(text) {
-  // 后备：execCommand 复制（无焦点/旧环境仍可用）
-  try {
-    const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
-    const done = document.execCommand("copy");
-    ta.remove();
-    return done;
-  } catch (e) { return false; }
+async function copyLog() {
+  const lines = Array.from($("logBox").querySelectorAll(".log-line"), (line) => line.textContent);
+  const text = lines.join("\n");
+  if (!text) return showStStatus("日志为空", "err");
+  if (await copyText(text)) showStStatus('日志已复制（' + text.split("\n").length + ' 行）', "ok");
+  else showStStatus("复制失败：剪贴板不可用", "err");
 }
 
 $("btnLogClear").addEventListener("click", clearLog);
 $("btnLogCopy").addEventListener("click", copyLog);
 
 function handleLogEvent(ev, cls) {
+  if (!ev.data) return;  // EventSource 断线重连的 error 事件没有业务数据。
   const payload = JSON.parse(ev.data);
   addLog(payload.raw || payload.text, cls);
 }
@@ -278,8 +263,7 @@ const STORY_MAX_VISIBLE = 10;
 
 async function loadStories() {
   try {
-    const r = await fetch("/api/stories");
-    const data = await r.json();
+    const data = await getJson("/api/stories");
     const list = $("storyList");
     if (!data.stories.length) {
       list.innerHTML = '<div class="empty-note">暂无故事（运行后自动生成）</div>';
@@ -294,7 +278,7 @@ async function loadStories() {
       btn.textContent = `展开全部（共 ${all.length} 条）`;
       btn.onclick = () => {
         btn.remove();
-        renderStoryItems(all);
+        renderStoryItems(all.slice(STORY_MAX_VISIBLE));
       };
       list.appendChild(btn);
     }
@@ -318,12 +302,13 @@ function renderStoryItems(stories) {
 
 async function openStory(name) {
   try {
-    const r = await fetch("/api/story?name=" + encodeURIComponent(name));
-    const data = await r.json();
+    const data = await getJson("/api/story?name=" + encodeURIComponent(name));
     $("modalName").textContent = data.name;
     $("modalBody").textContent = data.text;
     $("modalMask").classList.add("show");
-  } catch (e) { /* ignore */ }
+  } catch (e) {
+    addLog("读取历史故事失败：" + e.message, "error");
+  }
 }
 
 /* ---------- 配置速览 ---------- */
@@ -367,9 +352,9 @@ function initTunables() {
       select.addEventListener("change", () => saveTunable(k, select));
     } else {
       input.addEventListener("keydown", (e) => {
-        if (e.key === "Enter") { saveTunable(k, input, null); input.blur(); }
+        if (e.key === "Enter") input.blur();
       });
-      input.addEventListener("blur", () => saveTunable(k, input, null));
+      input.addEventListener("blur", () => saveTunable(k, input));
     }
     box.appendChild(row);
   });
@@ -378,21 +363,13 @@ function initTunables() {
 async function saveTunable(key, input) {
   const val = key === "STORY_EDITOR_ENABLE" ? (input.value === "1" ? 1 : 0) : parseInt(input.value, 10);
   if (!Number.isInteger(val)) { showStStatus("请输入整数", "err"); return; }
-  const prev = input.value;
   input.disabled = true;
   try {
-    const r = await fetch("/api/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ key, value: val }),
-    });
-    if (!r.ok) throw new Error((await r.json()).detail || "保存失败");
-    const d = await r.json();
+    const d = await postJson("/api/config", { key, value: val });
     addLog(`创作参数 ${CFG_LABELS[key] || key} → ${d.value}`, "result");
     showStStatus(`${CFG_LABELS[key] || key} → ${d.value}`, "ok");
     loadConfig();
   } catch (e) {
-    input.value = prev;
     showStStatus("保存失败：" + e.message, "err");
   } finally {
     input.disabled = false;
@@ -401,8 +378,7 @@ async function saveTunable(key, input) {
 
 async function loadConfig() {
   try {
-    const r = await fetch("/api/config");
-    const cfg = await r.json();
+    const cfg = await getJson("/api/config");
     const grid = $("cfgGrid");
     grid.innerHTML = "";
     Object.entries(CFG_LABELS).forEach(([k, label]) => {
@@ -410,7 +386,7 @@ async function loadConfig() {
       let v = cfg[k];
       const cls = (typeof v === "boolean") ? (v ? "on" : "off") : "";
       let txt = (typeof v === "boolean") ? (v ? "开" : "关") : String(v);
-      if (k === "QUESTION_SOURCE") txt = ({recommend: "推荐话题", invited: "邀请回答", custom: "自选问题"})[v] || txt;
+      if (k === "QUESTION_SOURCE") txt = QUESTION_SOURCE_LABELS[v] || txt;
       const cell = document.createElement("div");
       cell.className = "cfg-cell";
       cell.innerHTML = `<div class="k">${esc(label)}</div><div class="v ${cls}">${esc(txt)}</div>`;
@@ -433,63 +409,37 @@ const providerSel = $("providerSel");
 const modelSel = $("modelSel");
 let modelProviders = [];
 let modelCurrent = null;
-let modelDirty = false;
+function fillOptions(select, values) {
+  select.replaceChildren(...values.map(value => new Option(value, value)));
+}
 
 async function loadModels() {
   try {
-    const r = await fetch("/api/models");
-    const data = await r.json();
+    const data = await getJson("/api/models");
+    if (!data.providers?.length) return;
     modelProviders = data.providers;
     modelCurrent = data.current;
-    if (!modelProviders.length) return;
     $("modelRow").hidden = false;
-    providerSel.innerHTML = "";  // 重复加载（如保存 key 后）时先清空再填充
-    modelProviders.forEach((p) => {
-      const opt = document.createElement("option");
-      opt.value = p.name;
-      opt.textContent = p.name;
-      providerSel.appendChild(opt);
-    });
-    providerSel.value = modelCurrent.provider;
-    renderModelOptions();
-    modelSel.value = modelCurrent.model_id;
-    // 顺手同步首启引导里的 provider 下拉，避免重复请求 /api/models
-    const setupSel = $("setupProviderSel");
-    if (setupSel) {
-      setupSel.innerHTML = "";
-      modelProviders.forEach((p) => {
-        const opt = document.createElement("option");
-        opt.value = p.name;
-        opt.textContent = p.name;
-        setupSel.appendChild(opt);
-      });
-      if (modelCurrent) setupSel.value = modelCurrent.provider;
+    const providers = modelProviders.map(provider => provider.name);
+    for (const select of [providerSel, $("setupProviderSel")]) {
+      if (!select) continue;
+      fillOptions(select, providers);
+      if (modelCurrent) select.value = modelCurrent.provider;
     }
-  } catch (e) { /* 配置不可用时不显示选择器 */ }
+    renderModelOptions();
+    if (modelCurrent) modelSel.value = modelCurrent.model_id;
+  } catch (_) { /* 配置不可用时不显示选择器 */ }
 }
 
 function renderModelOptions() {
-  const p = modelProviders.find((x) => x.name === providerSel.value);
-  modelSel.innerHTML = "";
-  (p ? p.models : []).forEach((m) => {
-    const opt = document.createElement("option");
-    opt.value = m.id;
-    opt.textContent = m.id;
-    modelSel.appendChild(opt);
-  });
-  modelDirty = true;
+  const provider = modelProviders.find(item => item.name === providerSel.value);
+  fillOptions(modelSel, (provider?.models || []).map(model => model.id));
 }
 
 /* 模型切换：修改即自动保存（切 provider 时自动选其默认模型一并提交） */
 let _modelSubmitTimer = null;
 async function applyModel() {
-  const r = await fetch("/api/model", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ provider: providerSel.value, model_id: modelSel.value }),
-  });
-  const data = await r.json();
-  if (!r.ok) throw new Error(data.detail || r.status);
+  const data = await postJson("/api/model", { provider: providerSel.value, model_id: modelSel.value });
   modelCurrent = data.effective;
   loadConfig();
   addLog(`模型已切换 → ${data.effective.provider} / ${data.effective.api_model}`, "result");
@@ -513,7 +463,7 @@ providerSel.addEventListener("change", () => {
   renderModelOptions();
   queueModelSubmit();
 });
-modelSel.addEventListener("change", () => { queueModelSubmit(); });
+modelSel.addEventListener("change", queueModelSubmit);
 
 const strategyHints = {
   v730: "阅读最多两篇完整原作，自主构思，一次写完初稿。",
@@ -532,12 +482,8 @@ function syncStrategy(value) {
 strategySelect?.addEventListener("change", async () => {
   strategySelect.disabled = true;
   try {
-    const r = await fetch("/api/writing-strategy", {
-      method: "POST", headers: {"Content-Type":"application/json"},
-      body: JSON.stringify({strategy: strategySelect.value})
-    });
-    const data = await r.json();
-    if (!r.ok || !data.ok) throw new Error(data.detail || "设置未保存");
+    const data = await postJson("/api/writing-strategy", { strategy: strategySelect.value });
+    if (!data.ok) throw new Error(data.detail || "设置未保存");
     syncStrategy(data.strategy);
     showStStatus("创作策略已保存", "ok");
   } catch (e) {
@@ -548,6 +494,12 @@ strategySelect?.addEventListener("change", async () => {
   }
 });
 
+function selectRadio(name, value) {
+  for (const radio of document.querySelectorAll('input[name="' + name + '"]')) {
+    radio.checked = radio.value === String(value);
+  }
+}
+
 let _modeSubmitBusy = false;
 async function applyMode() {
   if (_modeSubmitBusy) return;
@@ -556,37 +508,16 @@ async function applyMode() {
   const target = sel.value;
   _modeSubmitBusy = true;
   try {
-    const r = await fetch("/api/mode", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode: target }),
-    });
-    if (!r.ok) {
-      // 还原选择（服务端拒绝，等配置完成后重新切换）
-      document.querySelectorAll('input[name="genMode"]').forEach((el) => {
-        el.checked = (el.value === genMode);
-      });
-      // 服务端闭环预检拒绝：detail 为 {detail, needs} → 弹对应引导
-      const body = await r.json().catch(() => null);
-      const d = body && body.detail;
-      if (d && typeof d === "object" && d.needs) {
-        showSetupGuide(d.needs);
-        return;
-      }
-      throw new Error(typeof d === "string" ? d : "切换失败");
-    }
-    const data = await r.json();
-    genMode = data.effective.mode;
-    loadConfig();
+    await setModeChoice(target);
     hideSetupWizard();
-    addLog(`生成通道已切换 → ${({web:"网页版",api:"API",random:"随机轮换"})[genMode]}`, "result");
-    showStStatus(`生成通道 → ${({web:"网页版",api:"API",random:"随机轮换"})[genMode]}`, "ok");
+    const label = { web: "网页版", api: "API", random: "随机轮换" }[genMode];
+    addLog("生成通道已切换 → " + label, "result");
+    showStStatus("生成通道 → " + label, "ok");
     syncWebDriverUI();
   } catch (e) {
     // 还原选择并提示
-    document.querySelectorAll('input[name="genMode"]').forEach((el) => {
-      el.checked = (el.value === genMode);
-    });
+    selectRadio("genMode", genMode);
+    if (e.needs) return showSetupGuide(e.needs);
     showStStatus("切换失败：" + e.message, "err");
   } finally {
     _modeSubmitBusy = false;
@@ -600,13 +531,10 @@ document.querySelectorAll('input[name="genMode"]').forEach((el) => {
 
 async function loadMode() {
   try {
-    const r = await fetch("/api/mode");
-    const data = await r.json();
+    const data = await getJson("/api/mode");
     genMode = data.mode;
     syncStrategy(data.strategy || "v730");
-    document.querySelectorAll('input[name="genMode"]').forEach((el) => {
-      el.checked = (el.value === genMode);
-    });
+    selectRadio("genMode", genMode);
   } catch (e) { /* 旧服务无 /api/mode，保持默认 */ }
   syncWebDriverUI();
 }
@@ -617,7 +545,6 @@ const webDriverSel = $("webDriverSel");
 let webDrivers = [];
 let webDriverCurrent = null;
 let webDriversLoading = false;
-let webPreferences = null;
 let webPreferencesSaveTimer = null;
 let webPreferencesRequest = 0;
 
@@ -625,8 +552,7 @@ async function loadWebDrivers() {
   if (webDriversLoading) return;
   webDriversLoading = true;
   try {
-    const r = await fetch("/api/web-drivers");
-    const data = await r.json();
+    const data = await getJson("/api/web-drivers");
     webDrivers = data.drivers || [];
     webDriverCurrent = data.current || null;
     renderWebDriverAccounts();
@@ -654,7 +580,6 @@ function preferenceModelCatalog(pref) {
 }
 
 function renderWebPreferences(pref) {
-  webPreferences = pref || null;
   const row = $("webPreferenceRow");
   const box = $("webPreferencesControls");
   const hint = $("webPreferencesHint");
@@ -726,9 +651,7 @@ async function loadWebPreferences(name) {
   if (!name) return;
   const requestId = ++webPreferencesRequest;
   try {
-    const r = await fetch("/api/web-preferences?name=" + encodeURIComponent(name));
-    if (!r.ok) throw new Error("读取失败");
-    const result = await r.json();
+    const result = await getJson("/api/web-preferences?name=" + encodeURIComponent(name));
     if (requestId === webPreferencesRequest && result.provider === webDriverCurrent) renderWebPreferences(result);
   } catch (e) {
     if (requestId === webPreferencesRequest && name === webDriverCurrent) {
@@ -751,9 +674,7 @@ function scheduleSaveWebPreferences() {
 async function saveWebPreferences(name, selectedModel, options) {
   if (!name || name !== webDriverCurrent) return;
   try {
-    const r = await fetch("/api/web-preferences", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name, model: selectedModel, options})});
-    if (!r.ok) throw new Error((await r.json().catch(() => null) || {}).detail || "保存失败");
-    const result = await r.json();
+    const result = await postJson("/api/web-preferences", { name, model: selectedModel, options });
     if (name === webDriverCurrent && result.provider === name) renderWebPreferences(result);
   } catch (e) { showStStatus("站内模型设置保存失败：" + e.message, "err"); }
 }
@@ -763,29 +684,29 @@ function renderWebDriverAccounts() {
   const box = $("webDriverAccounts");
   if (!row || !box) return;
   row.hidden = !webDrivers.length;
-  box.innerHTML = "";
-  webDrivers.forEach((d) => {
-    const wrap = document.createElement("span");
-    wrap.className = "web-account-item";
-    wrap.dataset.driver = d.name;
-    const label = document.createElement("span");
-    label.textContent = d.label || d.name;
-    label.title = d.description || "";
-    const check = document.createElement("button");
-    check.className = "btn ghost";
-    check.textContent = "检查状态";
-    check.addEventListener("click", () => checkWebAccount(d.name, wrap));
-    const login = document.createElement("button");
-    login.className = "btn primary";
-    login.textContent = "登录";
-    login.addEventListener("click", () => loginWebAccount(d.name, wrap));
-    const state = document.createElement("span");
-    state.className = "web-account-state";
-    const cached = ((setupCache && setupCache.web_accounts) || []).find((x) => x.provider === d.name);
-    state.textContent = formatWebAccountStatus(cached);
-    wrap.append(label, check, login, state);
-    box.appendChild(wrap);
-  });
+  const accounts = setupCache?.web_accounts || [];
+  box.innerHTML = webDrivers.map(driver => {
+    const cached = accounts.find(item => item.provider === driver.name);
+    return '<span class="web-account-item" data-driver="' + esc(driver.name) + '">'
+      + '<span title="' + esc(driver.description) + '">' + esc(driver.label || driver.name) + '</span>'
+      + '<button class="btn ghost" data-check>检查状态</button>'
+      + '<button class="btn primary">登录</button>'
+      + '<span class="web-account-state">' + esc(formatWebAccountStatus(cached)) + '</span></span>';
+  }).join("");
+}
+
+onClick("webDriverAccounts", event => {
+  const button = event.target.closest("button");
+  const name = button?.closest("[data-driver]")?.dataset.driver;
+  if (!name) return;
+  if (button.hasAttribute("data-check")) checkWebAccount(name);
+  else loginWebAccount(name);
+});
+
+function setWebAccountStatus(name, text) {
+  // 登录状态轮询会更新账号列表，始终写入对应网站当前的卡片。
+  const card = $("webDriverAccounts").querySelector('[data-driver="' + CSS.escape(name) + '"]');
+  if (card) card.querySelector(".web-account-state").textContent = text;
 }
 
 function formatWebAccountStatus(d) {
@@ -795,19 +716,14 @@ function formatWebAccountStatus(d) {
   return (labels[d.status] || "暂无法确认") + (d.message ? "：" + d.message : "");
 }
 
-async function checkWebAccount(name, wrap) {
-  const state = wrap && wrap.querySelector(".web-account-state");
-  if (state) state.textContent = "检查中…";
+async function checkWebAccount(name) {
+  setWebAccountStatus(name, "检查中…");
   try {
-    const r = await fetch("/api/setup/web-account-check", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
-    });
-    const d = await r.json();
-    if (state) state.textContent = formatWebAccountStatus(d);
+    const result = await postJson("/api/setup/web-account-check", { name });
+    setWebAccountStatus(name, formatWebAccountStatus(result));
     if (name === webDriverCurrent) loadWebPreferences(name);
   } catch (e) {
-    if (state) state.textContent = "暂无法确认：" + e.message;
+    setWebAccountStatus(name, "暂无法确认：" + e.message);
   }
 }
 
@@ -822,15 +738,7 @@ async function refreshWebPreferences() {
   button.disabled = true;
   button.textContent = "刷新中…";
   try {
-    const r = await fetch("/api/setup/web-account-check", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
-    });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) {
-      const detail = typeof data.detail === "string" ? data.detail : "刷新失败";
-      throw new Error(detail);
-    }
+    const data = await postJson("/api/setup/web-account-check", { name });
     // A provider switch can complete while the check is in flight. Do not
     // let the old response overwrite the newly selected provider's settings.
     if (requestId !== webPreferencesRequest || name !== webDriverCurrent) return;
@@ -851,56 +759,31 @@ async function refreshWebPreferences() {
   }
 }
 
-const webAccountPollers = {};
-function stopWebAccountPoll(name) {
-  if (webAccountPollers[name]) {
-    clearInterval(webAccountPollers[name].timer || webAccountPollers[name]);
-    delete webAccountPollers[name];
+// 登录线程结束后再判定结果。依次查询，避免慢响应覆盖新状态或叠加请求。
+async function waitForLogin(done, interval) {
+  const deadline = Date.now() + 340000;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, interval));
+    const status = await fetchSetupStatus();
+    if (status && done(status)) return status;
   }
-}
-function pollWebAccount(name, wrap) {
-  stopWebAccountPoll(name);
-  const poll = { timer: null, inflight: false, deadline: Date.now() + 340000 };
-  const tick = async () => {
-    if (poll.inflight) return;
-    if (Date.now() >= poll.deadline) { stopWebAccountPoll(name); return; }
-    poll.inflight = true;
-    try {
-    const r = await fetchSetupStatus();
-    const st = setupCache || {};
-    const account = (st.web_accounts || []).find((x) => x.provider === name);
-    const currentCard = Array.from($("webDriverAccounts").children)
-      .find((card) => card.dataset.driver === name);
-    const state = currentCard && currentCard.querySelector(".web-account-state");
-    if (state) {
-      if (st.login_error && st.login_driver === name) state.textContent = "登录未完成：" + st.login_error;
-      else if (account) state.textContent = formatWebAccountStatus(account);
-    }
-    // 登录窗口对应的后台线程结束后才停止；初始 logged_out/unknown
-    // 都不能提前终止轮询。
-    if (st.login_driver === name && !st.login_running) {
-      stopWebAccountPoll(name);
-    }
-    } finally { poll.inflight = false; }
-  };
-  webAccountPollers[name] = poll;
-  poll.timer = setInterval(tick, 2500);
+  throw new Error("等待登录结果超时，请重新检查状态");
 }
 
-async function loginWebAccount(name, wrap) {
-  const state = wrap && wrap.querySelector(".web-account-state");
-  if (state) state.textContent = "登录引导中…";
+const webLogins = new Set();
+async function loginWebAccount(name) {
+  if (webLogins.has(name)) return;
+  webLogins.add(name);
+  setWebAccountStatus(name, "登录引导中…");
   try {
-    const r = await fetch("/api/setup/web-login", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
-    });
-    const d = await r.json();
-    if (!r.ok) throw new Error(typeof d.detail === "string" ? d.detail : "启动失败");
-    if (state) state.textContent = "请在弹出的 Edge 中完成登录";
-    pollWebAccount(name, wrap);
+    await postJson("/api/setup/web-login", { name });
+    setWebAccountStatus(name, "请在弹出的 Edge 中完成登录");
+    const result = await waitForLogin(st => st.login_driver === name && !st.login_running, 2500);
+    if (result.login_error) setWebAccountStatus(name, "登录未完成：" + result.login_error);
   } catch (e) {
-    if (state) state.textContent = "登录未启动：" + e.message;
+    setWebAccountStatus(name, "登录未启动：" + e.message);
+  } finally {
+    webLogins.delete(name);
   }
 }
 
@@ -911,27 +794,11 @@ async function applyWebDriver() {
   webPreferencesSaveTimer = null;
   ++webPreferencesRequest;
   try {
-    const r = await fetch("/api/web-driver", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
-    });
-    if (!r.ok) {
-      const body = await r.json().catch(() => null);
-      const d = body && body.detail;
-      if (d && typeof d === "object" && d.needs) {
-        if (webDriverCurrent) webDriverSel.value = webDriverCurrent;
-        showSetupGuide(d.needs);
-        return;
-      }
-      throw new Error(typeof d === "string" ? d : "切换失败");
-    }
-    const data = await r.json();
+    const data = await postJson("/api/web-driver", { name });
     webDriverCurrent = data.effective.web_driver;
     if (setupCache) setupCache.web_driver = webDriverCurrent;
     loadWebPreferences(webDriverCurrent);
     await fetchSetupStatus();
-    renderWebDriverAccounts();
     const targetStatus = setupCache && setupCache.web_account_status;
     if (targetStatus && targetStatus.status === "logged_out") {
       showSetupGuide("web_login");
@@ -948,6 +815,7 @@ async function applyWebDriver() {
     loadConfig();
   } catch (e) {
     if (webDriverCurrent) webDriverSel.value = webDriverCurrent;
+    if (e.needs) return showSetupGuide(e.needs);
     showStStatus("网页版大模型切换失败：" + e.message, "err");
   }
 }
@@ -971,11 +839,8 @@ let setupCache = null;
 let manualGuideOpen = false;
 async function fetchSetupStatus() {
   try {
-    const r = await fetch("/api/setup/status");
-    setupCache = await r.json();
-    // setup/status 是登录检查和登录引导后的唯一共享状态源；刷新卡片
-    // 使六个提供商显示最新缓存，而不是只在首次加载时显示 unknown。
-    if (typeof renderWebDriverAccounts === "function") renderWebDriverAccounts();
+    setupCache = await getJson("/api/setup/status");
+    renderWebDriverAccounts();
   } catch (e) { setupCache = null; }
   return setupCache;
 }
@@ -988,20 +853,12 @@ async function applyBrowserMode() {
   if (!sel || sel.value === String(browserHeadless)) return;
   _browserSubmitBusy = true;
   try {
-    const r = await fetch("/api/browser", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ headless: sel.value === "true" }),
-    });
-    if (!r.ok) throw new Error((await r.json()).detail || "切换失败");
-    const data = await r.json();
+    const data = await postJson("/api/browser", { headless: sel.value === "true" });
     browserHeadless = data.effective.headless;
     addLog(`浏览器模式已切换 → ${browserHeadless ? "无头（工作，下次任务生效）" : "前台（调试）"}`, "result");
     showStStatus(`浏览器模式 → ${browserHeadless ? "无头" : "前台"}`, "ok");
   } catch (e) {
-    document.querySelectorAll('input[name="browserMode"]').forEach((el) => {
-      el.checked = (el.value === String(browserHeadless));
-    });
+    selectRadio("browserMode", browserHeadless);
     showStStatus("切换失败：" + e.message, "err");
   } finally {
     _browserSubmitBusy = false;
@@ -1014,12 +871,9 @@ document.querySelectorAll('input[name="browserMode"]').forEach((el) => {
 
 async function loadBrowserMode() {
   try {
-    const r = await fetch("/api/browser");
-    const data = await r.json();
+    const data = await getJson("/api/browser");
     browserHeadless = data.headless;
-    document.querySelectorAll('input[name="browserMode"]').forEach((el) => {
-      el.checked = (el.value === String(browserHeadless));
-    });
+    selectRadio("browserMode", browserHeadless);
   } catch (e) { /* 旧服务无 /api/browser，保持默认 */ }
 }
 
@@ -1029,8 +883,7 @@ let launcherSettings = { close_to_tray: true, autostart: false };
 
 async function loadLauncherSettings() {
   try {
-    const r = await fetch("/api/launcher/settings");
-    const data = await r.json();
+    const data = await getJson("/api/launcher/settings");
     launcherSettings = data.settings || launcherSettings;
     applyLauncherSettingsToUi(data);
   } catch (e) { /* 旧服务无此端点：保持默认（托盘常驻） */ }
@@ -1038,9 +891,7 @@ async function loadLauncherSettings() {
 
 function applyLauncherSettingsToUi(data) {
   const cfg = (data && data.settings) || launcherSettings;
-  document.querySelectorAll('input[name="closeToTray"]').forEach((el) => {
-    el.checked = (el.value === String(!!cfg.close_to_tray));
-  });
+  selectRadio("closeToTray", !!cfg.close_to_tray);
   const chk = $("autostartChk");
   if (chk) {
     chk.checked = !!data.autostart_enabled;
@@ -1072,12 +923,7 @@ function applyLauncherSettingsToUi(data) {
 
 async function saveLauncherSettings(patch, okText) {
   try {
-    const r = await fetch("/api/launcher/settings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(patch),
-    });
-    const data = await r.json();
+    const data = await postJson("/api/launcher/settings", patch);
     applyLauncherSettingsToUi(data);
     launcherSettings = data.settings || launcherSettings;
     if (data.ok === false) {
@@ -1098,18 +944,17 @@ document.querySelectorAll('input[name="closeToTray"]').forEach((el) => {
   });
 });
 
-$("btnQuitApp") && $("btnQuitApp").addEventListener("click", async () => {
+onClick("btnQuitApp", async () => {
   if (!confirm("确定退出 AutoQuill？\n\n窗口、后台服务与自动化都会停止（正在执行的作业会被中断）。")) return;
   try {
-    const r = await fetch("/api/launcher/quit", { method: "POST" });
-    const d = await r.json();
+    const d = await postJson("/api/launcher/quit");
     showStStatus(d.message || "已请求退出…", "ok");
   } catch (e) {
     showStStatus("退出请求失败：" + e.message, "err");
   }
 });
 
-$("autostartChk") && $("autostartChk").addEventListener("change", (e) => {
+$("autostartChk")?.addEventListener("change", (e) => {
   const on = e.target.checked;
   saveLauncherSettings({ autostart: on },
     on ? "已开启开机自启（下次开机静默驻留托盘）" : "已关闭开机自启");
@@ -1123,8 +968,7 @@ const QUESTION_SOURCE_LABELS = {recommend: "推荐话题", invited: "邀请回�
 
 async function loadQuestionSource() {
   try {
-    const r = await fetch("/api/question-source");
-    const data = await r.json();
+    const data = await getJson("/api/question-source");
     questionSource = data.source;
     $("questionSourceSel").value = data.source;
     $("customUrlInput").value = data.custom_url || "";
@@ -1132,48 +976,30 @@ async function loadQuestionSource() {
   } catch (e) { /* 旧服务无此端点 */ }
 }
 
-async function applyQuestionSource() {
-  const val = $("questionSourceSel").value;
-  if (val === questionSource) return;
+async function saveQuestionSource(changing) {
+  const source = changing ? $("questionSourceSel").value : "custom";
+  if (changing && source === questionSource) return;
+  const action = changing ? "切换" : "保存";
   try {
-    const r = await fetch("/api/question-source", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ source: val, custom_url: $("customUrlInput").value.trim() }),
-    });
-    if (!r.ok) throw new Error((await r.json()).detail || "切换失败");
-    const data = await r.json();
+    const data = await postJson("/api/question-source", { source, custom_url: $("customUrlInput").value.trim() });
+    if (!changing) {
+      $("customUrlInput").value = data.effective.custom_question_url || "";
+      showStStatus("自选问题链接已保存", "ok");
+      return;
+    }
     questionSource = data.effective.question_source;
-    $("customUrlRow").hidden = (questionSource !== "custom");
+    $("customUrlRow").hidden = questionSource !== "custom";
     loadConfig();
-    addLog(`选题来源已切换 → ${QUESTION_SOURCE_LABELS[questionSource]}`, "result");
-    showStStatus(`选题来源 → ${QUESTION_SOURCE_LABELS[questionSource]}`, "ok");
+    addLog("选题来源已切换 → " + QUESTION_SOURCE_LABELS[questionSource], "result");
+    showStStatus("选题来源 → " + QUESTION_SOURCE_LABELS[questionSource], "ok");
   } catch (e) {
-    $("questionSourceSel").value = questionSource;
-    showStStatus("切换失败：" + e.message, "err");
+    if (changing) $("questionSourceSel").value = questionSource;
+    showStStatus(action + "失败：" + e.message, "err");
   }
 }
 
-async function saveCustomUrl() {
-  const url = $("customUrlInput").value.trim();
-  try {
-    const r = await fetch("/api/question-source", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ source: "custom", custom_url: url }),
-    });
-    if (!r.ok) throw new Error((await r.json()).detail || "保存失败");
-    const data = await r.json();
-    $("customUrlInput").value = data.effective.custom_question_url || "";
-    showStStatus("自选问题链接已保存", "ok");
-  } catch (e) {
-    showStStatus("保存失败：" + e.message, "err");
-  }
-}
-
-$("questionSourceSel").addEventListener("change", applyQuestionSource);
-$("customUrlInput").addEventListener("change", saveCustomUrl);
-
+$("questionSourceSel").addEventListener("change", () => saveQuestionSource(true));
+$("customUrlInput").addEventListener("change", () => saveQuestionSource(false));
 
 /* ---------- 作者文风 ---------- */
 
@@ -1181,8 +1007,7 @@ const authorSel = $("authorSel");
 
 async function loadAuthors() {
   try {
-    const r = await fetch("/api/authors");
-    const data = await r.json();
+    const data = await getJson("/api/authors");
     authorSel.innerHTML = '<option value="">（不注入文风）</option>';
     (data.authors || []).forEach((a) => {
       const opt = document.createElement("option");
@@ -1194,12 +1019,9 @@ async function loadAuthors() {
           : `${a.name}（${a.stories_count} 篇样本）`;
       authorSel.appendChild(opt);
     });
-    const cur = data.current || "";
-    authorSel.value = (cur === "通用") ? "通用" : cur;
+    authorSel.value = data.current || "";
     authorSel.dataset.current = authorSel.value;
     authorSel.disabled = false;
-    // 提炼完成后自动把新文风加进下拉
-    window._authorsCache = data.authors || [];
   } catch (e) { /* 旧服务无 /api/authors */ }
 }
 
@@ -1208,13 +1030,7 @@ async function applyAuthorProfile() {
   const prev = authorSel.dataset.current || "";
   if (name === prev) return;
   try {
-    const r = await fetch("/api/author", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name }),
-    });
-    if (!r.ok) throw new Error((await r.json()).detail || "切换失败");
-    const data = await r.json();
+    const data = await postJson("/api/author", { name });
     authorSel.dataset.current = data.effective.author_profile || "";
     addLog(`作者文风已切换 → ${data.effective.author_profile || "（不注入）"}`, "result");
     showStStatus(`作者文风 → ${data.effective.author_profile || "不注入"}`, "ok");
@@ -1253,281 +1069,89 @@ function stopTaskTimer() {
   taskTimerText = "";
 }
 
-/* ---------- 左列模式切换（扩展点：新增模式 = 加一项 + 对应 pane 容器） ---------- */
+/* 主导航、隐藏的历史下拉框与快捷跳转共用同一入口。
+   视图切换只启动当前页轮询。首次加载等所有脚本注册完成。 */
+const views = {
+  automation: { desc: "创作和发布时间分开设置，按库存自动执行", css: "auto-mode",
+    enter: () => startAutoPoll(), leave: () => stopAutoPoll() },
+  dashboard: { desc: "管理已发布内容：账号概览、内容分析、官方数据融合", css: "dash-mode",
+    enter: () => window.AutoQuillDashboard.load() },
+  evolution: { desc: "查看近期改动、写作方案与公开作品的反馈", css: "evolution-mode",
+    enter: () => window.AutoQuillEvolution.load() },
+  relay: { desc: "0 大模型一键备料（精准标签选题 + Prompt）→ 复制给 Gemini 创作 → 贴回自动排版存草稿", css: "relay-mode",
+    enter: () => window.AutoQuillRelay.start(), leave: () => window.AutoQuillRelay.stop() },
+  drafts: { desc: "预览/筛选/批量删除知乎草稿（不含发布）", css: "drafts-mode", enter: loadDrafts },
+  workspace: { desc: "故事生成主流程：选题、提取、生成、批量运行", init() { loadConfig(); loadStories(); } },
+  distill: { desc: "扩展模块：采集作者样本 → 提炼文风签名", init: loadProfileSources },
+};
+window.currentLeftMode = "automation";
 
-const LEFT_MODES = [
-  { id: "automation", name: "自动化",
-    desc: "创作和发布时间分开设置，按库存自动执行" },
-  { id: "dashboard", name: "已发布内容看板",
-    desc: "管理已发布内容：账号概览、内容分析、官方数据融合" },
-  { id: "evolution", name: "演进记录",
-    desc: "查看近期改动、写作方案与公开作品的反馈" },
-  { id: "relay", name: "人工接力",
-    desc: "0 大模型一键备料（精准标签选题 + Prompt）→ 复制给 Gemini 创作 → 贴回自动排版存草稿" },
-  { id: "drafts", name: "草稿箱素材",
-    desc: "预览/筛选/批量删除知乎草稿（不含发布）" },
-  { id: "workspace", name: "工作台",
-    desc: "故事生成主流程：选题、提取、生成、批量运行" },
-  { id: "distill", name: "作者蒸馏",
-    desc: "扩展模块：采集作者样本 → 提炼文风签名" },
-];
-let currentLeftMode = "automation";
-window.currentLeftMode = currentLeftMode;
-
-function renderLeftMode() {
-  const sel = $("leftModeSel");
-  if (!sel) return;
-  sel.innerHTML = "";
-  LEFT_MODES.forEach((m) => {
-    const opt = document.createElement("option");
-    opt.value = m.id;
-    opt.textContent = m.name;
-    sel.appendChild(opt);
-  });
-  sel.value = currentLeftMode;
-  applyLeftMode(currentLeftMode);
-}
-
-let _workspaceLoaded = false;
-let _distillLoaded = false;
 function applyLeftMode(id) {
-  currentLeftMode = id;
+  if (!Object.hasOwn(views, id)) return;
+  const previous = views[window.currentLeftMode];
+  const view = views[id];
+  if (previous !== view) previous?.leave?.();
   window.currentLeftMode = id;
-  const sel = $("leftModeSel");
-  if (sel && sel.value !== id) sel.value = id;
-  const mode = LEFT_MODES.find((m) => m.id === id);
-  const desc = $("leftModeDesc");
-  if (desc) desc.textContent = mode ? mode.desc : "";
+  $("leftModeSel").value = id;
+  $("leftModeDesc").textContent = view.desc;
   document.querySelectorAll(".mode-pane").forEach((p) => {
     p.hidden = p.id !== "pane-" + id;
   });
-  document.body.classList.toggle("dash-mode", id === "dashboard");
-  document.body.classList.toggle("drafts-mode", id === "drafts");
-  document.body.classList.toggle("evolution-mode", id === "evolution");
-  if (window.AutoQuillShell) window.AutoQuillShell.syncNavUI(id);
-  if (id === "dashboard") loadDashboard();
-  if (id === "drafts") loadDrafts();
-  if (id === "evolution" && window.AutoQuillEvolution) window.AutoQuillEvolution.load();
-  if (id === "workspace" && !_workspaceLoaded) {
-    _workspaceLoaded = true;
-    loadConfig();
-    loadStories();
+  for (const page of Object.values(views)) {
+    if (page.css) document.body.classList.toggle(page.css, page === view);
   }
-  if (id === "distill" && !_distillLoaded) {
-    _distillLoaded = true;
-    loadProfileSources();
+  window.AutoQuillShell.syncNavUI(id);
+  if (view.init) {
+    view.init();
+    delete view.init;
   }
-}
-
-/* ---------- 已发布内容看板（共享辅助保留在 app.js，看板主逻辑已迁至 dashboard.js） ---------- */
-
-const trimZero = (s) => {
-  if (s.indexOf(".") < 0) return s;
-  while (s.endsWith("0")) s = s.slice(0, -1);
-  return s.endsWith(".") ? s.slice(0, -1) : s;
-};
-
-const fmtNum = (v) => {
-  const n = Number(v || 0);
-  if (n >= 10000) return trimZero((n / 10000).toFixed(n >= 100000 ? 0 : 1)) + "万";
-  if (n >= 1000) return trimZero((n / 1000).toFixed(1)) + "千";
-  return String(n);
-};
-
-const BS = String.fromCharCode(92);
-function baseName(p) {
-  const s = p || "";
-  const i = Math.max(s.lastIndexOf(BS), s.lastIndexOf("/"));
-  return i >= 0 ? s.slice(i + 1) : (s || "-");
-}
-
-function _showTaskStatus(elId, html, cls, autoHideMs) {
-  const el = $(elId);
-  if (!el) return;
-  el.className = "dash-status show" + (cls ? " " + cls : "");
-  el.innerHTML = html;
-  if (autoHideMs) setTimeout(() => {
-    if (el.classList.contains("show")) el.className = "dash-status";
-  }, autoHideMs);
-}
-function showDraftStatus(html, cls, autoHideMs) { _showTaskStatus("draftStatus", html, cls, autoHideMs); }
-function hideDraftStatus() { const el = $("draftStatus"); if (el) el.className = "dash-status"; }
-
-const draftHideTimer = { current: null };
-
-function refreshBarHTML(pct, text) {
-  const fill = (pct === null || pct === undefined)
-    ? '<i class="dp-fill indet"></i>'
-    : '<i class="dp-fill" style="width:' + Math.min(100, Math.max(0, pct)) + '%"></i>';
-  return '<span class="spin"></span>' + esc(text || "刷新中…") + '<span class="dp-bar">' + fill + "</span>";
-}
-function _setTaskBar(pct, text, keepMs, wrapId, fillId, txtId, timerRef) {
-  const wrap = $(wrapId);
-  const fill = $(fillId);
-  const t = $(txtId);
-  if (!wrap || !fill || !t) return;
-  if (pct === null || pct === undefined) {
-    fill.style.width = "";
-    fill.className = "dp-fill indet";
-  } else {
-    fill.className = "dp-fill";
-    fill.style.width = Math.min(100, Math.max(0, pct)) + "%";
-  }
-  t.textContent = text || "";
-  wrap.hidden = false;
-  clearTimeout(timerRef.current);
-  if (keepMs) timerRef.current = setTimeout(() => { wrap.hidden = true; }, keepMs);
-}
-function setDrfBar(pct, text, keepMs) { _setTaskBar(pct, text, keepMs, "draftRefreshHint", "drfFill", "drfText", draftHideTimer); }
-
-function kpiCard(label, value, sub, barPct) {
-  let bar = "";
-  if (barPct !== undefined) {
-    const p = Math.min(100, Math.max(0, barPct));
-    bar = '<div class="kpi-bar"><i style="width:' + p + '%"></i></div>';
-  }
-  return '<div class="kpi-card"><div class="kpi-label">' + esc(label) + '</div><div class="kpi-value">' + value + '</div><div class="kpi-sub">' + esc(sub) + '</div>' + bar + "</div>";
-}
-
-function isoDate(d) {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return y + "-" + m + "-" + dd;
-}
-function rangeFor(from) {
-  const now = new Date();
-  if (from === "year") return { start: now.getFullYear() + "-01-01", end: isoDate(now) };
-  if (from === "today-7") { const d = new Date(now); d.setDate(d.getDate() - 7); return { start: isoDate(d), end: isoDate(now) }; }
-  if (from === "today-30") { const d = new Date(now); d.setDate(d.getDate() - 30); return { start: isoDate(d), end: isoDate(now) }; }
-  if (from === "today-90") { const d = new Date(now); d.setDate(d.getDate() - 90); return { start: isoDate(d), end: isoDate(now) }; }
-  return { start: "", end: "" };
-}
-
-function loadDashboard(keepPage) {
-  if (window.AutoQuillDashboard) return window.AutoQuillDashboard.load(keepPage);
+  view.enter?.();
 }
 
 /* ---------- 草稿箱素材管理 ---------- */
 
-let draftState = { q: "", start: "", end: "", minChars: 0, maxChars: 0, sort: "updated" };
+const draftState = { q: "", start: "", end: "", minChars: 0, maxChars: 0, sort: "updated" };
 let draftData = { rows: [], total: 0, all_total: 0, stats: {} };
-let draftSel = new Set();
-let draftDebounce = null;
-let draftPollTimer = null;
-// 进度条隐藏计时器使用共享的 draftHideTimer 对象（见上方仪表盘区域）
+const draftSel = new Set();
+const draftFilters = createListFilters({
+  pane: "drafts", prefix: "draft", buttons: "btnDrafts", state: draftState,
+  limits: {
+    minChars: { key: "minC", label: "字数 ≥ " },
+    maxChars: { key: "maxC", label: "字数 ≤ " },
+  },
+  load: () => loadDrafts(), delay: 400,
+});
+const draftProgress = createListProgress("draft", "drf");
+const draftQuery = createListQuery();
 
-function draftParams() {
-  const p = new URLSearchParams();
-  p.set("q", draftState.q.trim());
-  p.set("start", draftState.start);
-  p.set("end", draftState.end);
-  p.set("min_chars", draftState.minChars || 0);
-  p.set("max_chars", draftState.maxChars || 0);
-  p.set("sort", draftState.sort);
-  p.set("direction", "desc");
-  return p.toString();
-}
-
-async function loadDrafts() {
+async function loadDrafts(keepStatus = false) {
   try {
-    const r = await fetch("/api/drafts?" + draftParams());
-    const d = await r.json();
+    const d = await draftQuery("/api/drafts?" + draftFilters.params()).read();
+    if (d === undefined) return;
     draftData = d;
-    renderDraftHeader(d);
+    renderSnapshot("draft", d, "个");
     renderDraftKpis(d.stats || {});
-    renderDraftChips();
+    draftFilters.render(draftFilters.items("字数最多"));
     renderDraftList();
-    renderDraftSrc(d);
-    const rs = d.refresh || {};
-    if (rs.status === "running") {
-      showDraftStatus('<span class="spin"></span>刷新中：' + esc(rs.progress || "…"), "refreshing");
-      setDrfBar(rs.pct, rs.progress);
-    } else if (rs.status === "error") {
-      showDraftStatus("上次刷新失败：" + esc(rs.error), "err", 8000);
-    } else if (rs.status === "done") {
-      hideDraftStatus();
-    }
-    // refresh/delete 完成提示由各自流程的 showDraftStatus 负责保留并自动隐藏
+    if (!keepStatus) draftProgress.restore(d.refresh || {});
   } catch (e) {
     $("draftList").innerHTML = '<div class="dft-empty">⚠️ 加载失败：' + esc(e.message) + "</div>";
   }
 }
 
-function renderDraftHeader(d) {
-  $("draftCount").innerHTML = "显示 <b>" + (d.total || 0) + "</b> / 共 <b>" + (d.all_total || 0) + "</b> 个";
-  const gen = d.generated_at ? d.generated_at.slice(0, 10) : "";
-  $("draftSnap").textContent = gen ? "快照 " + gen : "快照 · 暂无";
-  $("draftSnap").classList.toggle("ok", !!gen);
-}
-
-function renderDraftSrc(d) {
-  const el = $("draftSrcLine");
-  if (!el) return;
-  const gen = d.generated_at ? d.generated_at.replace("T", " ").slice(0, 16) : "无快照";
-  el.innerHTML = "快照：<b>" + esc(baseName(d.source_file)) + "</b> · " + esc(gen);
-}
-
-function dtkpi(label, value, sub) {
-  return '<div class="kpi-card"><div class="kpi-label">' + esc(label) + '</div><div class="kpi-value">' + value + '</div><div class="kpi-sub">' + esc(sub) + '</div></div>';
-}
-
 function renderDraftKpis(st) {
   const box = $("draftKpis");
   if (!st || !st.total) {
-    box.innerHTML = dtkpi("草稿数", "0", "还未抓取草稿");
+    box.innerHTML = kpiCard("草稿数", "0", "还未抓取草稿");
     return;
   }
   const lo = (st.date_min || "").slice(0, 7);
   const hi = (st.date_max || "").slice(0, 7);
   box.innerHTML =
-    dtkpi("草稿数", fmtNum(st.total), "快照共 " + fmtNum(draftData.all_total) + " 个") +
-    dtkpi("总字数", fmtNum(st.sum_chars), "") +
-    dtkpi("平均字数", fmtNum(st.avg_chars), "") +
-    dtkpi("更新范围", (lo && hi) ? lo + " ~ " + hi : "—", "最早 ~ 最近");
-}
-
-function draftFilterItems() {
-  const items = [];
-  if (draftState.q.trim()) {
-    items.push({ key: "q", label: "关键词：" + draftState.q.trim(),
-      clean: () => { draftState.q = ""; $("draftQ").value = ""; } });
-  }
-  if (draftState.start || draftState.end) {
-    items.push({ key: "date", label: "时间：" + (draftState.start || "…") + " ~ " + (draftState.end || "…"),
-      clean: () => { draftState.start = ""; draftState.end = ""; $("draftStart").value = ""; $("draftEnd").value = ""; syncDraftQuick(); } });
-  }
-  if (draftState.minChars > 0) {
-    items.push({ key: "minC", label: "字数 ≥ " + draftState.minChars,
-      clean: () => { draftState.minChars = 0; $("draftMinChars").value = "0"; } });
-  }
-  if (draftState.maxChars > 0) {
-    items.push({ key: "maxC", label: "字数 ≤ " + draftState.maxChars,
-      clean: () => { draftState.maxChars = 0; $("draftMaxChars").value = "0"; } });
-  }
-  if (draftState.sort !== "updated") {
-    items.push({ key: "sort", label: "排序：字数最多",
-      clean: () => { draftState.sort = "updated"; $("draftSort").value = "updated"; } });
-  }
-  return items;
-}
-
-function renderDraftChips() {
-  const bar = $("draftFilterbar");
-  const items = draftFilterItems();
-  if (!items.length) { bar.className = "dash-filterbar"; bar.innerHTML = ""; return; }
-  bar.className = "dash-filterbar show";
-  let html = "";
-  for (const it of items) {
-    html += '<span class="f-chip">' + esc(it.label) + '<button data-key="' + it.key + '" title="移除条件">×</button></span>';
-  }
-  html += '<button class="f-btn" id="draftClearAll">清除全部条件</button>';
-  bar.innerHTML = html;
-  bar.querySelectorAll(".f-chip button").forEach((b) => b.addEventListener("click", () => {
-    const it = items.find((x) => x.key === b.dataset.key);
-    if (it) { it.clean(); loadDrafts(); }
-  }));
-  $("draftClearAll").addEventListener("click", resetDrafts);
+    kpiCard("草稿数", fmtNum(st.total), "快照共 " + fmtNum(draftData.all_total) + " 个") +
+    kpiCard("总字数", fmtNum(st.sum_chars), "") +
+    kpiCard("平均字数", fmtNum(st.avg_chars), "") +
+    kpiCard("更新范围", (lo && hi) ? lo + " ~ " + hi : "—", "最早 ~ 最近");
 }
 
 function renderDraftList() {
@@ -1541,9 +1165,9 @@ function renderDraftList() {
   }
   let html = "";
   for (const r of rows) {
-    const cb = draftSel.has(r.qid) ? " checked" : "";
-    html += '<div class="dft-row' + (draftSel.has(r.qid) ? " sel" : "") + '" data-qid="' + esc(r.qid) + '">'
-      + '<input type="checkbox" class="cb" data-qid="' + esc(r.qid) + '"' + cb + '>'
+    const selected = draftSel.has(String(r.qid));
+    html += '<div class="dft-row' + (selected ? " sel" : "") + '" data-qid="' + esc(r.qid) + '">'
+      + '<input type="checkbox" class="cb" data-qid="' + esc(r.qid) + '"' + (selected ? " checked" : "") + '>'
       + '<div class="dft-main"><div class="dft-title" title="点击在浏览器中打开知乎编辑页">' + esc(r.title || "(无标题)") + '</div>'
       + '<div class="dft-excerpt">' + esc((r.content || "").slice(0, 90)) + '</div></div>'
       + '<div class="dft-meta"><span>' + esc(r.updated_date || "-") + "</span><span class='chars'>" + fmtNum(r.chars) + " 字</span>"
@@ -1559,10 +1183,11 @@ function onDraftListClick(e) {
   if (!row) return;
   const qid = row.dataset.qid;
   if (e.target.classList.contains("cb")) {
-    toggleDraftSel(qid, e.target.checked);
+    toggleDraftSel(row, e.target.checked);
+    updateDraftSelAll();
     return;
   }
-  const r = (draftData.rows || []).find((x) => x.qid === qid);
+  const r = (draftData.rows || []).find((x) => String(x.qid) === qid);
   if (!r) return;
   if (e.target.closest(".dft-view")) {
     openDraftView(r);
@@ -1574,19 +1199,16 @@ function onDraftListClick(e) {
   }
 }
 
-function toggleDraftSel(qid, on) {
-  if (on) draftSel.add(qid); else draftSel.delete(qid);
-  const row = document.querySelector('.dft-row[data-qid="' + CSS.escape(qid) + '"]');
-  if (row) row.classList.toggle("sel", on);
-  updateDraftSelAll();
+function toggleDraftSel(row, on) {
+  const qid = row.dataset.qid;
+  if (on && qid) draftSel.add(qid); else draftSel.delete(qid);
+  row.classList.toggle("sel", on);
 }
 
-function selectedDraftQids() { return Array.from(draftSel); }
-
 function updateDraftSelAll() {
-  const n = selectedDraftQids().length;
+  const n = draftSel.size;
   $("draftSelStatus").textContent = n ? "已选 " + n + " 个" : "";
-  $("btnDraftsDelete").disabled = n === 0;
+  $("btnDraftsDelete").disabled = !n || activeListJobs.has("/api/drafts/delete");
   const totalRows = document.querySelectorAll("#draftList .dft-row").length;
   const checked = document.querySelectorAll("#draftList .cb:checked").length;
   $("draftSelAll").checked = totalRows > 0 && checked === totalRows;
@@ -1599,115 +1221,46 @@ function openDraftView(r) {
   $("draftViewMask").classList.add("show");
 }
 
-function closeDraftView() {
-  $("draftViewMask").classList.remove("show");
-}
-
-async function refreshDrafts() {
-  const btns = [$("btnDraftsRefresh"), $("btnDraftsRefresh2")].filter(Boolean);
-  btns.forEach((b) => (b.disabled = true));
-  setDrfBar(null, "正在后台抓取草稿箱…（约 1-3 分钟）");
-  showDraftStatus('<span class="spin"></span>正在后台抓取草稿箱…', "refreshing");
-  try {
-    const r = await fetch("/api/drafts/refresh", { method: "POST" });
-    const d = await r.json();
-    if (!d.ok) {
-      setDrfBar(null, d.message || "刷新未启动");
-      showDraftStatus(esc(d.message || "刷新未启动"), "err", 6000);
-      return;
-    }
-    if (draftPollTimer) clearInterval(draftPollTimer);
-    draftPollTimer = setInterval(async () => {
-      try {
-        const sr = await fetch("/api/drafts/refresh/status");
-        const s = await sr.json();
-        if (s.status === "running") {
-          const stage = s.progress || "正在抓取…";
-          setDrfBar(s.pct ?? null, stage);
-          showDraftStatus(refreshBarHTML(s.pct, stage), "refreshing");
-        } else if (s.status === "done") {
-          clearInterval(draftPollTimer); draftPollTimer = null;
-          setDrfBar(100, "刷新完成，共 " + (s.count || 0) + " 个", 8000);
-          draftSel.clear();
-          loadDrafts();
-          showDraftStatus("刷新完成，共 " + (s.count || 0) + " 个草稿", "ok", 6000);
-        } else if (s.status === "error") {
-          clearInterval(draftPollTimer); draftPollTimer = null;
-          const errText = s.need_login
-            ? "知乎登录已失效：请点右上角「设置」重新登录知乎，再回来刷新"
-            : ("刷新失败：" + (s.error || ""));
-          setDrfBar(null, errText);
-          showDraftStatus(esc(errText), "err", s.need_login ? 15000 : 8000);
-          loadDrafts(true);
-        }
-      } catch (e) { /* ignore */ }
-    }, 3000);
-  } finally {
-    btns.forEach((b) => (b.disabled = false));
-  }
-}
-
-function syncDraftQuick() {
-  document.querySelectorAll("#pane-drafts .df-quick .chip-btn").forEach((b) => {
-    const r = rangeFor(b.dataset.from);
-    const active = b.dataset.from === "all"
-      ? (!draftState.start && !draftState.end)
-      : (r.start === draftState.start && r.end === draftState.end);
-    b.classList.toggle("sel", active);
+function refreshDrafts() {
+  return refreshList({
+    path: "/api/drafts/refresh", buttons: ["btnDraftsRefresh", "btnDraftsRefresh2"],
+    progress: draftProgress, unit: " 个",
+    hint: "正在后台抓取草稿箱…（约 1-3 分钟）",
+    initial: '<span class="spin"></span>正在后台抓取草稿箱…',
+    finish(done, count) {
+      if (done) {
+        draftSel.clear();
+        draftProgress.show("刷新完成，共 " + count + " 个草稿", "ok", 6000);
+      }
+      loadDrafts(true);
+    },
   });
 }
 
-function applyDraftQuick(from) {
-  const r = rangeFor(from);
-  draftState.start = r.start;
-  draftState.end = r.end;
-  $("draftStart").value = r.start;
-  $("draftEnd").value = r.end;
-  syncDraftQuick();
-  loadDrafts();
-}
-
-function resetDrafts() {
-  draftState = { q: "", start: "", end: "", minChars: 0, maxChars: 0, sort: "updated" };
-  $("draftQ").value = ""; $("draftStart").value = ""; $("draftEnd").value = "";
-  $("draftMinChars").value = "0"; $("draftMaxChars").value = "0"; $("draftSort").value = "updated";
-  syncDraftQuick();
-  if (draftDebounce) clearTimeout(draftDebounce);
-  loadDrafts();
-}
-
 async function draftsDeleteSelected() {
-  const qids = selectedDraftQids();
-  if (!qids.length) return;
-  if (!confirm("确认从知乎草稿箱删除 " + qids.length + " 个草稿？\n此操作不可恢复！")) return;
+  const path = "/api/drafts/delete";
+  const qids = Array.from(draftSel);
+  if (!qids.length || activeListJobs.has(path)) return;
+  const visible = new Set(Array.from(document.querySelectorAll("#draftList .cb"), cb => cb.dataset.qid));
+  const hidden = qids.filter(id => !visible.has(id)).length;
+  const warning = hidden ? "\n其中有 " + hidden + " 个不在当前筛选结果中。" : "";
+  if (!confirm("确认从知乎草稿箱删除 " + qids.length + " 个草稿？" + warning + "\n此操作不可恢复！")) return;
+  $("btnDraftsDelete").disabled = true;
   try {
-    const r = await fetch("/api/drafts/delete", { method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ qids }) });
-    const d = await r.json();
-    if (!d.ok) { showDraftStatus(esc(d.message || "删除未启动"), "err", 8000); return; }
-    showDraftStatus('<span class="spin"></span>删除中…', "refreshing");
-    if (draftPollTimer) clearInterval(draftPollTimer);
-    draftPollTimer = setInterval(async () => {
-      try {
-        const sr = await fetch("/api/drafts/delete/status");
-        const s = await sr.json();
-        if (s.status === "running") {
-          showDraftStatus('<span class="spin"></span>' + esc(s.progress || "删除中…"), "refreshing");
-        } else if (s.status === "done") {
-          clearInterval(draftPollTimer); draftPollTimer = null;
-          showDraftStatus(esc(s.progress || ("已删除 " + (s.deleted || 0) + " 个")), "ok", 8000);
-          draftSel.clear();
-          loadDrafts();
-        } else if (s.status === "error") {
-          clearInterval(draftPollTimer); draftPollTimer = null;
-          showDraftStatus("删除失败：" + esc(s.error), "err", 8000);
-          loadDrafts();
-        }
-      } catch (e) { /* ignore */ }
-    }, 3000);
-  } catch (e) {
-    showDraftStatus("删除请求失败：" + esc(e.message), "err", 8000);
+    const result = await runListJob(path, { qids }, s => {
+      draftProgress.show('<span class="spin"></span>' + esc(s.progress || "删除中…"), "refreshing");
+    });
+    if (result.status === "done") {
+      qids.forEach(id => draftSel.delete(id));
+      draftProgress.show(esc(result.progress || ("已删除 " + (result.deleted || 0) + " 个")), "ok", 8000);
+    } else {
+      draftProgress.show("删除失败：" + esc(result.error || result.message), "err", 8000);
+    }
+    loadDrafts(true);
+  } catch (error) {
+    draftProgress.show("删除请求失败：" + esc(error.message), "err", 8000);
+  } finally {
+    updateDraftSelAll();
   }
 }
 
@@ -1719,8 +1272,7 @@ const btnGeneralProfile = $("btnGeneralProfile");
 
 async function loadProfileSources() {
   try {
-    const r = await fetch("/api/profile-sources");
-    const data = await r.json();
+    const data = await getJson("/api/profile-sources");
     const hint = $("profileLibHint");
     if (!data.authors.length) {
       profileSourceSel.innerHTML = '<option value="">（采集库为空）</option>';
@@ -1744,24 +1296,7 @@ async function loadProfileSources() {
 function runProfileMode(mode, author) {
   const body = { mode };
   if (author) body.author = author;
-  $("logBox").innerHTML = "";
-  genChars = 0;
-  formatScore = null;
-  fetch("/api/run", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  }).then((r) => {
-    if (!r.ok) {
-      return r.json().catch(() => ({})).then((err) => {
-        addLog("启动失败：" + (err.detail || r.status), "error");
-        return null;
-      });
-    }
-    connectSSE();
-    if (window.AutoQuillShell) window.AutoQuillShell.setLogDrawer(true);
-    return null;
-  }).catch((e) => addLog("无法连接服务：" + e, "error"));
+  return startTask(body);
 }
 
 btnProfile.addEventListener("click", () => {
@@ -1777,7 +1312,7 @@ btnGeneralProfile.addEventListener("click", () => {
 
 const btnCollect = $("btnCollect");
 
-function runCollect() {
+async function runCollect() {
   const url = $("collectUrl").value.trim();
   if (!url) {
     alert("请输入作者回答列表 URL（形如 https://www.zhihu.com/people/xxx/answers）");
@@ -1793,30 +1328,14 @@ function runCollect() {
     url,
     count: Math.min(500, Math.max(1, count)),
   };
-  $("logBox").innerHTML = "";
-  genChars = 0;
-  formatScore = null;
   btnCollect.disabled = true;
   btnCollect.textContent = "采集中…";
-  fetch("/api/run", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  }).then((r) => {
-    if (!r.ok) {
-      return r.json().catch(() => ({})).then((err) => {
-        addLog("启动失败：" + (err.detail || r.status), "error");
-        return null;
-      });
-    }
-    connectSSE();
-    if (window.AutoQuillShell) window.AutoQuillShell.setLogDrawer(true);
-    return null;
-  }).catch((e) => addLog("无法连接服务：" + e, "error"))
-    .finally(() => {
-      btnCollect.disabled = false;
-      btnCollect.textContent = "开始采集";
-    });
+  try {
+    await startTask(body);
+  } finally {
+    btnCollect.disabled = false;
+    btnCollect.textContent = "开始采集";
+  }
 }
 
 btnCollect.addEventListener("click", runCollect);
@@ -1827,14 +1346,9 @@ const libMask = $("libMask");
 const libBody = $("libBody");
 let libAuthors = [];
 
-function escAttr(s) {
-  return String(s ?? "").replace(/"/g, "&quot;");
-}
-
 async function loadStoryLib() {
   try {
-    const r = await fetch("/api/storylib");
-    const data = await r.json();
+    const data = await getJson("/api/storylib");
     libAuthors = data.authors || [];
     renderStoryLib();
   } catch (e) {
@@ -1853,7 +1367,7 @@ function renderStoryLib() {
     const hp = a.has_profile
       ? `<div class="has-profile">⚠ 已有文风签名（data/authors/）——删除样本不会删签名，可另行处理</div>` : "";
     html += `
-      <div class="slib-author" data-author="${escAttr(a.name)}">
+      <div class="slib-author" data-author="${esc(a.name)}">
         <div class="info">
           <div class="nm">${esc(a.name)}</div>
           <div class="dt">${a.records} 条记录${hp ? "" : ""}</div>
@@ -1868,8 +1382,8 @@ function renderStoryLib() {
 
 async function loadAuthorDetails(author) {
   try {
-    const r = await fetch("/api/storylib?author=" + encodeURIComponent(author));
-    return (await r.json()).records || [];
+    const data = await getJson("/api/storylib?author=" + encodeURIComponent(author));
+    return data.records || [];
   } catch (e) { return []; }
 }
 
@@ -1887,7 +1401,7 @@ libBody.addEventListener("click", async (e) => {
     if (open) { if (detail) detail.remove(); return; }
     const records = await loadAuthorDetails(author);
     const items = records.map((rec) => `
-      <div class="slib-item" data-url="${escAttr(rec.answer_url)}">
+      <div class="slib-item" data-url="${esc(rec.answer_url)}">
         <span class="t">${esc(rec.title)}</span>
         <span class="m">${rec.chars} 字 · ${esc(rec.collected_at)}</span>
         <button class="btn-sm" data-act="delOne">删除</button>
@@ -1899,45 +1413,22 @@ libBody.addEventListener("click", async (e) => {
     return;
   }
 
-  if (act === "del") {
-    const n = row.querySelector(".dt").textContent;
-    if (!confirm(`删除作者「${author}」的全部采集记录？\n（${n}，不可恢复）`)) return;
-    const r = await fetch("/api/storylib", {
-      method: "DELETE",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ author }),
-    });
-    if (!r.ok) {
-      const err = await r.json().catch(() => ({}));
-      alert("删除失败：" + (err.detail || r.status));
-      return;
+  if (act !== "del" && act !== "delOne") return;
+  const item = act === "delOne" ? btn.closest(".slib-item") : null;
+  const message = item
+    ? '删除单条记录「' + item.querySelector(".t").textContent + '」？\n（不可恢复）'
+    : '删除作者「' + author + '」的全部采集记录？\n（' + row.querySelector(".dt").textContent + '，不可恢复）';
+  if (!confirm(message)) return;
+  try {
+    await postJson("/api/storylib", item ? { url: item.dataset.url } : { author }, "DELETE");
+    if (item) {
+      item.remove();
+      if (!row.querySelector(".slib-item")) row.querySelector(".slib-detail")?.remove();
     }
     loadStoryLib();
     loadProfileSources();
-    return;
-  }
-
-  if (act === "delOne") {
-    const url = btn.closest(".slib-item").dataset.url;
-    const t = btn.closest(".slib-item").querySelector(".t").textContent;
-    if (!confirm(`删除单条记录「${t}」？\n（不可恢复）`)) return;
-    const r = await fetch("/api/storylib", {
-      method: "DELETE",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url }),
-    });
-    if (!r.ok) {
-      const err = await r.json().catch(() => ({}));
-      alert("删除失败：" + (err.detail || r.status));
-      return;
-    }
-    // 刷新列表 + 重新展开该作者详情
-    loadStoryLib();
-    loadProfileSources();
-    btn.closest(".slib-item").remove();
-    const left = row.querySelectorAll(".slib-item").length;
-    if (!left) { const d = row.querySelector(".slib-detail"); if (d) d.remove(); }
-    return;
+  } catch (e) {
+    alert("删除失败：" + e.message);
   }
 });
 
@@ -1945,47 +1436,18 @@ $("btnManageLib").addEventListener("click", () => {
   libMask.classList.add("show");
   loadStoryLib();
 });
-$("libClose").addEventListener("click", () => libMask.classList.remove("show"));
-libMask.addEventListener("click", (e) => {
-  if (e.target === libMask) libMask.classList.remove("show");
-});
+bindDismiss("libMask", "libClose");
 
 /* ---------- 首启引导（Edge → API Key → 知乎登录） ---------- */
 
-let setupNeeded = false;
 let setupTimer = null;
 let settingsPanelOpen = false;
 
-async function fillSetupProviders() {
-  try {
-    const r = await fetch("/api/models");
-    const data = await r.json();
-    const sel = $("setupProviderSel");
-    (data.providers || []).forEach((p) => {
-      const opt = document.createElement("option");
-      opt.value = p.name;
-      opt.textContent = p.name;
-      sel.appendChild(opt);
-    });
-    if (data.current) sel.value = data.current.provider;
-  } catch (e) { /* 服务不可用时保持空 */ }
-}
-
 async function setModeChoice(mode) {
-  try {
-    const r = await fetch("/api/mode", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ mode }),
-    });
-    if (!r.ok) return;
-    const data = await r.json();
-    genMode = data.effective.mode;
-    document.querySelectorAll('input[name="genMode"]').forEach((el) => {
-      el.checked = (el.value === genMode);
-    });
-    loadConfig();
-  } catch (e) { /* 旧服务无 /api/mode */ }
+  const data = await postJson("/api/mode", { mode });
+  genMode = data.effective.mode;
+  selectRadio("genMode", genMode);
+  loadConfig();
 }
 
 /* 用户手动点选的卡片（null=未点选，按后端状态取默认）。
@@ -2053,18 +1515,15 @@ function renderModeCardState(st) {
 
 async function loadSetupStatus(allowFast) {
   try {
-    let r = await fetch(allowFast ? "/api/setup/status?fast=1" : "/api/setup/status");
-    let st = await r.json();
+    let st = await getJson(allowFast ? "/api/setup/status?fast=1" : "/api/setup/status");
     // 首启快速探测命中已配置状态直接放行（2ms），仅在需要进一步实测 Web 登录态时才回退完整探测
     if (allowFast && st.setup_needed && st.edge_ok && st.zhihu_logged_in && !st.llm_configured && !st.web_llm_logged_in) {
-      r = await fetch("/api/setup/status");
-      st = await r.json();
+      st = await getJson("/api/setup/status");
     }
     setupCache = st;
     if (st.version) $("setupVersion").textContent = "v" + st.version;
-    setupNeeded = !!st.setup_needed;
     if (!st.setup_needed && !manualGuideOpen) { hideSetupWizard(); return st; }
-    if (!modelProviders.length) fillSetupProviders();
+    if (!modelProviders.length) loadModels();
 
     const edge = $("stepEdge");
     const mode = $("stepMode");
@@ -2173,8 +1632,7 @@ async function refreshZhihuLoginState() {
   setZhihuLoginState("检测中…", "");
   try {
     // 使用 fast=1 只读知乎登录状态，绝不在打开设置时同步拉起无头 Edge 探测大模型
-    const r = await fetch("/api/setup/status?fast=1");
-    const st = await r.json();
+    const st = await getJson("/api/setup/status?fast=1");
     if (!st.zhihu_logged_in) {
       setZhihuLoginState("未登录（点右侧「重新登录知乎」）", "err");
     } else if (st.zhihu_login_stale) {
@@ -2192,8 +1650,7 @@ async function checkZhihuLogin() {
   btn.disabled = true;
   setZhihuLoginState("正在打开知乎确认登录态…", "");
   try {
-    const r = await fetch("/api/setup/zhihu-check", { method: "POST" });
-    const d = await r.json();
+    const d = await postJson("/api/setup/zhihu-check");
     if (!d.ok) { setZhihuLoginState(d.message || "检查未执行", "err"); return; }
     setZhihuLoginState(d.logged_in
       ? ("✓ 登录态有效（" + (d.detail || "") + "）")
@@ -2210,33 +1667,25 @@ async function reloginZhihu() {
   const btn = $("btnZhihuRelogin");
   btn.disabled = true;
   try {
-    const r = await fetch("/api/setup/zhihu-login", { method: "POST" });
-    const d = await r.json();
-    if (!d.ok) { setZhihuLoginState(d.detail || d.message || "无法启动登录", "err"); return; }
+    const result = await postJson("/api/setup/zhihu-login");
+    if (!result.ok) throw new Error(result.detail || result.message || "无法启动登录");
     setZhihuLoginState("请在弹出的 Edge 窗口完成登录…", "");
-    const timer = setInterval(async () => {
-      try {
-        const sr = await fetch("/api/setup/status");
-        const st = await sr.json();
-        if (st.login_running) return;
-        clearInterval(timer);
-        btn.disabled = false;
-        if (st.zhihu_login_stale) {
-          setZhihuLoginState("登录未完成：" + (st.zhihu_login_stale_reason || ""), "err");
-        } else {
-          setZhihuLoginState("✓ 已登录（正在实测确认…）", "ok");
-          checkZhihuLogin();
-        }
-      } catch (e) { /* 继续轮询 */ }
-    }, 3000);
+    const st = await waitForLogin(status => !status.login_running, 3000);
+    if (st.zhihu_login_stale || !st.zhihu_logged_in) {
+      setZhihuLoginState("登录未完成：" + (st.zhihu_login_stale_reason || st.login_error || "请重试"), "err");
+    } else {
+      setZhihuLoginState("✓ 已登录（正在实测确认…）", "ok");
+      await checkZhihuLogin();
+    }
   } catch (e) {
-    btn.disabled = false;
     setZhihuLoginState("登录请求失败：" + e.message, "err");
+  } finally {
+    btn.disabled = false;
   }
 }
 
-$("btnZhihuCheck") && $("btnZhihuCheck").addEventListener("click", checkZhihuLogin);
-$("btnZhihuRelogin") && $("btnZhihuRelogin").addEventListener("click", reloginZhihu);
+onClick("btnZhihuCheck", checkZhihuLogin);
+onClick("btnZhihuRelogin", reloginZhihu);
 
 function openSettingsPanel() {
   hideSetupWizard();
@@ -2257,16 +1706,7 @@ window.closeSettingsPanel = () => {
 $("btnSetup").addEventListener("click", openSettingsPanel);
 $("btnOpenSettingsModels").addEventListener("click", openSettingsPanel);
 
-$("settingsClose").addEventListener("click", () => {
-  settingsPanelOpen = false;
-  $("settingsMask").classList.remove("show");
-});
-$("settingsMask").addEventListener("click", (e) => {
-  if (e.target === $("settingsMask")) {
-    settingsPanelOpen = false;
-    $("settingsMask").classList.remove("show");
-  }
-});
+bindDismiss("settingsMask", "settingsClose", window.closeSettingsPanel);
 
 $("btnSetupFinish").addEventListener("click", hideSetupWizard);
 
@@ -2614,18 +2054,12 @@ $("btnKeySave").addEventListener("click", async () => {
   btn.disabled = true;
   btn.textContent = "保存中…";
   try {
-    const r = await fetch("/api/setup/apikey", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider: $("setupProviderSel").value, api_key: key }),
-    });
-    if (!r.ok) throw new Error((await r.json()).detail || "保存失败");
-    const t = await fetch("/api/setup/test-api", { method: "POST" });
-    const td = await t.json();
+    await postJson("/api/setup/apikey", { provider: $("setupProviderSel").value, api_key: key });
+    const td = await postJson("/api/setup/test-api");
     if (td.ok) {
       $("keyOk").textContent = "已保存，连接测试成功：" + td.detail;
       $("setupApiKey").value = "";
-      await setModeChoice("api");
+      await setModeChoice("api").catch(() => {});
       loadSetupStatus();
       loadModels(); loadConfig();
     } else {
@@ -2640,61 +2074,45 @@ $("btnKeySave").addEventListener("click", async () => {
   }
 });
 
-$("btnWebLogin").addEventListener("click", async () => {
-  const btn = $("btnWebLogin");
-  btn.disabled = true;
-  btn.textContent = "登录引导中，请在弹出的 Edge 窗口完成…";
-  $("webErr").textContent = "";
-  $("webOk").textContent = "";
+async function startSetupLogin(web) {
+  const button = $(web ? "btnWebLogin" : "btnZhihuLogin");
+  const prefix = web ? "web" : "zhihu";
+  const driver = setupCache?.web_driver || webDriverCurrent;
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = "登录引导中，请在弹出的 Edge 窗口完成…";
+  $(prefix + "Err").textContent = $(prefix + "Ok").textContent = "";
   try {
-    const targetDriver = (setupCache && setupCache.web_driver) || webDriverCurrent;
-    if (!targetDriver) {
-      throw new Error("尚未加载模型配置，请重试");
+    if (web) {
+      if (!driver) throw new Error("尚未加载模型配置，请重试");
+      await postJson("/api/setup/web-login", { name: driver });
+      // 账号仍处登录过程中，模式预检可能暂时拒绝切换。继续等登录线程结束。
+      await setModeChoice("web").catch(() => {});
+    } else {
+      await postJson("/api/setup/zhihu-login");
     }
-    const r = await fetch("/api/setup/web-login", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: targetDriver }),
-    });
-    if (!r.ok) throw new Error((await r.json()).detail || "启动失败");
-    await setModeChoice("web");
-    if (setupTimer) clearInterval(setupTimer);
+    clearInterval(setupTimer);
     setupTimer = setInterval(pollSetupStatus, 2500);
   } catch (e) {
-    $("webErr").textContent = e.message;
-    btn.disabled = false;
-    btn.textContent = "打开 Edge 登录 " + ((setupCache && setupCache.web_driver) || "网页版");
+    $(prefix + "Err").textContent = e.message;
+    button.disabled = false;
+    button.textContent = label;
   }
-});
+}
 
-$("btnZhihuLogin").addEventListener("click", async () => {
-  const btn = $("btnZhihuLogin");
-  btn.disabled = true;
-  btn.textContent = "登录引导中，请在弹出的 Edge 窗口完成…";
-  $("zhihuErr").textContent = "";
-  $("zhihuOk").textContent = "";
-  try {
-    const r = await fetch("/api/setup/zhihu-login", { method: "POST" });
-    if (!r.ok) throw new Error((await r.json()).detail || "启动失败");
-    if (setupTimer) clearInterval(setupTimer);
-    setupTimer = setInterval(pollSetupStatus, 2500);
-  } catch (e) {
-    $("zhihuErr").textContent = e.message;
-    btn.disabled = false;
-    btn.textContent = "打开 Edge 登录知乎";
-  }
-});
+onClick("btnWebLogin", () => startSetupLogin(true));
+onClick("btnZhihuLogin", () => startSetupLogin(false));
 
 /* ---------- 任务运行 ---------- */
 
 function connectSSE() {
   if (es) es.close();
   es = new EventSource("/api/events");
-  es.addEventListener("stage", (e) => handleLogEvent(e, "stage"));
-  es.addEventListener("result", (e) => handleLogEvent(e, "result"));
-  es.addEventListener("error", (e) => handleLogEvent(e, "error"));
-  es.addEventListener("log", (e) => handleLogEvent(e, ""));
-  es.addEventListener("run_end", (e) => handleLogEvent(e, "run_end"));
+  for (const type of ["stage", "result", "error", "log", "run_end"]) {
+    es.addEventListener(type, e => handleLogEvent(e, type === "log" ? "" : type));
+  }
   es.addEventListener("progress", (e) => {
+    if (taskState !== "running") return;
     const p = JSON.parse(e.data);
     if (p.task) {
       // 阶段进度（文风提炼等）：pct 有值=定宽；无值=不确定（LLM 剖析中）
@@ -2708,7 +2126,7 @@ function connectSSE() {
       $("progressText").textContent = `模型思考中… 已思考 ${p.chars} 字符`;
       return;
     }
-    genChars = p.chars;
+    const genChars = p.chars;
     const pct = Math.min(100, Math.round((genChars / 8000) * 100));
     $("progressFill").classList.remove("indeterminate");
     $("progressFill").style.width = pct + "%";
@@ -2719,13 +2137,12 @@ function connectSSE() {
   });
   es.addEventListener("state", (e) => {
     const s = JSON.parse(e.data);
+    statusVersion++;
+    statusPending = false;
     setState(s.state, s.message, s.guide_needed);
     if (["done", "error", "stopped", "timeout"].includes(s.state)) {
-      genChars = 0;
-      refreshStatus();
-      loadStories();
-      loadAuthors();  // 文风提炼完成后下拉即时更新
-      loadProfileSources();  // 采集完成后来源下拉即时更新
+      refreshTaskLists();
+      pollTaskProgress(false, true);
     }
   });
   es.onopen = () => {
@@ -2735,20 +2152,6 @@ function connectSSE() {
       loadLogHistory();  // 页面刷新后回放最近日志（SSE 不补历史）
     }
   };
-}
-
-async function refreshStatus() {
-  try {
-    const r = await fetch("/api/status");
-    const st = await r.json();
-    if (st.context && (st.context.title || st.context.profile || st.context.collect)) {
-      renderContext(st.context);
-    }
-    if (st.story && st.story.text) {
-      const ctx = st.context || {};
-      renderStory(st.story, ctx.title || null);
-    }
-  } catch (e) { /* ignore */ }
 }
 
 async function run() {
@@ -2763,32 +2166,40 @@ async function run() {
   if (currentMode === "single") {
     body.rounds = parseInt($("classicRounds").value, 10) || 1;
   }
+  return startTask(body);
+}
+
+function reportTaskError(message) {
+  addLog(message, "error");
+  window.AutoQuillShell?.showToast(message, "err", 6000);
+}
+
+async function startTask(body) {
   $("logBox").innerHTML = "";
-  genChars = 0;
   formatScore = null;
   try {
-    const r = await fetch("/api/run", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (!r.ok) {
-      const err = await r.json().catch(() => ({}));
-      addLog("启动失败：" + (err.detail || r.status), "error");
-      return;
-    }
+    await postJson("/api/run", body);
+    ++statusVersion;
+    statusPending = false;
     connectSSE();
     if (window.AutoQuillShell) window.AutoQuillShell.setLogDrawer(true);
   } catch (e) {
-    addLog("无法连接服务：" + e, "error");
+    reportTaskError((e.status ? "启动失败：" : "无法连接服务：") + e.message);
   }
 }
 
 async function stop() {
+  const button = $("btnStop");
+  button.disabled = true;
   try {
-    await fetch("/api/stop", { method: "POST" });
-    addLog("已发送停止请求…", "error");
-  } catch (e) { /* ignore */ }
+    const result = await postJson("/api/stop");
+    if (result.ok === false) throw new Error(result.message || "服务端拒绝停止");
+    addLog(result.message || "已发送停止请求…", "error");
+  } catch (e) {
+    reportTaskError("停止请求失败：" + e.message);
+  } finally {
+    button.disabled = !["running", "stopping"].includes(taskState);
+  }
 }
 
 /* ---------- 初始化 ---------- */
@@ -2806,89 +2217,30 @@ document.querySelectorAll("#modeGroup input[name=mode]").forEach((el) => {
 
 $("btnRun").onclick = run;
 $("btnStop").onclick = stop;
-$("modalClose").onclick = () => $("modalMask").classList.remove("show");
-$("modalMask").addEventListener("click", (e) => {
-  if (e.target === $("modalMask")) $("modalMask").classList.remove("show");
-});
+bindDismiss("modalMask", "modalClose");
 
 (async () => {
-  renderLeftMode();
+  document.addEventListener("DOMContentLoaded", () => applyLeftMode(window.currentLeftMode), { once: true });
   $("leftModeSel").addEventListener("change", (e) => applyLeftMode(e.target.value));
   initTunables();
-  // 已发布内容看板（事件绑定由 dashboard.js 负责）
-  if (window.AutoQuillDashboard) window.AutoQuillDashboard.init();
   // 草稿箱素材
-  $("btnDraftsRefresh") && $("btnDraftsRefresh").addEventListener("click", refreshDrafts);
-  $("btnDraftsRefresh2") && $("btnDraftsRefresh2").addEventListener("click", refreshDrafts);
-  $("btnDraftsApply").addEventListener("click", () => {
-    if (draftDebounce) clearTimeout(draftDebounce);
-    loadDrafts();
-  });
-  $("btnDraftsReset").addEventListener("click", resetDrafts);
-  ["draftQ", "draftStart", "draftEnd", "draftMinChars", "draftMaxChars", "draftSort"].forEach((id) => {
-    const el = $(id);
-    el.addEventListener("change", () => {
-      if (id === "draftQ") draftState.q = el.value;
-      else if (id === "draftStart") draftState.start = el.value;
-      else if (id === "draftEnd") draftState.end = el.value;
-      else if (id === "draftMinChars") draftState.minChars = parseInt(el.value || "0", 10) || 0;
-      else if (id === "draftMaxChars") draftState.maxChars = parseInt(el.value || "0", 10) || 0;
-      else if (id === "draftSort") draftState.sort = el.value;
-      syncDraftQuick();
-      if (draftDebounce) clearTimeout(draftDebounce);
-      draftDebounce = setTimeout(() => loadDrafts(), 400);
-    });
-  });
-  $("draftQ").addEventListener("input", () => {
-    draftState.q = $("draftQ").value;
-    if (draftDebounce) clearTimeout(draftDebounce);
-    draftDebounce = setTimeout(() => loadDrafts(), 600);
-  });
-  $("draftQ").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") {
-      if (draftDebounce) clearTimeout(draftDebounce);
-      loadDrafts();
-    }
-  });
-  document.querySelectorAll("#pane-drafts .df-quick .chip-btn").forEach((b) =>
-    b.addEventListener("click", () => applyDraftQuick(b.dataset.from)));
+  onClick("btnDraftsRefresh", refreshDrafts);
+  onClick("btnDraftsRefresh2", refreshDrafts);
   $("draftSelAll").addEventListener("change", (e) => {
     const on = e.target.checked;
     document.querySelectorAll("#draftList .cb").forEach((cb) => {
       cb.checked = on;
-      const qid = cb.dataset.qid;
-      if (on) draftSel.add(qid); else draftSel.delete(qid);
+      toggleDraftSel(cb.closest(".dft-row"), on);
     });
-    document.querySelectorAll("#draftList .dft-row").forEach((row) => row.classList.toggle("sel", on));
     updateDraftSelAll();
   });
-  $("draftList").addEventListener("click", onDraftListClick);
-  $("btnDraftsDelete").addEventListener("click", draftsDeleteSelected);
-  $("draftViewClose").addEventListener("click", closeDraftView);
-  $("draftViewMask").addEventListener("click", (e) => {
-    if (e.target === $("draftViewMask")) closeDraftView();
-  });
+  onClick("draftList", onDraftListClick);
+  onClick("btnDraftsDelete", draftsDeleteSelected);
+  bindDismiss("draftViewMask", "draftViewClose");
   // 按需懒加载：隐藏页签（手动运行 / 文风蒸馏 / 系统设置 / 历史日志）延后到首次访问或抽屉展开
   loadSetupStatus(true);  // 优先走 fast=1，2ms 完成首启判定
   restoreUpdateStatus().then(checkUpdateOnStartup);
-  try {
-    const r = await fetch("/api/status");
-    const st = await r.json();
-    setState(st.state, st.message);
-    if (st.state === "running") {
-      connectSSE();
-      if (st.progress) applyTaskProgress(st.progress);
-    } else {
-      if (st.context && (st.context.title || st.context.profile || st.context.collect)) {
-        renderContext(st.context);
-      }
-      if (st.story && st.story.text) {
-        renderStory(st.story, (st.context || {}).title || null);
-      }
-    }
-  } catch (e) {
-    setState("error", "无法连接后端");
-  }
+  await pollTaskProgress(true);
 })();
 
 /* ---------- 意见反馈 ---------- */
@@ -2910,8 +2262,7 @@ $("modalMask").addEventListener("click", (e) => {
   function close() { mask.classList.remove("show"); }
 
   $("btnFeedback").addEventListener("click", open);
-  $("feedbackClose").addEventListener("click", close);
-  mask.addEventListener("click", (e) => { if (e.target === mask) close(); });
+  bindDismiss("feedbackMask", "feedbackClose", close);
 
   submit.addEventListener("click", async () => {
     const t = text.value.trim();
@@ -2919,16 +2270,7 @@ $("modalMask").addEventListener("click", (e) => {
     submit.disabled = true;
     msg.textContent = "提交中…";
     try {
-      const r = await fetch("/api/feedback", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: t,
-          category: cat.value,
-          context: ctx.value.trim(),
-        }),
-      });
-      const d = await r.json();
+      const d = await postJson("/api/feedback", { text: t, category: cat.value, context: ctx.value.trim() });
       if (d && d.ok) {
         msg.textContent = "✓ 已记录，感谢反馈";
         text.value = "";

@@ -53,7 +53,7 @@ class StoryModelProvenanceTests(unittest.TestCase):
             shutil.rmtree(self.root / "output")
             (self.root / "logs").mkdir()
             shutil.rmtree(self.root / "logs")
-            from webui import _snapshot
+            from workflows.creator import _snapshot
             dashboard = self.root / "data" / "published_answers_2026-01-01.json"
             dashboard.write_text(json.dumps([{"aid": "456"}]), encoding="utf-8")
             before = index_file.read_bytes()

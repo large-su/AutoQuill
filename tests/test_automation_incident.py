@@ -84,7 +84,7 @@ class IncidentReproductionTest(unittest.TestCase):
             {"state": "timeout", "message": "总时长超 900s", "worker_alive": True},
             {"state": "timeout", "message": "总时长超 900s", "worker_alive": False},
         ]
-        with mock.patch("webui.run_manager.runner", fake_runner), \
+        with mock.patch("workflows.runner.runner", fake_runner), \
                 mock.patch.object(executor, "_browser_busy", return_value=[]), \
                 mock.patch.object(pool, "profile_in_use", return_value=False), \
                 mock.patch.object(executor, "_checkin_context", return_value={}), \

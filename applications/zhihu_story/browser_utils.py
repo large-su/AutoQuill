@@ -6,16 +6,18 @@
 # ============================================================
 
 import html as _html
-import json
 import logging
 import os
 import re
 import time
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 log = logging.getLogger(__name__)
 
 from core.paths import data as _data_path
+from core.zhihu_links import extract_answer_id, normalize_author_url, normalize_question_url
+from core.task_context import WebInteractionError, WorkflowCancelled
 
 
 def story_html_to_text(html):
@@ -116,6 +118,31 @@ _NAV_TIMEOUT = 35000
 _LAUNCH_TIMEOUT_MS = 60000
 
 
+LOGIN_EXPIRED_MSG = (
+    "知乎登录态已失效（页面被重定向到登录页），请在控制台右上角「设置」里"
+    "重新登录知乎，然后再点刷新")
+
+
+class ZhihuLoginRequired(RuntimeError):
+    """知乎登录态失效，需用户重新登录。"""
+
+
+# 捕获页面抖动而降级时，取消、登录失效或网站明确限制必须交回上层。
+INTERACTION_ABORTS = (WorkflowCancelled, WebInteractionError, ZhihuLoginRequired)
+
+
+def report_progress(logger, source, progress, text):
+    """进度展示失败不阻断业务，用户取消和登录失效必须向上传递。"""
+    logger.info("%s：%s", source, text)
+    if progress:
+        try:
+            progress(text)
+        except INTERACTION_ABORTS:
+            raise
+        except Exception:
+            logger.debug("界面进度更新失败", exc_info=True)
+
+
 def page_needs_login(page):
     """当前页面是否停在知乎登录页（登录态失效的直接证据）。
 
@@ -129,6 +156,21 @@ def page_needs_login(page):
     except Exception:             # noqa: BLE001 页面已关/上下文已断
         return False
     return isinstance(url, str) and "/signin" in url
+
+
+def require_login(page):
+    if page_needs_login(page):
+        raise ZhihuLoginRequired(LOGIN_EXPIRED_MSG)
+
+
+def require_answer_target(page, requested_url):
+    """发评论前核对真实回答页，避免被重定向后误评另一篇或问题首页。"""
+    require_login(page)
+    wanted = extract_answer_id(str(requested_url or ""))
+    if wanted:
+        actual = urlsplit(str(page.url or ""))
+        if extract_answer_id(actual.path) != wanted:
+            raise RuntimeError("已离开目标回答，停止互动")
 
 
 def build_draft_marker(text, limit=60):
@@ -622,43 +664,6 @@ _RECOMMEND_QUESTIONS_JS = r"""
 }
 """
 
-def normalize_question_url(href):
-    """把知乎链接规整为纯问题 URL（去掉 /answer/ 后缀、协议归一）。
-    无法识别时返回 None。"""
-    if not href:
-        return None
-    m = re.search(r"/question/(\d+)", href)
-    if not m:
-        return None
-    return f"https://www.zhihu.com/question/{m.group(1)}"
-
-
-def normalize_author_url(url):
-    """作者页 URL 归一到「回答」列表：/posts（文章）→ /answers（回答）。
-
-    采集管线按回答提取（get_author_answer / extract_answer_id），文章页
-    /p/ 链接不在支持范围；用户常粘贴 /posts 链接，自动归一到 /answers
-    以免读空、误判为"无文章"。无法识别时原样返回。"""
-    if not url:
-        return url
-    m = re.match(r"^(https?://[^/]+/people/[^/?#]+)/posts(?:[/?#]|$)", url.strip())
-    if m:
-        return m.group(1) + "/answers"
-    return url.strip()
-
-
-def extract_answer_id(href):
-    """从链接提取答案 ID；无法识别（非 /answer/ 链接）返回 None。
-
-    作者采集场景必须用独立回答页 /answer/{aid}：知乎只渲染该作者
-    的回答（无排名、无懒加载）。绝不能把链接规整成问题页——那会
-    提取到问题下排名第一的回答，而不是该作者的回答。"""
-    if not href:
-        return None
-    m = re.search(r"/answer/(\d+)", href)
-    return m.group(1) if m else None
-
-
 def build_story_record(data, author, source="author_page_dom"):
     """把提取结果构造成采集库记录（补作者/来源/时间戳）。"""
     footer = dict(data.get("footer") or {})
@@ -670,5 +675,3 @@ def build_story_record(data, author, source="author_page_dom"):
         "source": source,
         "collected_at": time.strftime("%Y-%m-%d"),
     }
-
-

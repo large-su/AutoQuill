@@ -14,8 +14,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from webui import _snapshot as snap
-from webui import drafts, published
+from workflows.creator import _snapshot as snap
+from workflows.creator import drafts, published
 
 
 def _rows(key, values):
@@ -75,8 +75,8 @@ class PruneRowsTest(unittest.TestCase):
 
 
 def drafts_prune(data_dir, qids):
-    """在给定目录上跑 drafts.prune_qids（临时改模块级 _DATA_DIR）。"""
-    with mock.patch.object(drafts, "_DATA_DIR", data_dir):
+    """在给定目录上跑 drafts.prune_qids。"""
+    with mock.patch("workflows.creator._snapshot.data_dir", return_value=data_dir):
         return drafts.prune_qids(qids)
 
 
@@ -88,7 +88,7 @@ class ModulePruneTest(unittest.TestCase):
         (self.tmp / "published_answers_2026-09-19.json").write_text(
             json.dumps(_rows("aid", ["a1", "a2"]), ensure_ascii=False),
             encoding="utf-8")
-        with mock.patch.object(published, "_DATA_DIR", self.tmp):
+        with mock.patch("workflows.creator._snapshot.data_dir", return_value=self.tmp):
             removed = published.prune_aids(["a1"])
         self.assertEqual(removed, 1)
         left = json.loads((self.tmp / "published_answers_2026-09-19.json")
@@ -125,24 +125,75 @@ class LoginExpiredDetectionTest(unittest.TestCase):
         self.assertFalse(page_needs_login(types.SimpleNamespace(url="")))
 
     def test_scrapers_and_deletes_guard_on_login(self):
-        """两个抓取器与两条删除链路都必须检查「页面是否停在登录页」。"""
-        for rel in ("webui/published.py", "webui/drafts.py"):
-            with open(rel, encoding="utf-8") as f:
-                src = f.read()
-            self.assertIn("page_needs_login", src, rel)
-            self.assertIn("ZhihuLoginRequired", src, rel)
-            self.assertIn("LOGIN_EXPIRED_MSG", src, rel)
+        """四条真实业务入口遇到登录跳转，都应在读取或点击卡片之前退出。"""
+        from applications.zhihu_story import browser_adapter
+
+        calls = [(published.scrape, ()), (drafts.scrape, ()),
+                 (published.delete_zhihu, (["12"],)), (drafts.delete_drafts, (["12"],))]
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch("workflows.creator._snapshot.data_dir", return_value=Path(folder)), \
+                mock.patch("core.feedback_archive.initialize"), \
+                mock.patch("time.sleep"):
+            for operation, args in calls:
+                browser = mock.MagicMock()
+                browser.page.url = "https://www.zhihu.com/signin?next=/creator"
+                with self.subTest(operation=operation), \
+                        mock.patch.object(browser_adapter, "ZhihuBrowser", return_value=browser):
+                    with self.assertRaises(browser_adapter.ZhihuLoginRequired) as raised:
+                        operation(*args)
+                    self.assertEqual(str(raised.exception), browser_adapter.LOGIN_EXPIRED_MSG)
+                    browser._safe_evaluate.assert_not_called()
+                    browser.close.assert_called_once()
 
     def test_delete_endpoints_sync_local_snapshot(self):
-        """知乎删除成功后必须同步剔除本地快照（用户在网页端删完不必重抓）。"""
-        with open("webui/dashboard_api.py", encoding="utf-8") as f:
-            dash = f.read()
-        with open("webui/drafts_api.py", encoding="utf-8") as f:
-            drf = f.read()
-        self.assertIn("published.prune_aids(deleted)", dash)
-        self.assertIn("drafts.prune_qids(deleted)", drf)
-        self.assertIn("need_login=True", dash)
-        self.assertIn("need_login=True", drf)
+        """直接运行路由和状态轮询，只有平台确认删除的编号可以离开本地快照。"""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from applications.zhihu_story.browser_adapter import ZhihuLoginRequired
+        from webui import browser_tasks, dashboard_api, drafts_api
+        from workflows.creator import snapshot_jobs
+
+        app = FastAPI()
+        dashboard_api.register_dashboard(app)
+        drafts_api.register_drafts(app)
+        cases = [
+            ("/api/dashboard/delete-zhihu", published, "delete_zhihu", "aid",
+             "published_answers", browser_tasks._DASH_DEL),
+            ("/api/drafts/delete", drafts, "delete_drafts", "qid",
+             "drafts", browser_tasks._DRAFTS_DEL),
+        ]
+
+        def inline(*, target, daemon):
+            return types.SimpleNamespace(start=target)
+
+        with tempfile.TemporaryDirectory() as folder, \
+                TestClient(app) as client, \
+                mock.patch.object(snapshot_jobs, "threading", types.SimpleNamespace(Thread=inline)), \
+                mock.patch("web_drivers.browser_pool.profile_in_use", return_value=False), \
+                mock.patch("webui.run_manager.runner.status", return_value={}), \
+                mock.patch.dict(browser_tasks._ZHIHU_LOGIN_STALE):
+            for route, module, operation, key, prefix, state in cases:
+                with self.subTest(route=route), mock.patch.dict(state, status="idle"), \
+                        mock.patch("workflows.creator._snapshot.data_dir", return_value=Path(folder)), \
+                        mock.patch.object(module, operation, return_value=["12"]) as remove:
+                    path = Path(folder) / f"{prefix}_2026-09-19.json"
+                    path.write_text(json.dumps(_rows(key, ["12", "123", "5"])), encoding="utf-8")
+                    request = {key + "s": ["12", "123"]}
+                    self.assertTrue(client.post(route, json=request).json()["ok"])
+                    status = client.get(route + "/status").json()
+                    self.assertEqual((status["status"], status["deleted"], status["removed"]),
+                                     ("done", 1, 1))
+                    self.assertEqual(remove.call_args.args[0], ["12", "123"])
+                    self.assertEqual([r[key] for r in json.loads(path.read_text(encoding="utf-8"))],
+                                     ["123", "5"])
+                    before = path.read_bytes()
+                    remove.side_effect = ZhihuLoginRequired("请重新登录")
+                    self.assertTrue(client.post(route, json=request).json()["ok"])
+                    status = client.get(route + "/status").json()
+                    self.assertEqual(status["status"], "error")
+                    self.assertTrue(status["need_login"])
+                    self.assertTrue(browser_tasks.zhihu_login_stale()["stale"])
+                    self.assertEqual(path.read_bytes(), before)
 
 
 if __name__ == "__main__":

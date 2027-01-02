@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 from collections import defaultdict
 from copy import deepcopy
@@ -12,12 +11,13 @@ from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
-from core import account_metrics, evolution, feedback_archive, release_windows
-from webui import published, zhihu_analytics
+from core import account_metrics, feedback_archive, release_windows
+from core.feedback_snapshot import METRICS, counts, publication_day
+from workflows.creator import _snapshot, published, zhihu_analytics
 
 _PRIORITY = {"state-import": 0, "mirror": 1, "legacy-import": 2, "capture": 3}
 _WINDOWS = {"7d": 7, "30d": 30, "90d": 90, "180d": 180, "all": None}
-_METRICS = tuple(evolution._METRICS)
+_METRICS = tuple(METRICS)
 _COUNTERS = ("published", *_METRICS)
 _OFFICIAL_FIELDS = {
     "impressions": "show", "reads": "pv", "likes": "upvote", "comments": "comment",
@@ -28,43 +28,19 @@ _EXTRA = ("impressions", "shares", "ctr", "read_finished_rate")
 _LOCK = threading.Lock()
 
 
-def _mirrors(directory):
-    """DirEntry 在 Windows 上可直接复用目录枚举获得的文件属性。"""
-    try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if (entry.name.startswith("published_answers_") and
-                        entry.name.endswith(".json") and entry.is_file()):
-                    stat = entry.stat()
-                    yield entry.path, stat.st_mtime_ns, stat.st_size
-    except OSError:
-        return
-
-
-@lru_cache(maxsize=2048)
-def _archive_paths(directory, modified_ns):
-    # 仅复用文件名。增删会更新日期目录时间，原地修改仍由逐文件 stat 发现。
-    with os.scandir(directory) as entries:
-        return tuple(e.path for e in entries if e.name.startswith("snapshot-")
-                     and e.name.endswith(".json") and e.is_file())
-
-
 def _beijing_today():
     return datetime.now(release_windows.ZH_TZ).date()
 
 
 def _fingerprint(root):
-    archive = []
     try:
-        with os.scandir(root / "feedback_archive") as entries:
-            for directory in entries:
-                if not directory.is_dir():
-                    continue
-                for path in _archive_paths(directory.path, directory.stat().st_mtime_ns):
-                    stat = os.stat(path)
-                    archive.append((path, stat.st_mtime_ns, stat.st_size))
+        archive = feedback_archive.archive_files(root / "feedback_archive")
     except OSError:
-        pass
+        archive = ()
+    try:
+        mirrors = tuple(sorted(feedback_archive.mirror_files(root)))
+    except OSError:
+        mirrors = ()
     state = []
     for filename in ("account_metrics.jsonl", "zhihu_analytics.json"):
         try:
@@ -73,7 +49,7 @@ def _fingerprint(root):
         except OSError:
             state.append(None)
     # 保留每个文件的时间和大小及当前北京日期，既发现文件变更也在跨日后自动失效缓存。
-    return tuple(sorted(archive)), tuple(sorted(_mirrors(root))), tuple(state), _beijing_today().isoformat()
+    return archive, mirrors, tuple(state), _beijing_today().isoformat()
 
 
 def _work_rows(raw, day):
@@ -85,17 +61,8 @@ def _work_rows(raw, day):
         aid = str(item.get("aid") or "").strip()
         if not aid or aid in rows:
             continue
-        metrics = item.get("metrics")
-        if not isinstance(metrics, dict):
-            metrics = item
-        try:
-            values = {
-                key: published._to_number(metrics.get(label, metrics.get(key)))
-                for key, label in evolution._METRICS.items()
-            }
-        except (ValueError, OverflowError):
-            continue
-        pub = evolution._publish(item.get("publish_date") or item.get("publish"), day)
+        values = counts(item)
+        pub = publication_day(item.get("publish_date") or item.get("publish"), day)
         if pub and not release_windows.timestamp(pub):
             pub = ""
         rows[aid] = dict(values, publish_date=pub)
@@ -139,23 +106,7 @@ def _read_days(root):
 
 
 def _read_followers(root):
-    try:
-        lines = (root / "state" / "account_metrics.jsonl").read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        return {}
-    observations = []
-    for line in lines:
-        try:
-            item = json.loads(line)
-            if not isinstance(item, dict) or item.get("source") != "zhihu_me":
-                continue
-            ident = item.get("id")
-            at = account_metrics._timestamp(item.get("at"))
-            count = account_metrics._count(item.get("count"))
-            if isinstance(ident, str) and ident.strip() and at and count is not None:
-                observations.append((at, ident.strip(), count))
-        except (ValueError, OverflowError):
-            continue
+    observations, _ = account_metrics.read_observations(root / "state" / "account_metrics.jsonl")
     if not observations:
         return {}
     observations.sort(key=lambda obs: obs[0])
@@ -293,7 +244,7 @@ def _load(directory, fingerprint):
 
 
 def _history(data_dir):
-    root = Path(published._DATA_DIR if data_dir is None else data_dir).absolute()
+    root = (_snapshot.data_dir() if data_dir is None else Path(data_dir)).absolute()
     with _LOCK:
         return _load(str(root), _fingerprint(root))
 

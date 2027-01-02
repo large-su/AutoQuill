@@ -13,11 +13,8 @@
 # 待建 naming_burst(人名轰炸)：中文分词方案未定，暂列 map 备忘
 # ============================================================
 
-import logging
 import re
 import statistics
-
-log = logging.getLogger(__name__)
 
 
 # ============================================================
@@ -35,7 +32,7 @@ QUANT_CN_RE = re.compile(
 QUANT_ARAB_RE = re.compile(r"\d+\s*(?:个|只|条|张|把|位|名|岁|次|回|人|桌|碗|杯|件|双|元|块|天|年|小时|分钟|秒|层|斤)")
 QUANT_DENSITY_CN = 20.0      # 中文量化表达 每千字 阈值（人类约 8-11，20 才提示）
 QUANT_DENSITY_ARAB = 12.0    # 阿拉伯数量表达 每千字 阈值
-QUANT_STACK_RATIO = 0.02     # 堆砌句比例阈值（validate_story_format 减分用）
+QUANT_STACK_RATIO = 0.02     # 旧版统计工具兼容值，不参与当前发布判断
 # 病态堆砌专测（AI 特征，区别于正常单数使用）：
 #   1) 跨单位换算/并列堆叠：一年，三百六十五天 / 三千二百块，四十七斤
 #   2) 同句 ≥4 处量化（含量词）：数量罗列成清单
@@ -56,14 +53,12 @@ QUANT_TRIPLE_RE = re.compile(
 
 
 
-# ============================================================
-# ★ 人物命名密度检测（防"人名轰炸"——开头一堆名字的 AI 味）
-# ============================================================
-# 启发式：常用姓氏 + 1~2 字名 粗识别（噪声较大，仅用于"开头人名过载"
-# 与"一次性全名"两个保守信号，阈值取高避免误伤）。
-# 阈值（吸取人工抽查经验：人类开头 600 字通常 0~2 个真名）：
-#   - 开头 1500 字真名 > 5 个 → 提示（一眼压力大）
-#   - 全文出现 ≤2 次的全名占比 > 70% → 提示（一堆一次性名字）
+def _story_lines(text):
+    """量词和景物检测只排除一至三级 Markdown 标题，保留原始行宽与缩进。"""
+    return [line for line in text.split("\n")
+            if line.strip() and not re.match(r"^#{1,3}\s", line.strip())]
+
+
 def check_quant_density(text):
     """检查故事文本的"量化表达密度"（数字堆砌 AI 味信号）。
 
@@ -72,7 +67,7 @@ def check_quant_density(text):
         quant_arab:      阿拉伯数字+量词 次数
         density_cn:      中文量化 / 千字
         density_arab:    阿拉伯量化 / 千字
-        stack_ratio:     含 ≥2 处量化表达的句子占比
+        stack_ratio:     换算或同句罗列 ≥4 处量化表达的句子占比
         flagged:         是否命中任一阈值（True 则需要提示重写）
         reason:          人类可读的提示语（供 details/重试反馈）
         examples:        最多 3 个堆砌句示例
@@ -80,49 +75,41 @@ def check_quant_density(text):
     if not text or not text.strip():
         return {"flagged": False, "reason": "", "examples": []}
     # 去章节标题行，避免 "## **1**" 的编号被计入
-    body_lines = [ln for ln in text.split("\n")
-                  if ln.strip() and not re.match(r"^#{1,3}\s", ln.strip())]
-    body = "\n".join(body_lines)
+    body = "\n".join(_story_lines(text))
     total = len(re.sub(r"\s+", "", body))
     if total < 100:
         return {"flagged": False, "reason": "", "examples": []}
 
     # 逐句统计 + 病态堆砌专测
     sents = [s for s in re.split(r"[。！？…\n]+", body) if s.strip()]
-    density_cn = len(QUANT_CN_RE.findall(body)) * 1000.0 / total
-    density_arab = len(QUANT_ARAB_RE.findall(body)) * 1000.0 / total
+    quant_cn = len(QUANT_CN_RE.findall(body))
+    quant_arab = len(QUANT_ARAB_RE.findall(body))
+    density_cn = quant_cn * 1000.0 / total
+    density_arab = quant_arab * 1000.0 / total
 
-    n_pair = 0
-    n_triple = 0
+    stacked = 0
     examples = []
     for s in sents:
         stripped = _QUANT_ORDINAL_RE.sub("", s)   # 先剥序数
-        if not stripped.strip():
-            continue
-        conv = QUANT_CONVERT_RE.search(stripped)   # 跨单位换算堆叠（AI 典型病）
-        triple = QUANT_TRIPLE_RE.findall(stripped) # 同句罗列（≥3 处）
-        if conv:
-            n_pair += 1
+        # 同句既有换算又有罗列时只计一次。
+        if QUANT_CONVERT_RE.search(stripped) or len(QUANT_TRIPLE_RE.findall(stripped)) >= 4:
+            stacked += 1
             if len(examples) < 3:
                 examples.append(s[:50])
-        elif len(triple) >= 4:
-            n_triple += 1
-            if len(examples) < 3:
-                examples.append(s[:50])
-    stack_ratio = (n_pair + n_triple) / max(len(sents), 1)
+    stack_ratio = stacked / max(len(sents), 1)
 
     reasons = []
     if density_cn > QUANT_DENSITY_CN:
         reasons.append(f"量化表达偏密（{density_cn:.1f}/千字）")
     if density_arab > QUANT_DENSITY_ARAB:
         reasons.append(f"阿拉伯数量表达偏多（{density_arab:.1f}/千字）")
-    if n_pair > 0 or n_triple > 0:
-        reasons.append(f"数字堆砌句 {n_pair + n_triple} 处"
+    if stacked:
+        reasons.append(f"数字堆砌句 {stacked} 处"
                        f"（重复列举/换算/罗列式量化）")
 
     return {
-        "quant_cn": len(QUANT_CN_RE.findall(body)),
-        "quant_arab": len(QUANT_ARAB_RE.findall(body)),
+        "quant_cn": quant_cn,
+        "quant_arab": quant_arab,
         "density_cn": round(density_cn, 1),
         "density_arab": round(density_arab, 1),
         "stack_ratio": round(stack_ratio, 2),
@@ -172,10 +159,9 @@ _NUM_IDIOM_RE = re.compile(
     r"百分之百|十万八千里|一二三|"
     r"几千人|几百人|几十人|上千人|上百人|几万人|三回合|两回合|几回合"
 )
-_CHAPTER_LINE_SKIP_RE = re.compile(
+_CHAPTER_HEADING_RE = re.compile(
     r"^(?:#{1,6}\s*\*{0,2}(?:\d+|[一二三四五六七八九十百千万零两]+)\*{0,2}"
-    r"|#{1,6}\s*第\s*[0-9一二三四五六七八九十百千万零两]+\s*[章节回]"
-    r"|第\s*[0-9一二三四五六七八九十百千万零两]+\s*[章节回]"
+    r"|(?:#{1,6}\s*)?第\s*[0-9一二三四五六七八九十百千万零两]+\s*[章节回]"
     r"|\d{1,2})\s*$"
 )
 _EMERGENCY_PHONE_RE = re.compile(r"(?<!\d)(?:110|119|120)(?!\d)")
@@ -222,6 +208,11 @@ NUMERIC_BODY_DENSITY_MAX = 6.0
 NUMERIC_AUDIT_BODY_MAX = 3
 
 
+def is_chapter_heading_line(line):
+    """识别独占整行的章节号。排版、引言定位与具体数字检测共用，数字后有正文时不算。"""
+    return bool(_CHAPTER_HEADING_RE.fullmatch(line.strip()))
+
+
 def _title_exempt_numbers(title):
     """提取题目明确提到的数字表达，创作时按题目保留不误判。"""
     t = str(title or "")
@@ -255,17 +246,8 @@ def _scan_concrete_numbers(segment, exempt_tokens):
 
 def check_numeric_overload(text, title=""):
     """检查开篇与全文是否滥用具象化、量化数字（v6.5 文学去量化检测）。"""
-    if not text or not str(text).strip():
-        return {
-            "flagged": False, "opening_flagged": False, "body_flagged": False,
-            "opening_hits": 0, "total_hits": 0, "audit_hits": 0,
-            "density_per_1000": 0.0, "opening_examples": [], "examples": [], "reason": "",
-        }
-    body_lines = [
-        ln.strip() for ln in str(text).splitlines()
-        if ln.strip() and not _CHAPTER_LINE_SKIP_RE.fullmatch(ln.strip())
-    ]
-    body = "\n".join(body_lines)
+    lines = (line.strip() for line in str(text or "").splitlines())
+    body = "\n".join(line for line in lines if line and not is_chapter_heading_line(line))
     flat = re.sub(r"\s+", "", body)
     if len(flat) < 30:
         return {
@@ -275,7 +257,7 @@ def check_numeric_overload(text, title=""):
         }
     exempt = _title_exempt_numbers(title)
     opening_seg = flat[:NUMERIC_OPENING_WINDOW]
-    open_all, open_audit = _scan_concrete_numbers(opening_seg, exempt)
+    open_all, _ = _scan_concrete_numbers(opening_seg, exempt)
     body_all, body_audit = _scan_concrete_numbers(body, exempt)
 
     density = len(body_all) * 1000.0 / max(len(flat), 1)
@@ -432,13 +414,11 @@ def check_scene_dump(text):
         flagged:       是否命中任一阈值
         reason:        人类可读提示（details/重试反馈用）
     """
-    import re
     if not text or not text.strip():
         return {"flagged": False, "open_flagged": False,
                 "para_flagged": False, "pure_para_n": 0, "reason": ""}
-    body_lines = [ln for ln in text.split(chr(10))
-                  if ln.strip() and not re.match(r"^#{1,3}\s", ln.strip())]
-    body = chr(10).join(body_lines)
+    body_lines = _story_lines(text)
+    body = "\n".join(body_lines)
 
     def env_count(s):
         return sum(1 for w in _ENV_WORDS if w in s)
@@ -527,16 +507,16 @@ _SUMMARY_SELF = [
 
 
 def _summary_intro(text):
-    """取引言（第一个章节标题之前的部分）；找不到标题时退回首 24 段。"""
-    lines = [ln for ln in (text or "").split(chr(10))]
+    """宽松找引言边界，任意 Markdown 标题都算分界。没有分界时退回首 24 行。"""
+    lines = (text or "").split("\n")
     for i, ln in enumerate(lines):
         s = ln.strip()
         if not s:
             continue
         if s.startswith("#") or (s.isdigit() and len(s) <= 2) \
                 or (s.startswith("第") and s.endswith(("章", "节", "回"))):
-            return chr(10).join(lines[:i])
-    return chr(10).join(lines[:24])
+            return "\n".join(lines[:i])
+    return "\n".join(lines[:24])
 
 
 def check_summary_opening(text):
@@ -550,14 +530,13 @@ def check_summary_opening(text):
         eval_ratio:     评价句占比
         head_example:   引言前三句（日志核对用）
     """
-    import re
     if not text or not text.strip():
         return {"flagged": False, "reason": "", "quote_paras": 0,
                 "template_hits": 0, "eval_ratio": 0.0, "head_example": ""}
 
     intro = _summary_intro(text)
-    paras = [p.strip() for p in intro.split(chr(10)) if p.strip()]
-    flat = re.sub("[ " + chr(10) + chr(9) + chr(12288) + "]+", "", intro)
+    paras = [p.strip() for p in intro.split("\n") if p.strip()]
+    flat = re.sub(r"[ \n\t\u3000]+", "", intro)
     if len(flat) < 40:            # 太短谈不上"简介体"，不判
         return {"flagged": False, "reason": "", "quote_paras": 0,
                 "template_hits": 0, "eval_ratio": 0.0, "head_example": flat[:60]}
@@ -636,17 +615,19 @@ GENRE_RULES = [
 ]
 
 
+def _classify(text, rules):
+    """只看前 120 字，按配置顺序取首个命中的规则。"""
+    head = (text or "").strip()[:120]
+    return next((name for name, pattern in rules if pattern.search(head)), "其他")
+
+
 def classify_genre(text):
     """按标题+正文开头识别题材，返回规则名或「其他」。
 
     text 传标题与正文拼成的字符串；检测对文本长度不敏感（内部截断
     前 120 字符，与看板历史规则一致）。
     """
-    text = (text or "").strip()[:120]
-    for name, pattern in GENRE_RULES:
-        if pattern.search(text):
-            return name
-    return "其他"
+    return _classify(text, GENRE_RULES)
 
 
 # ============================================================
@@ -674,11 +655,7 @@ def classify_topic_type(title):
 
     只吃标题（推荐页卡片给的就是标题），命中顺序即优先级。
     """
-    text = (title or "").strip()[:120]
-    for name, pattern in TOPIC_TYPE_RULES:
-        if pattern.search(text):
-            return name
-    return "其他"
+    return _classify(title, TOPIC_TYPE_RULES)
 
 
 def order_prefer_large_audience(items, title_key="title"):
@@ -694,11 +671,7 @@ def order_prefer_large_audience(items, title_key="title"):
         items = list(items or [])
         if len(items) < 2:
             return items
-        big = [it for it in items
-               if classify_topic_type((it or {}).get(title_key)) != "命题作文"]
-        small = [it for it in items
-                 if classify_topic_type((it or {}).get(title_key)) == "命题作文"]
-        return big + small if big and small else items
+        return sorted(items, key=lambda it: classify_topic_type((it or {}).get(title_key)) == "命题作文")
     except Exception:             # noqa: BLE001 排序永远不该阻断选题
         return list(items or [])
 
@@ -771,19 +744,18 @@ def check_avoided_theme(text, title=""):
 
     head_careers = sorted(set(_FUNERAL_CAREER_RE.findall(head)))
     all_careers = sorted(set(_FUNERAL_CAREER_RE.findall(cleaned)))
-    career_hits = _FUNERAL_CAREER_RE.findall(cleaned)
 
     head_props = sorted(set(_FUNERAL_PROP_RE.findall(head)))
-    all_props = sorted(set(_FUNERAL_PROP_RE.findall(cleaned)))
     prop_hits = _FUNERAL_PROP_RE.findall(cleaned)
+    all_props = sorted(set(prop_hits))
 
-    bone_ash_joke = _BONE_ASH_JOKE_RE.findall(cleaned)
-    portrait_gag = _PORTRAIT_GAG_RE.findall(cleaned)
+    bone_ash_joke = _BONE_ASH_JOKE_RE.search(cleaned)
+    portrait_gag = _PORTRAIT_GAG_RE.search(cleaned)
     head_bone_ash_n = head.count("骨灰")
 
     head_ghosts = sorted(set(_SUPERNATURAL_HORROR_RE.findall(head)))
-    all_ghosts = sorted(set(_SUPERNATURAL_HORROR_RE.findall(cleaned)))
     ghost_hits = _SUPERNATURAL_HORROR_RE.findall(cleaned)
+    all_ghosts = sorted(set(ghost_hits))
     all_unmistakable_horror = sorted(set(_UNMISTAKABLE_HORROR_HEAD_RE.findall(cleaned)))
 
     categories = []
@@ -827,5 +799,3 @@ def check_avoided_theme(text, title=""):
         "categories": categories,
         "examples": list(dict.fromkeys(examples))[:6],
     }
-
-

@@ -7,18 +7,16 @@
 
 import json
 import logging
+import math
 import os
-import tempfile
 import time
 
 log = logging.getLogger(__name__)
 
-from core.paths import data as _data_path
+from core.task_context import WorkflowCancelled, check_cancel
 
 from .browser_utils import (
     EDGE_PATH,
-    USER_DATA_DIR,
-    STORAGE_STATE_PATH,
     _CLEAN_EDGE_UA,
     _LAUNCH_TIMEOUT_MS,
     _ZHIHU_HOME,
@@ -93,6 +91,28 @@ def _kill_stale_profile_processes(user_data_dir):
     except Exception as exc:
         log.debug("清理残留 Edge 进程失败(不影响启动重试): %s", exc)
 
+
+def _restorable_cookie(cookie, now):
+    """只恢复知乎域的未过期凭证，不向共用 profile 的其他网站回填快照。"""
+    if not all(isinstance(cookie.get(field), str) for field in ("name", "domain", "path")):
+        return None
+    domain = cookie["domain"].lstrip(".").lower()
+    if not (domain == "zhihu.com" or domain.endswith(".zhihu.com")):
+        return None
+    clean = dict(cookie)
+    expiry = clean.pop("expires", None)
+    if expiry is not None and not isinstance(expiry, bool):
+        try:
+            expiry = float(expiry)
+        except (TypeError, ValueError, OverflowError):
+            return clean
+        if 0 < expiry <= now:
+            return None
+        if math.isfinite(expiry):
+            clean["expires"] = -1 if expiry <= 0 else expiry
+    return clean
+
+
 class SessionMixin:
 
     # profile 生命周期租约的等待上限（秒）：单个浏览器实例独占 profile，
@@ -119,26 +139,14 @@ class SessionMixin:
         self._browser_opened = False
         try:
             return self._start_locked()
-        except Exception:
-            self._cleanup_failed_start()
-            self._release_lease()
+        except BaseException:
+            self._shutdown(save=False)
             raise
-
-    def _cleanup_failed_start(self):
-        """清理启动半途创建的资源；失败路径不保存登录态。"""
-        context = getattr(self, "context", None)
-        self.context = None
-        if context:
-            try:
-                context.close()
-            except Exception:
-                log.debug("启动失败时关闭浏览器上下文失败", exc_info=True)
-        self.page = None
-        self._stop_driver()
 
     def _start_locked(self):
         """真正拉起浏览器（调用方已持有 profile 租约）。"""
         from playwright.sync_api import sync_playwright
+        check_cancel()
         t0 = time.time()
         log.info("browser_adapter: 启动浏览器…（Playwright 驱动）")
         self._pw = sync_playwright().start()
@@ -165,37 +173,24 @@ class SessionMixin:
         # 后台任务（删除/抓取）刚结束时，同一个持久化 profile 的 Edge
         # 可能还没释放锁，导致新实例启动后立即被关闭。启动前先清残留
         # 进程（任务被停止/进程被杀时最常残留），再进入自动重试。
-        _kill_stale_profile_processes(self.user_data_dir)
-        last_exc = None
         for attempt in range(1, 4):
+            check_cancel()
+            _kill_stale_profile_processes(self.user_data_dir)
+            if attempt > 1:
+                time.sleep(2.5)
+            check_cancel()
             try:
-                self.context = self._pw.chromium.launch_persistent_context(
-                    **launch_kwargs)
+                self.context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
                 break
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                log.warning(
-                    "browser_adapter: 浏览器启动失败（第 %d 次）：%s",
-                    attempt, exc)
-                if attempt < 3:
-                    # 每次重试前再清一次：上一次失败可能正是锁没释放
-                    _kill_stale_profile_processes(self.user_data_dir)
-                    time.sleep(2.5)
-        else:
-            # 全部失败：★ 必须停掉 Playwright 驱动（2026-09-26 修）——
-            # sync_playwright().start() 会在**当前线程**里跑一个事件循环
-            # （greenlet 泵），不 stop 就泄漏；该线程之后任何 sync_playwright()
-            # 都会报「It looks like you are using Playwright Sync API inside
-            # the asyncio loop」，把 FastAPI 线程池的 worker 一个个毒化——
-            # 线上表现就是「登录态检查」接连报这个莫名其妙的错。
-            self._stop_driver()
-            if last_exc and "browser has been closed" in str(last_exc):
-                log.error(
-                    "浏览器 3 次启动失败：很可能是有残留 msedge.exe 占用"
-                    " profile 锁（错误含 'Target page, context or browser "
-                    "has been closed'）。已自动清理仍失败，请关闭残留 Edge"
-                    " 进程或重启 AutoQuill 后重试")
-            raise last_exc
+            except WorkflowCancelled:
+                raise
+            except Exception as exc:
+                log.warning("browser_adapter: 浏览器启动失败（第 %d 次）：%s", attempt, exc)
+                if attempt == 3:
+                    if "browser has been closed" in str(exc):
+                        log.error("浏览器 3 次启动失败，可能有 msedge.exe 残留占用 profile 锁。"
+                                  "请关闭残留 Edge 进程或重启 AutoQuill 后重试")
+                    raise
         self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         self.load_storage_state()
         from web_drivers.browser_pool import note_browser_opened
@@ -228,28 +223,29 @@ class SessionMixin:
         self._browser_opened = False
 
     def close(self):
-        """关闭浏览器：先落登录态、再关上下文与驱动、最后释放 profile 租约。
+        """只在正常关闭且仍有登录凭证时备份会话，供下次启动补回丢失的 cookie。"""
+        self._shutdown(save=True)
 
-        ★ 2026-09-26：关之前若仍是登录态，就把 cookie 快照写回
-        browser_state.json——这样即使 profile 里的**会话 cookie**（SESSIONID
-        这类，桌面浏览器被杀时容易丢）真丢了，下次启动也能从快照补回来
-        （load_storage_state 只补缺不覆盖）。这是「登录一次能长期用」的兜底。
-        """
-        if self.context:
+    def _shutdown(self, *, save):
+        """启动半途失败也必须停掉 Playwright，否则同步事件循环会留在线程池内。"""
+        context = getattr(self, "context", None)
+        try:
+            if save and context and self.is_logged_in():
+                self.save_storage_state()
+        except Exception:
+            log.debug("关闭前保存登录态失败（忽略）", exc_info=True)
+        finally:
+            self.page = self.context = None
             try:
-                if self.is_logged_in():
-                    self.save_storage_state()
-            except Exception:          # noqa: BLE001 存快照失败不影响关闭
-                log.debug("关闭前保存登录态失败（忽略）", exc_info=True)
-            try:
-                self.context.close()
+                if context:
+                    context.close()
             except Exception:
-                pass
-            self.context = None
-        # start() 半途失败时 _pw 可能是未初始化对象（无 stop），
-        # _stop_driver 用 getattr 防护，close 不能再次抛错掩盖原异常
-        self._stop_driver()
-        self._release_lease()
+                log.debug("关闭浏览器上下文失败", exc_info=True)
+            finally:
+                try:
+                    self._stop_driver()
+                finally:
+                    self._release_lease()
 
     def __enter__(self):
         return self.start()
@@ -273,24 +269,8 @@ class SessionMixin:
         parent = os.path.dirname(path) or "."
         os.makedirs(parent, exist_ok=True)
         state = self.context.storage_state()
-        temporary = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", dir=parent,
-                    prefix=os.path.basename(path) + ".",
-                    suffix=".tmp", delete=False) as f:
-                temporary = f.name
-                json.dump(state, f, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temporary, path)
-            temporary = None
-        finally:
-            if temporary:
-                try:
-                    os.unlink(temporary)
-                except FileNotFoundError:
-                    pass
+        from core.atomic_file import atomic_write_json
+        atomic_write_json(path, state, indent=None)
         log.info("browser_adapter: 登录态已保存 → %s", path)
 
     def load_storage_state(self, path=None):
@@ -328,44 +308,17 @@ class SessionMixin:
 
         now = time.time()
 
-        def _normalize_for_restore(cookie):
-            domain = str(cookie.get("domain") or "").lstrip(".").lower()
-            # v6.7.1：仅对知乎域兜底补缺，严禁跨重启回填网页模型站点的临时会话 Cookie
-            # （如 HWWAFSESID/HWWAFSESTIME/ds_session_id/元宝会话 Cookie）；
-            # 网页模型登录态与 localStorage 由持久化 profile 原生维护。
-            if not (domain == "zhihu.com" or domain.endswith(".zhihu.com")):
-                return None
-            clean = dict(cookie)
-            exp = clean.get("expires")
-            if exp is None or isinstance(exp, bool):
-                clean.pop("expires", None)
-            elif isinstance(exp, (int, float)):
-                if exp > 0 and exp <= now:
-                    return None
-                if exp <= 0:
-                    clean["expires"] = -1
-            else:
-                try:
-                    num_exp = float(exp)
-                except (TypeError, ValueError):
-                    clean.pop("expires", None)
-                else:
-                    if num_exp > 0 and num_exp <= now:
-                        return None
-                    clean["expires"] = -1 if num_exp <= 0 else num_exp
-            return clean
-
-        missing = []
-        for c in saved:
-            if (c.get("name"), c.get("domain"), c.get("path")) in live:
-                continue
-            normalized = _normalize_for_restore(c)
-            if normalized is not None:
-                missing.append(normalized)
         added = 0
-        for cookie in missing:
+        for raw in saved:
+            cookie = _restorable_cookie(raw, now)
+            if cookie is None:
+                continue
+            key = (cookie["name"], cookie["domain"], cookie["path"])
+            if key in live:
+                continue
             try:
                 self.context.add_cookies([cookie])
+                live.add(key)
                 added += 1
             except Exception as exc:  # noqa: BLE001 单条损坏不阻塞启动
                 log.warning("browser_adapter: 忽略无效登录态 cookie（%s）", type(exc).__name__)

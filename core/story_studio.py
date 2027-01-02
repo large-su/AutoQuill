@@ -4,11 +4,9 @@ from contextvars import copy_context
 from datetime import date
 import json
 import logging
-import os
 from pathlib import Path
 import re
 import statistics
-import tempfile
 import threading
 import time
 
@@ -18,6 +16,7 @@ import llm_client
 import web_drivers
 from web_drivers import browser_pool
 from core import paths, story_model_index
+from core.atomic_file import atomic_write_json
 from core.detectors import (check_avoided_theme, check_numeric_overload,
                             check_summary_opening)
 from core.llm_route import current_route, require_api_route, require_web_route
@@ -136,18 +135,32 @@ _TAGS = {
 _LEDGER_LOCK = threading.Lock()
 
 
-class DiversityLedger:
-    def __init__(self, path=None):
-        self.path = Path(path or paths.data("data", "state", "story_diversity.json"))
+class _RecentLedger:
+    """只保存最近若干条已确认的创作标签。两类记录使用各自的旧文件和校验。"""
 
-    def _read(self):
+    def __init__(self, path=None):
+        self.path = Path(path or paths.data("data", "state", self.filename))
+
+    def _rows(self):
         try:
             rows = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return []
-        if not isinstance(rows, list):
-            return []
-        return [row for row in rows[-60:] if isinstance(row, dict)
+        return rows[-self.limit:] if isinstance(rows, list) else []
+
+    def _append(self, row):
+        with _LEDGER_LOCK:
+            rows = self._read() + [row]
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(self.path, rows[-self.limit:], indent=None)
+
+
+class DiversityLedger(_RecentLedger):
+    filename = "story_diversity.json"
+    limit = 60
+
+    def _read(self):
+        return [row for row in self._rows() if isinstance(row, dict)
                 and row.keys() == {"date", *_TAGS}
                 and re.fullmatch(r"\d{4}-\d\d-\d\d", str(row["date"]))
                 and all(isinstance(row[k], str) and row[k] in tags
@@ -178,17 +191,7 @@ class DiversityLedger:
             given = meta.get(key) if isinstance(meta, dict) else None
             row[key] = (given if isinstance(given, str) and given in tags else
                         next(tag for tag, pattern in tags.items() if re.search(pattern, samples[key])))
-        with _LEDGER_LOCK:
-            rows = self._read()[-59:] + [row]
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = tempfile.NamedTemporaryFile(dir=self.path.parent, encoding="utf-8",
-                                               mode="w", delete=False)
-            try:
-                with tmp:
-                    json.dump(rows, tmp, ensure_ascii=False)
-                os.replace(tmp.name, self.path)
-            finally:
-                Path(tmp.name).unlink(missing_ok=True)
+        self._append(row)
 
 
 _TROPE_VOCAB = (
@@ -215,26 +218,18 @@ _TROPE_VOCAB = (
 )
 
 
-class TropeLedger:
-    """Bounded private trope tracker preventing consecutive identical story hooks."""
-
-    def __init__(self, path=None):
-        self.path = Path(path or paths.data("data", "state", "story_tropes.json"))
+class TropeLedger(_RecentLedger):
+    filename = "story_tropes.json"
+    limit = 30
 
     def _read(self):
-        try:
-            rows = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return []
-        if not isinstance(rows, list):
-            return []
         valid = {tag for tag, _ in _TROPE_VOCAB}
         return [
-            row for row in rows[-30:]
+            row for row in self._rows()
             if isinstance(row, dict)
             and row.keys() == {"date", "trope"}
             and re.fullmatch(r"\d{4}-\d\d-\d\d", str(row["date"]))
-            and row["trope"] in valid
+            and isinstance(row["trope"], str) and row["trope"] in valid
         ]
 
     def recent_avoid_prompt(self, max_entries=6):
@@ -257,18 +252,7 @@ class TropeLedger:
         if not matched:
             return
         row = {"date": date.today().isoformat(), "trope": matched}
-        with _LEDGER_LOCK:
-            rows = self._read()[-29:] + [row]
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = tempfile.NamedTemporaryFile(
-                dir=self.path.parent, encoding="utf-8", mode="w", delete=False
-            )
-            try:
-                with tmp:
-                    json.dump(rows, tmp, ensure_ascii=False)
-                os.replace(tmp.name, self.path)
-            finally:
-                Path(tmp.name).unlink(missing_ok=True)
+        self._append(row)
 
 
 def check_pov_drift(story):
@@ -460,6 +444,50 @@ def structural_issues(soft):
     return [issue for issue in soft if issue.startswith(("常规故事篇幅偏离", "章节不足"))]
 
 
+def _reference_overlap(texts, source, title):
+    """原稿和排版后都查，豁免题目指定的开头。尾部保留旧版独立取窗规则。"""
+    required = mandated_opening_text(title) or ""
+    refs = dict.fromkeys((source, format_zhihu_story(source)))
+    opening, longest, similarity = False, 0, 0.0
+    pairs = set()
+    for text in texts:
+        for ref in refs:
+            if not text or not ref:
+                continue
+            if not opening:
+                opening = bool(opening_copy_signals(text, ref, question_title=title).get("risky"))
+            a, b = text.removeprefix(required), ref.removeprefix(required)
+            pairs.add((a, b))
+            if max(len(a), len(b)) > 3000:
+                pairs.add((a[-3000:], b[-3000:]))
+    for a, b in pairs:
+        signals = local_signals(a, b)
+        longest = max(longest, signals.get("lcs_chars", signals.get("lcs_len", 0)))
+        dice = signals.get("bigram_dice", 0)
+        similarity = max(similarity, signals.get("bigram_jaccard", dice / (2 - dice)))
+    return opening, longest, similarity
+
+
+def _check_references(text, formatted, title, answer, references, stats):
+    issues = []
+    texts = dict.fromkeys((text, formatted))
+    for index, source in enumerate((answer, *references)):
+        if not source or (index and source == answer):
+            continue
+        label = f"范文{index}" if index else "参考回答"
+        prefix = f"reference_{index}_" if index else ""
+        opening, longest, score = _reference_overlap(texts, source, title)
+        stats[f"{prefix}lcs_chars"] = longest
+        stats[f"{prefix}bigram_jaccard"] = round(score, 4)
+        if opening:
+            issues.append(f"开篇与{label}连续重合，换用独立场景与措辞")
+        if longest >= 35 or score >= 0.22:
+            issues.append(f"正文与{label}重合度过高，移除照搬片段和复用情节")
+    if issues:
+        stats["source_copy"] = True
+    return issues
+
+
 def deterministic_studio_check(story, title, ref_answer="", *, raw_length=None,
                                reference_texts=()):
     text = (story or "").strip()
@@ -477,67 +505,7 @@ def deterministic_studio_check(story, title, ref_answer="", *, raw_length=None,
     )
     hard = [issue["message"] for issue in story_content_issues(text)]
     soft = []
-    def _check_source_copy(src_text, label_open, label_body, prefix_key=""):
-        if not src_text:
-            return
-        src_fmt = format_zhihu_story(src_text) if src_text else ""
-        # Check BOTH raw and final formatted text so quote normalization or marker stripping cannot bypass the gate
-        for cand_txt in dict.fromkeys((text, formatted)):
-            if not cand_txt:
-                continue
-            for ref_txt in dict.fromkeys((src_text, src_fmt)):
-                if ref_txt and opening_copy_signals(cand_txt, ref_txt, question_title=title).get("risky"):
-                    if label_open not in hard:
-                        hard.append(label_open)
-        required_prefix = mandated_opening_text(title) or ""
-        best_lcs = 0
-        best_jac = 0.0
-        for cand_txt in dict.fromkeys((text, formatted)):
-            if not cand_txt:
-                continue
-            cmp_text = cand_txt[len(required_prefix):] if (required_prefix and cand_txt.startswith(required_prefix)) else cand_txt
-            for ref_txt in dict.fromkeys((src_text, src_fmt)):
-                if not ref_txt:
-                    continue
-                cmp_ref = ref_txt[len(required_prefix):] if (required_prefix and ref_txt.startswith(required_prefix)) else ref_txt
-                signals = local_signals(cmp_text, cmp_ref)
-                lcs = signals.get("lcs_chars", signals.get("lcs_len", 0))
-                dice = signals.get("bigram_dice", 0)
-                jaccard = signals.get("bigram_jaccard", dice / (2 - dice))
-                if len(cmp_text) > 3000 or len(cmp_ref) > 3000:
-                    tail_sig = local_signals(cmp_text[-3000:], cmp_ref[-3000:])
-                    tail_lcs = tail_sig.get("lcs_chars", tail_sig.get("lcs_len", 0))
-                    tail_dice = tail_sig.get("bigram_dice", 0)
-                    tail_jac = tail_sig.get("bigram_jaccard", tail_dice / (2 - tail_dice))
-                    lcs = max(lcs, tail_lcs)
-                    jaccard = max(jaccard, tail_jac)
-                if lcs > best_lcs:
-                    best_lcs = lcs
-                if jaccard > best_jac:
-                    best_jac = jaccard
-        stats[f"{prefix_key}lcs_chars"] = best_lcs
-        stats[f"{prefix_key}bigram_jaccard"] = round(best_jac, 4)
-        if best_lcs >= 35 or best_jac >= 0.22:
-            if label_body not in hard:
-                hard.append(label_body)
-        if label_open in hard or label_body in hard:
-            stats["source_copy"] = True
-
-    if ref_answer:
-        _check_source_copy(
-            ref_answer,
-            "开篇与参考回答连续重合，换用独立场景与措辞",
-            "正文与参考回答重合度过高，移除照搬片段和复用情节",
-            prefix_key="",
-        )
-    for index, source in enumerate(reference_texts, start=1):
-        if source and source != ref_answer:
-            _check_source_copy(
-                source,
-                f"开篇与范文{index}连续重合，换用独立场景与措辞",
-                f"正文与范文{index}重合度过高，移除照搬片段和复用情节",
-                prefix_key=f"reference_{index}_",
-            )
+    hard.extend(_check_references(text, formatted, title, ref_answer, reference_texts, stats))
     final_for_bounds = formatted or text
     for issue in (explicit_range_issue(title, final_for_bounds), mandated_opening_issue(title, final_for_bounds)):
         if issue:
@@ -549,8 +517,10 @@ def deterministic_studio_check(story, title, ref_answer="", *, raw_length=None,
         hard.append("删除格言、荐书说明或标签，直接从现场起笔")
     if not policy["explicit"]:
         # 取原稿与终稿（去收尾标记后）的较小值：既不让排版垫高字数，也不让去标记后跌破下限
-        eff_final_len = len(formatted) if formatted else len(text)
-        length = min(len(text), eff_final_len, raw_length) if raw_length is not None else min(len(text), eff_final_len)
+        eff_final_len = len(final_for_bounds)
+        length = min(len(text), eff_final_len)
+        if raw_length is not None:
+            length = min(length, raw_length)
         max_len = max(len(text), eff_final_len)
         if length < policy["hard_floor"]:
             hard.append(f"常规故事不足{policy['hard_floor']}字，补全主角选择与结局")
@@ -560,10 +530,13 @@ def deterministic_studio_check(story, title, ref_answer="", *, raw_length=None,
             soft.append(f"章节不足{policy['min_chapters']}节，按事件发展分节")
         if chapters >= 3 and zh_audit["lead_chars"] > 320:
             soft.append(f"第1节前导语偏长（{zh_audit['lead_chars']}字），请压缩至140–230字")
-    if (
-        len(text) >= 1200
-        and not re.search(r"第三人称|上帝视角|群像|第二人称", str(title or ""))
-    ):
+    _check_narrative(text, final_for_bounds, title, policy["explicit"], stats, hard, soft)
+    return dict(hard_issues=hard, soft_issues=soft, stats=stats)
+
+
+def _check_narrative(text, final, title, explicit, stats, hard, soft):
+    first_person = not re.search(r"第三人称|上帝视角|群像|第二人称", str(title or ""))
+    if first_person and len(text) >= 1200:
         head_narration = "".join(
             c for c, quoted in zip(text[:1000], _quoted_mask(text[:1000]))
             if not quoted and not c.isspace()
@@ -598,7 +571,7 @@ def deterministic_studio_check(story, title, ref_answer="", *, raw_length=None,
             + avoided["reason"]
             + "）——请保留相同短拍节奏与幽默感，换用鲜活人间烟火与性格反差设定重写"
         )
-    hit_ai_names = find_stock_ai_names(formatted or text, title)
+    hit_ai_names = find_stock_ai_names(final, title)
     stats["hit_ai_names"] = hit_ai_names
     if hit_ai_names:
         soft.append(
@@ -608,17 +581,12 @@ def deterministic_studio_check(story, title, ref_answer="", *, raw_length=None,
     stats["choppy_ratio"] = round(choppy_ratio, 2)
     if choppy_ratio >= 0.65:
         soft.append("机械碎句换行过多（超六成正文段过短），请将叙事推进合并为有呼吸的自然段")
-    rhythm = _rhythm_and_bloat_audit(formatted or text)
-    stats.update(
-        first_sent_chars=rhythm["first_sent_chars"],
-        head_para_count=rhythm["head_para_count"],
-        head_para_avg=rhythm["head_para_avg"],
-        avg_sent_chars=rhythm["avg_sent_chars"],
-        long_sent_ratio=rhythm["long_sent_ratio"],
-        sec1_resume_opening=rhythm["sec1_resume_opening"],
-    )
+    rhythm = _rhythm_and_bloat_audit(final)
+    for key in ("first_sent_chars", "head_para_count", "head_para_avg", "avg_sent_chars",
+                "long_sent_ratio", "sec1_resume_opening"):
+        stats[key] = rhythm[key]
     if (
-        not policy["explicit"]
+        not explicit
         and len(text) >= 1200
         and rhythm["para_count"] >= 12
         and rhythm["unique_sent_count"] >= 12
@@ -639,7 +607,7 @@ def deterministic_studio_check(story, title, ref_answer="", *, raw_length=None,
             )
         if rhythm["sec1_resume_opening"]:
             soft.append("第1节出现「我叫XX，……」履历式开场，请删去自我介绍并直接顺着现场推戏")
-    if not re.search(r"第三人称|上帝视角|群像|第二人称", str(title or "")) and check_pov_drift(text):
+    if first_person and check_pov_drift(text):
         soft.append("第一人称视角漂移，统一到我的见闻")
     if (
         "重生" in str(title or "")
@@ -647,9 +615,8 @@ def deterministic_studio_check(story, title, ref_answer="", *, raw_length=None,
         and not re.search(r"重生|上辈子|上一世|前世|重活一世|回到.{0,8}前|再睁眼", text)
     ):
         soft.append("题目明确要求重生设定，正文中缺少重生回到关键节点改写命运的明确交代")
-    if walls >= 3:
+    if stats["long_paragraphs"] >= 3:
         soft.append("仍有三处以上超过130字的长段砖墙，请按每段1–2句拆分便于手机阅读")
-    return dict(hard_issues=hard, soft_issues=soft, stats=stats)
 
 
 def _contract(title):
@@ -1037,35 +1004,28 @@ def _parse_review(reply, story, *, require_v8=False):
     return review
 
 
-def _valid_api_key(val):
-    key = str(val or "").strip()
-    return bool(key and not key.startswith("sk-your-"))
-
-
 def _resolve_atomic_provider_pair(web_mode=False, need_aux=True):
     """Resolve primary and auxiliary API provider configs atomically.
 
     Never combines primary API key with a different KB provider's base_url!
     """
     primary = None
-    p_key = str(getattr(config, "LLM_API_KEY", "") or "").strip()
-    p_url = str(getattr(config, "LLM_API_BASE_URL", "") or "").strip()
-    p_model = str(getattr(config, "LLM_API_MODEL", "") or "").strip()
-    p_extra = getattr(config, "LLM_API_EXTRA_BODY", None)
-    if _valid_api_key(p_key) and p_url and p_model:
+    key, url, model, p_extra = config.api_settings()
+    p_key, p_url, p_model = (str(value or "").strip() for value in (key, url, model))
+    if llm_client._valid_api_key(p_key) and p_url and p_model:
         primary = (p_key, p_url, p_model, p_extra)
 
     if not need_aux:
         return primary, None
 
     aux = None
-    kb_own_key = _valid_api_key(getattr(config, "KB_LLM_API_KEY", ""))
+    kb_own_key = llm_client._valid_api_key(config.api_profile(knowledge=True).key)
     try:
         r_key, r_url, r_model, r_extra = llm_client.resolve_kb_llm_config()
         r_key_s = str(r_key or "").strip()
         r_url_s = str(r_url or "").strip()
         r_model_s = str(r_model or "").strip()
-        if _valid_api_key(r_key_s) and r_url_s and r_model_s:
+        if llm_client._valid_api_key(r_key_s) and r_url_s and r_model_s:
             same_host = (not p_url) or (r_url_s.rstrip("/") == p_url.rstrip("/"))
             # Block cross-provider leak: primary key sent to a distinct KB endpoint when KB has no own key
             if (not kb_own_key) and p_key and (r_key_s == p_key) and (not same_host):
@@ -1093,15 +1053,15 @@ class _StudioCalls:
         self.web_sends = 0
         self.writer = None
         self._writer_session_opened = False
-        self.chain = {}
         self.last_error = ""
         self.last_error_no_retry = False
-        # v6.6 严格双路由隔离：网页模式绝不解析或接触任何 API 配置，彻底禁用混合与降级
-        if self.web:
-            self.primary_api, self.aux = None, None
-        else:
-            self.primary_api, self.aux = _resolve_atomic_provider_pair(
-                web_mode=False, need_aux=True)
+        self.chain, self.primary_api, self.aux = {}, None, None
+        if not self.web:
+            with config.api_session() as profile:
+                self.primary_api, self.aux = _resolve_atomic_provider_pair()
+                self.max_tokens = profile.max_tokens
+                if self.primary_api:
+                    self.chain = story_model_index.api_chain()
 
     def _web_send_budget(self):
         studio_raw = getattr(settings, "STORY_STUDIO_MAX_WEB_SENDS", 3)
@@ -1152,22 +1112,12 @@ class _StudioCalls:
             log.warning("Studio 网页路由严格禁止调用 API（阶段：%s）", stage)
             return None
         require_api_route(f"Studio API 阶段（{stage}）")
-        if not force_primary and stage == "review":
-            if not self.aux:
-                return None
-            key, url, model, extra = self.aux
-        else:
-            if not self.primary_api:
-                return None
-            key, url, model, extra = self.primary_api
+        provider = self.aux if stage == "review" and not force_primary else self.primary_api
+        if not provider:
+            return None
+        key, url, model, extra = provider
         extra = dict(extra or {})
-        # The shared client merges extra_body last, including token overrides.
         extra.pop("max_tokens", None)
-        cfg_max = getattr(config, "LLM_API_MAX_TOKENS", None)
-        try:
-            cfg_max_int = int(cfg_max) if cfg_max else 8192
-        except (TypeError, ValueError):
-            cfg_max_int = 8192
         is_ds_v4 = any(tok in str(model).lower() for tok in ("deepseek-v4", "deepseek-flash"))
         if is_ds_v4:
             tokens = 32768 if stage == "draft" else 24576
@@ -1176,7 +1126,10 @@ class _StudioCalls:
             if stage in ("plan", "draft"):
                 extra.update(thinking={"type": "enabled"}, reasoning_effort="high")
         else:
-            tokens = max(4096, min(cfg_max_int, 16000))
+            try:
+                tokens = max(4096, min(int(self.max_tokens or 8192), 16000))
+            except (TypeError, ValueError):
+                tokens = 8192
         if stage == "plan":
             tokens = min(tokens, 8192)
         if stage == "review":
@@ -1184,8 +1137,6 @@ class _StudioCalls:
             extra.pop("temperature", None)
             if "reasoning_effort" in extra or is_ds_v4:
                 extra["reasoning_effort"] = "low"
-        else:
-            self.chain = story_model_index.api_chain()
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             return None
@@ -1421,56 +1372,35 @@ class _Candidate:
             log.warning("Studio 结构与篇幅门暂缓发布：%s", "；".join(structure))
         if strict and not hold:
             log.info("Studio 影子检查记录了严格模式下会暂缓的稿件")
-        execution_mode = "web_direct" if self.local_only else "api_direct"
-        rubric_version = "v7.3.0-direct"
-        no_retry = bool(hold and getattr(calls, "last_error_no_retry", False))
-        meta = dict(rubric_version=rubric_version, execution_mode=execution_mode,
-                    exemplar_source=exemplar_source, reference_count=len(self.reference_texts),
-                    local_verified=bool(self.local_only),
-                    gate_mode=mode, polished=polished,
-                    review_available=bool(self.review), scores=self.scores, total=self.total,
-                    card_verdict=self.review.get("card_verdict", ""),
-                    hard_defects=self.hard_defects,
-                    verified_bugs=self.bugs, hard_issues=self.hard, soft_issues=self.soft,
-                    structural_issues=list(structure),
-                    would_hold_strict=strict, no_retry=no_retry, web_sends=calls.web_sends,
-                    elapsed=time.monotonic() - calls.started)
-        return dict(story=self.story or None, ok=not hold, disposition=disposition,
-                    failure_reason=reason, no_retry=no_retry,
-                    model_chain=self.chain, studio_meta=meta)
+        return _studio_result(
+            calls, self.local_only, exemplar_source, len(self.reference_texts), disposition, reason,
+            story=self.story, chain=self.chain, polished=polished, review_available=bool(self.review),
+            scores=self.scores, total=self.total, card_verdict=self.review.get("card_verdict", ""),
+            hard_defects=self.hard_defects, verified_bugs=self.bugs, hard_issues=self.hard,
+            soft_issues=self.soft, structural_issues=list(structure), would_hold_strict=strict)
+
+
+def _studio_result(calls, local_only, source, count, disposition, reason, *,
+                   story=None, chain=None, **checks):
+    """成功、质量暂缓和生成失败沿用同一份台账格式。量表版本随规则变更。"""
+    ok = disposition == "PASS"
+    no_retry = not ok and bool(getattr(calls, "last_error_no_retry", False))
+    meta = dict(rubric_version="v7.3.0-direct", execution_mode="web_direct" if local_only else "api_direct",
+                exemplar_source=source, reference_count=count, local_verified=bool(local_only),
+                gate_mode=settings.STORY_QUALITY_GATE_MODE, no_retry=no_retry,
+                web_sends=calls.web_sends, elapsed=time.monotonic() - calls.started)
+    meta.update(checks)
+    return dict(story=story or None, ok=ok, disposition=disposition, failure_reason=reason,
+                no_retry=no_retry, model_chain=chain if chain is not None else calls.chain,
+                studio_meta=meta)
 
 
 def _generation_failed_result(calls, *, local_only, exemplar_source="", reference_count=0):
     reason = calls.last_error or ("网页模型未返回有效回复" if local_only else "模型未返回有效回复")
-    meta = dict(
-        rubric_version="v7.3.0-direct",
-        execution_mode="web_direct" if local_only else "api_direct",
-        reference_count=reference_count,
-        exemplar_source=exemplar_source,
-        local_verified=bool(local_only),
-        gate_mode=settings.STORY_QUALITY_GATE_MODE,
-        polished=False,
-        review_available=False,
-        scores={},
-        total=None,
-        verified_bugs=[],
-        hard_issues=[],
-        soft_issues=[],
-        structural_issues=[],
-        would_hold_strict=True,
-        no_retry=bool(calls.last_error_no_retry),
-        web_sends=calls.web_sends,
-        elapsed=time.monotonic() - calls.started,
-    )
-    return dict(
-        story=None,
-        ok=False,
-        disposition="GENERATION_FAILED",
-        failure_reason=reason,
-        no_retry=bool(calls.last_error_no_retry),
-        model_chain=calls.chain,
-        studio_meta=meta,
-    )
+    return _studio_result(
+        calls, local_only, exemplar_source, reference_count, "GENERATION_FAILED", reason,
+        polished=False, review_available=False, scores={}, total=None, verified_bugs=[],
+        hard_issues=[], soft_issues=[], structural_issues=[], would_hold_strict=True)
 
 
 def rescue_missing_sections(title, story, raw_length):
@@ -1565,11 +1495,14 @@ def run_story_studio(title, ref_answer="", author=None, *, author_profile=None, 
         )
         result["studio_meta"].update(attribution)
         return result
-    best = _Candidate(calls, title, ref_answer, raw, run_remote_review=not calls.web,
-                      reference_texts=texts)
-    best = _try_rescue_unnumbered_sections(
-        calls, title, ref_answer, best, run_remote_review=not calls.web,
-    )
+
+    def evaluate(draft, previous=None):
+        candidate = _Candidate(calls, title, ref_answer, draft, previous,
+                               run_remote_review=not calls.web, reference_texts=texts)
+        return _try_rescue_unnumbered_sections(
+            calls, title, ref_answer, candidate, run_remote_review=not calls.web)
+
+    best = evaluate(raw)
     polished = False
     if (settings.STORY_STUDIO_MAX_POLISH_ROUNDS > 0 and best.needs_polish()
             and calls.available("polish")):
@@ -1578,11 +1511,7 @@ def run_story_studio(title, ref_answer="", author=None, *, author_profile=None, 
         prompt = build_polish_prompt(title, "" if same_session else best.story, issues, best.review)
         revision = calls.send("polish", prompt)
         if revision and revision != best.story:
-            candidate = _Candidate(calls, title, ref_answer, revision, best,
-                                   run_remote_review=not calls.web, reference_texts=texts)
-            candidate = _try_rescue_unnumbered_sections(
-                calls, title, ref_answer, candidate, run_remote_review=not calls.web,
-            )
+            candidate = evaluate(revision, best)
             if candidate.rank() > best.rank():
                 best, polished = candidate, True
     result = best.result(calls, polished, exemplar_source=source)

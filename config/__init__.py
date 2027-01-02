@@ -1,14 +1,13 @@
-# ============================================================
-# AutoQuill 配置包 v3.1（2026-08 由顶层 config.py 迁入）
-#
-# 框架级通用配置。业务参数分层存放：
-#   config/story.py                 故事创作域共享参数（单一事实来源）
-#   config/*.json                   运行时数据（服务商注册表、模型定价等）
-#   applications/zhihu_story/config.py  知乎应用层参数（re-export 兼容层）
-#   applications/zhihu_story/prompts.py 知乎故事提示词
-# ============================================================
+"""全局设置及兼容旧版的运行时接口。故事规则在 config.story，服务商和个人偏好保存在用户目录。"""
 
+from contextlib import contextmanager as _contextmanager
+from contextvars import ContextVar as _ContextVar
+from dataclasses import dataclass as _dataclass
 import random
+import logging as _logging
+from threading import RLock as _RLock
+from core.atomic_file import atomic_write_json as _write_json, read_json_dict as _read_settings
+from core.file_lock import exclusive_file_lock as _file_lock
 import time
 
 # ============================================================
@@ -56,58 +55,174 @@ from core.paths import data as _data_path
 
 _PROVIDERS_FILE = _data_path("config", "llm_providers.json")
 
+_SETTINGS_LOCK = _RLock()
+
+
+def _providers():
+    try:
+        with open(_PROVIDERS_FILE, encoding="utf-8-sig") as stream:
+            entries = _json.load(stream)
+    except FileNotFoundError:
+        raise FileNotFoundError("未找到 llm_providers.json，请从配置示例复制后填写 API Key。") from None
+    if not isinstance(entries, list) or not all(
+            isinstance(p, dict) and isinstance(p.get("name"), str)
+            and isinstance(p.get("models", []), list)
+            and all(isinstance(m, dict) and isinstance(m.get("id"), str) for m in p.get("models", []))
+            for p in entries):
+        raise ValueError("llm_providers.json 的服务商或模型列表格式不正确")
+    return entries
+
+
+def _provider(entries, name):
+    for provider in entries:
+        if provider["name"] == name:
+            return provider
+    raise ValueError(f"llm_providers.json 中未找到服务商「{name}」")
+
+
+def model_options():
+    """供工作台展示的最小字段，密钥、地址和请求体均不离开配置层。"""
+    with _SETTINGS_LOCK:
+        return {
+            "current": {"provider": LLM_PROVIDER, "model_id": LLM_MODEL_ID},
+            "providers": [{"name": p["name"], "models": [{"id": m["id"]} for m in p.get("models", [])]}
+                          for p in _providers()],
+        }
+
+
+def _resolve(provider, model_id):
+    models = provider.get("models", [])
+    # 沿用手工填写的模型 ID。没有该型号的附加参数时，仅借用同一服务商的地址。
+    model = next((m for m in models if m["id"] == model_id), None)
+    data = dict(model) if model else {"baseUrl": models[0].get("baseUrl", "") if models else ""}
+    try:
+        extra = dict(data.get("extra_body") or {})
+        if data.get("maxOutputTokens"):
+            data["maxOutputTokens"] = int(data["maxOutputTokens"])
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError("模型的输出上限或附加参数格式不正确") from None
+    return dict(data, apiKey=provider.get("apiKey", ""), baseUrl=data.get("baseUrl", ""),
+                provider=provider["name"], model=model_id, extra_body=extra)
+
+
 def _load_provider_config(provider_name, model_id):
-    """从 config/llm_providers.json 中解析指定服务商和模型的完整配置"""
-    if not _os.path.exists(_PROVIDERS_FILE):
-        raise FileNotFoundError(
-            f"未找到 {_PROVIDERS_FILE}！\n"
-            f"请复制 config/llm_providers.example.json 为 config/llm_providers.json 并填入 API Key。"
-        )
-    with open(_PROVIDERS_FILE, 'r', encoding='utf-8') as f:
-        providers = _json.load(f)
-
-    for p in providers:
-        if p["name"] == provider_name:
-            api_key = p.get("apiKey", "")
-            for m in p.get("models", []):
-                if m["id"] == model_id:
-                    cfg = dict(m)
-                    cfg["apiKey"] = api_key
-                    cfg["baseUrl"] = m.get("baseUrl", "")
-                    cfg["model"] = model_id
-                    cfg["provider"] = provider_name
-                    cfg["extra_body"] = dict(m.get("extra_body") or {})
-                    return cfg
-            # 找到服务商但没匹配到模型 → 用服务商下第一个模型的 baseUrl 兜底
-            first_url = p["models"][0]["baseUrl"] if p["models"] else ""
-            return {
-                "apiKey": api_key,
-                "baseUrl": first_url,
-                "model": model_id,
-                "provider": provider_name,
-                "extra_body": {},
-            }
-
-    raise ValueError(f"config/llm_providers.json 中未找到服务商「{provider_name}」")
+    return _resolve(_provider(_providers(), provider_name), model_id)
 
 
-# 解析故事生成模型
-LLM_PROVIDER_CONFIG = _load_provider_config(LLM_PROVIDER, LLM_MODEL_ID)
-LLM_API_KEY = LLM_PROVIDER_CONFIG.get("apiKey", "")
-LLM_API_BASE_URL = LLM_PROVIDER_CONFIG.get("baseUrl", "")
-LLM_API_MODEL = LLM_PROVIDER_CONFIG.get("model", LLM_MODEL_ID)
-LLM_API_EXTRA_BODY = dict(LLM_PROVIDER_CONFIG.get("extra_body") or {})
+def _use_model(cfg):
+    global LLM_PROVIDER, LLM_MODEL_ID, LLM_PROVIDER_CONFIG, LLM_API_MAX_TOKENS
+    global LLM_API_KEY, LLM_API_BASE_URL, LLM_API_MODEL, LLM_API_EXTRA_BODY
+    limit = cfg.get("maxOutputTokens") or 65536
+    LLM_PROVIDER, LLM_MODEL_ID, LLM_PROVIDER_CONFIG = cfg["provider"], cfg["model"], cfg
+    LLM_API_KEY, LLM_API_BASE_URL = cfg.get("apiKey", ""), cfg.get("baseUrl", "")
+    LLM_API_MODEL = LLM_MODEL_ID
+    LLM_API_EXTRA_BODY, LLM_API_MAX_TOKENS = dict(cfg.get("extra_body") or {}), limit
+    return {"provider": LLM_PROVIDER, "model_id": LLM_MODEL_ID, "api_model": LLM_API_MODEL}
 
-# 解析知识库模型（可以和故事生成用不同的服务商/模型）
-KB_PROVIDER_CONFIG = _load_provider_config(KB_PROVIDER, KB_MODEL_ID)
-# 如果 KB 用了不同的服务商，其 key/url 通过 KB_LLM_API_KEY / KB_LLM_BASE_URL 暴露
-KB_LLM_API_KEY = KB_PROVIDER_CONFIG.get("apiKey", "")
-KB_LLM_BASE_URL = KB_PROVIDER_CONFIG.get("baseUrl", "")
-KB_LLM_MODEL = KB_PROVIDER_CONFIG.get("model", KB_MODEL_ID)
-KB_LLM_EXTRA_BODY = dict(KB_PROVIDER_CONFIG.get("extra_body") or {})
 
-# API 请求参数
-LLM_API_MAX_TOKENS = int(LLM_PROVIDER_CONFIG.get("maxOutputTokens") or 65536)
+def set_runtime_model(provider=None, model_id=None, persist=True):
+    """完整解析后切换模型，不隐式切换知识库服务商。"""
+    with _SETTINGS_LOCK:
+        cfg = _load_provider_config(provider or LLM_PROVIDER, model_id or LLM_MODEL_ID)
+        if persist:
+            _save_webui_state(provider=cfg["provider"], model_id=cfg["model"], mode=LLM_MODE)
+        return _use_model(cfg)
+
+
+def _use_knowledge(cfg):
+    global KB_PROVIDER_CONFIG, KB_LLM_API_KEY, KB_LLM_BASE_URL, KB_LLM_MODEL, KB_LLM_EXTRA_BODY
+    KB_PROVIDER_CONFIG = cfg
+    KB_LLM_API_KEY, KB_LLM_BASE_URL = cfg.get("apiKey", ""), cfg.get("baseUrl", "")
+    KB_LLM_MODEL = cfg.get("model", KB_MODEL_ID)
+    KB_LLM_EXTRA_BODY = dict(cfg.get("extra_body") or {})
+
+
+def set_provider_key(name, key):
+    """首次配置和换密钥共用。验证完成后落盘，同一服务商下的写作和审稿同时生效。"""
+    if not key.strip():
+        raise ValueError("API Key 不能为空")
+    with _SETTINGS_LOCK, _file_lock(str(_PROVIDERS_FILE) + ".lock"):
+        entries = _providers()
+        provider = _provider(entries, name)
+        old_provider = provider.copy()
+        provider["apiKey"] = key.strip()
+        models = provider.get("models") or []
+        if not models:
+            raise ValueError("服务商未配置可用模型")
+        model = LLM_MODEL_ID if LLM_PROVIDER == name else models[0]["id"]
+        primary = _resolve(provider, model)
+        knowledge = _resolve(provider, KB_MODEL_ID) if name == KB_PROVIDER else None
+        _write_json(_PROVIDERS_FILE, entries)
+        try:
+            _save_webui_state(provider=name, model_id=model, mode=LLM_MODE)
+        except SettingsSaveError:
+            # 未能持久化模型选择，撤销本次密钥改动。运行中的任务仍持原凭据。
+            provider.clear()
+            provider.update(old_provider)
+            _write_json(_PROVIDERS_FILE, entries)
+            raise
+        if knowledge:
+            _use_knowledge(knowledge)
+        return _use_model(primary)
+
+
+@_dataclass(frozen=True, repr=False)
+class ApiProfile:
+    provider: str
+    key: str
+    base_url: str
+    model: str
+    extra: dict
+    max_tokens: int
+
+
+_ACTIVE_API = _ContextVar("autoquill_model", default=None)
+
+
+def _profiles():
+    active = _ACTIVE_API.get()
+    if active is not None:
+        return active
+    with _SETTINGS_LOCK:
+        return (ApiProfile(LLM_PROVIDER, LLM_API_KEY, LLM_API_BASE_URL, LLM_API_MODEL,
+                           dict(LLM_API_EXTRA_BODY or {}), LLM_API_MAX_TOKENS),
+                ApiProfile(KB_PROVIDER, KB_LLM_API_KEY, KB_LLM_BASE_URL, KB_LLM_MODEL,
+                           dict(KB_LLM_EXTRA_BODY or {}), 0))
+
+
+def api_profile(*, knowledge=False):
+    primary, auxiliary = _profiles()
+    return auxiliary if knowledge else primary
+
+
+def api_settings(*, knowledge=False):
+    profile = api_profile(knowledge=knowledge)
+    return profile.key, profile.base_url, profile.model, dict(profile.extra)
+
+
+@_contextmanager
+def api_session():
+    """同一次任务冻结正文、审稿和署名的模型及凭据，不在网络请求期间占用设置锁。"""
+    profiles = _profiles()
+    token = _ACTIVE_API.set(profiles)
+    try:
+        yield profiles[0]
+    finally:
+        _ACTIVE_API.reset(token)
+
+
+def _startup_provider(provider, model):
+    try:
+        return _load_provider_config(provider, model)
+    except (ValueError, TypeError, KeyError):
+        _logging.getLogger("config").warning("服务商配置不可用，已保留原文件，暂不启用该 API")
+        return {"provider": provider, "model": model}
+
+
+_use_model(_startup_provider(LLM_PROVIDER, LLM_MODEL_ID))
+_use_knowledge(_startup_provider(KB_PROVIDER, KB_MODEL_ID))
+
+
 LLM_API_TEMPERATURE = 0.9      # 温度：越高越有创意（0.0-2.0）
 LLM_API_TIMEOUT = 300          # 兼容旧配置；流式请求主要使用下面两个超时
 LLM_API_CONNECT_TIMEOUT = 20   # API 建连超时
@@ -212,95 +327,67 @@ def random_delay(delay_range):
     time.sleep(delay)
     return delay
 
-# ============================================================
-# 运行时模型切换（Web 控制台用）
-#
-# 原理：llm_api 等模块在函数内 `from config import ...`，每次
-# 调用都读取当前模块属性——直接重赋值 LLM_PROVIDER / LLM_MODEL_ID
-# 及其派生常量即可让切换立即生效，无需重启服务。
-# 选择持久化到 config/webui_model.json（已 gitignore，不入库），
-# 下次启动自动恢复。
-# ============================================================
-
 _WEBUI_MODEL_FILE = _data_path("config", "webui_model.json")
 
 
-def _save_webui_state(**extra):
-    """持久化 Web 控制台运行时选择到 webui_model.json。
+_TUNABLE_KEYS = {
+    "MAX_TOPIC_RETRY": (int, 0, 10),
+    "MIN_ANSWER_LENGTH": (int, 100, 5000),
+    "MATERIAL_MIN_LIKES": (int, 0, 100000),
+    "STORY_GENERATE_MAX_ATTEMPTS": (int, 1, 10),
+    "CLEAN_MAX_GEN_ATTEMPTS": (int, 1, 10),
+    "STORY_EDITOR_ENABLE": (bool, 0, 1),
+}
+_TUNABLE_CHOICES = {
+    "PUBLISH_DRAFT_ORDER": ("newest_first", "oldest_first"),
+    "STORY_QUALITY_GATE_MODE": ("polish_and_shadow", "strict_enforce"),
+}
 
-    先读旧文件再合并：模型/通道/浏览器/文风 四组字段共存，
-    任何一次切换都不能覆盖掉其他字段（否则重启后丢失）。
-    仅当当前 provider 真实存在于注册表时落盘——测试里用假服务商
-    切换时 persist=True 会污染真实配置文件，启动恢复即炸。"""
+
+class SettingsSaveError(RuntimeError):
+    """设置未保存，调用方不得把内存中的新值当作已生效。"""
+
+
+def _save_webui_state(**changes):
+    """只更新这次选择的字段。保留其他版本字段、并行设置和手工选项。"""
     try:
-        _load_provider_config(LLM_PROVIDER, LLM_MODEL_ID)
-    except ValueError:
-        return
-    data = {}
-    try:
-        with open(_WEBUI_MODEL_FILE, encoding="utf-8") as f:
-            data = _json.load(f)
-    except (OSError, _json.JSONDecodeError):
-        pass
-    if not isinstance(data, dict):
-        data = {}
-    data["provider"] = LLM_PROVIDER
-    data["model_id"] = LLM_MODEL_ID
-    data.update(extra)
-    try:
-        with open(_WEBUI_MODEL_FILE, "w", encoding="utf-8") as f:
-            _json.dump(data, f, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
+        with _SETTINGS_LOCK, _file_lock(str(_WEBUI_MODEL_FILE) + ".lock"):
+            saved = _read_settings(_WEBUI_MODEL_FILE, strict=True)
+            tunables = saved.get("story_tunables")
+            if isinstance(tunables, dict) and "story_tunables" in changes:
+                changes["story_tunables"] = {**tunables, **changes["story_tunables"]}
+            saved.setdefault("provider", LLM_PROVIDER)
+            saved.setdefault("model_id", LLM_MODEL_ID)
+            saved.update(changes)
+            _write_json(_WEBUI_MODEL_FILE, saved)
+    except (OSError, ValueError) as exc:
+        raise SettingsSaveError("设置未保存，请检查本地配置文件格式和写入权限。") from exc
 
 
-def set_runtime_model(provider=None, model_id=None, persist=True):
-    """运行时切换故事生成模型（服务商 + 模型 ID），返回生效配置。
-
-    provider / model_id 缺省则保持当前值；persist=False 不落盘。
-    仅影响故事生成（LLM_*）；知识库任务（KB_*）保持独立配置。
-    """
-    global LLM_PROVIDER, LLM_MODEL_ID
-    global LLM_PROVIDER_CONFIG, LLM_API_KEY, LLM_API_BASE_URL, LLM_API_MODEL
-    global LLM_API_EXTRA_BODY, LLM_API_MAX_TOKENS
-
-    # 先 resolve 目标再验证：无效 provider 抛 ValueError 时全局不被污染，
-    # 否则测试里假服务商切换会污染真实配置、后续恢复即炸
-    target_provider = provider or LLM_PROVIDER
-    target_model = model_id or LLM_MODEL_ID
-    cfg = _load_provider_config(target_provider, target_model)
-
-    LLM_PROVIDER = target_provider
-    LLM_MODEL_ID = target_model
-    LLM_PROVIDER_CONFIG = cfg
-    LLM_API_KEY = cfg.get("apiKey", "")
-    LLM_API_BASE_URL = cfg.get("baseUrl", "")
-    LLM_API_MODEL = cfg.get("model", LLM_MODEL_ID)
-    LLM_API_EXTRA_BODY = dict(cfg.get("extra_body") or {})
-    LLM_API_MAX_TOKENS = int(cfg.get("maxOutputTokens") or 65536)
-
-    if persist:
-        _save_webui_state(mode=LLM_MODE)
-
-    return {"provider": LLM_PROVIDER, "model_id": LLM_MODEL_ID,
-            "api_model": LLM_API_MODEL}
+def set_story_tunable(key, value):
+    """只允许设置界面公开的参数。历史版本的其他选项仍可从本机配置恢复。"""
+    from config import story
+    if key not in _TUNABLE_KEYS:
+        raise ValueError(f"不可修改的参数：{key}")
+    typ, lo, hi = _TUNABLE_KEYS[key]
+    value = typ(max(lo, min(hi, value)))
+    with _SETTINGS_LOCK:
+        _save_webui_state(story_tunables={key: value})
+        setattr(story, key, value)
+    return value
 
 
 def set_runtime_mode(mode, persist=True):
-    """运行时切换生成通道：api（API 调用）/ web（网页版浏览器操作）。
-
-    LLM_MODE 在 workflows 里都是函数内动态读取，重赋值后下次生成
-    立即生效；持久化到 webui_model.json（已 gitignore，不入库），
-    下次启动自动恢复。
-    """
+    """随机仅作用于写作。其他操作继续使用最近一次指定的实际通道。"""
     global LLM_MODE, RANDOM_WRITING_CHANNEL
     if mode not in ("api", "web", "random"):
         raise ValueError(f"未知生成通道：{mode}，可选：api / web / random")
-    RANDOM_WRITING_CHANNEL = mode == "random"
-    if not RANDOM_WRITING_CHANNEL:
-        LLM_MODE = mode
-    if persist:
-        _save_webui_state(mode=LLM_MODE, random_writing_channel=RANDOM_WRITING_CHANNEL)
+    with _SETTINGS_LOCK:
+        mixed = mode == "random"
+        actual = LLM_MODE if mixed else mode
+        if persist:
+            _save_webui_state(mode=actual, random_writing_channel=mixed)
+        LLM_MODE, RANDOM_WRITING_CHANNEL = actual, mixed
     return {"mode": mode}
 
 
@@ -309,93 +396,70 @@ def set_writing_strategy(strategy, persist=True):
     global WRITING_STRATEGY
     if strategy not in (*STRATEGIES, "random"):
         raise ValueError("未知创作策略")
-    WRITING_STRATEGY = strategy
-    if persist:
-        _save_webui_state(writing_strategy=strategy)
+    with _SETTINGS_LOCK:
+        if persist:
+            _save_webui_state(writing_strategy=strategy)
+        WRITING_STRATEGY = strategy
     return strategy
 
 
 def set_runtime_web_driver(name, persist=True):
-    """运行时切换网页版大模型（Web 通道使用的浏览器驱动）。
-
-    name 对应 WEB_DRIVERS 的键（DeepSeek / Doubao …），同时必须已在
-    web_drivers 注册表中实现。切换后持久化到 webui_model.json 的
-    web_driver 字段，下次启动自动恢复。
-    """
+    from web_drivers import _impl_available
     global WEB_DRIVER_NAME
     if not isinstance(name, str) or name not in WEB_DRIVERS:
-        raise ValueError(
-            f"未知网页版大模型：{name}，可用：{list(WEB_DRIVERS.keys())}")
-    # 注册表校验放在这里（不 import web_drivers，避免 config↔web_drivers
-    # 循环依赖）：WEB_DRIVERS 与注册表必须同步更新，防御性检查用惰性导入
-    try:
-        from web_drivers import _impl_available
-        if not _impl_available(name):
-            raise ValueError(
-                f"网页版大模型「{name}」尚未实现驱动（web_drivers 注册表缺失）")
-    except Exception as exc:
-        if "尚未实现" in str(exc):
-            raise
-        # web_drivers 不可用（纯配置场景/测试）时只做配置层校验
-        pass
-    WEB_DRIVER_NAME = name
-    if persist:
-        _save_webui_state(web_driver=name, mode=LLM_MODE)
-    return {"web_driver": WEB_DRIVER_NAME}
+        raise ValueError(f"未知网页版大模型：{name}，可用：{list(WEB_DRIVERS)}")
+    if not _impl_available(name):
+        raise ValueError(f"网页版大模型「{name}」尚未实现驱动")
+    with _SETTINGS_LOCK:
+        if persist:
+            _save_webui_state(web_driver=name)
+        WEB_DRIVER_NAME = name
+    return {"web_driver": name}
 
 
 def set_runtime_browser_headless(headless, persist=True):
-    """运行时切换浏览器无头模式（调试 False=弹前台 / 工作 True=后台）。
-
-    get_browser() 每次任务启动时动态读取，切换后下一次任务生效
-    （当前运行中的任务不受影响）；持久化到 webui_model.json。
-    """
     global BROWSER_HEADLESS
-    BROWSER_HEADLESS = bool(headless)
-    if persist:
-        _save_webui_state(headless=BROWSER_HEADLESS)
-    return {"headless": BROWSER_HEADLESS}
+    with _SETTINGS_LOCK:
+        if persist:
+            _save_webui_state(headless=bool(headless))
+        BROWSER_HEADLESS = bool(headless)
+        return {"headless": BROWSER_HEADLESS}
 
 
 def set_runtime_author_profile(name, persist=True):
-    """运行时切换故事生成注入的作者文风（空串/None = 不注入）。
-
-    直接重赋值 config.story.AUTHOR_PROFILE（单一事实来源）——workflow
-    每次任务新建实例时函数内重新 import 读取，切换后下一任务立即生效；
-    持久化到 webui_model.json（author_profile 字段），启动自动恢复。
-    """
     from config import story
-    story.AUTHOR_PROFILE = name or ""
-    if persist:
-        _save_webui_state(author_profile=story.AUTHOR_PROFILE)
-    return {"author_profile": story.AUTHOR_PROFILE}
+    with _SETTINGS_LOCK:
+        if persist:
+            _save_webui_state(author_profile=name or "")
+        story.AUTHOR_PROFILE = name or ""
+        return {"author_profile": story.AUTHOR_PROFILE}
 
 
-def set_runtime_question_source(source, persist=True):
-    """运行时切换选题来源：recommend（推荐话题）/ invited（邀请回答）
-    / custom（自选问题，配 CUSTOM_QUESTION_URL）。
-
-    重赋值 config.story.QUESTION_SOURCE——workflow 每次选题时函数内
-    重新读取，切换后下一任务立即生效；持久化到 webui_model.json。
-    """
+def set_runtime_question_source(source, persist=True, *, custom_url=None):
+    """来源和对应的自选问题一起保存，单独切换来源时保留原链接。"""
     from config import story
     if source not in ("recommend", "invited", "custom"):
-        raise ValueError(
-            f"未知选题来源：{source}，可选：recommend / invited / custom")
-    story.QUESTION_SOURCE = source
-    if persist:
-        _save_webui_state(question_source=source)
-    return {"question_source": story.QUESTION_SOURCE}
+        raise ValueError(f"未知选题来源：{source}，可选：recommend / invited / custom")
+    changes = {"question_source": source}
+    if source == "custom" and custom_url is not None:
+        changes["custom_question_url"] = custom_url.strip()
+    with _SETTINGS_LOCK:
+        if persist:
+            _save_webui_state(**changes)
+        if "custom_question_url" in changes:
+            story.CUSTOM_QUESTION_URL = changes["custom_question_url"]
+        story.QUESTION_SOURCE = source
+    return changes
 
 
 def set_runtime_custom_question_url(url, persist=True):
-    """运行时更新自选问题链接（custom 选题来源用）。"""
     from config import story
-    story.CUSTOM_QUESTION_URL = (url or "").strip()
-    if persist:
-        _save_webui_state(
-            custom_question_url=story.CUSTOM_QUESTION_URL)
-    return {"custom_question_url": story.CUSTOM_QUESTION_URL}
+    with _SETTINGS_LOCK:
+        value = (url or "").strip()
+        if persist:
+            _save_webui_state(custom_question_url=value)
+        story.CUSTOM_QUESTION_URL = value
+        return {"custom_question_url": value}
 
 
 def _runtime_overrides_enabled():
@@ -412,69 +476,59 @@ def _runtime_overrides_enabled():
     return "unittest" not in _sys.modules
 
 
+def _restore_tunables(values):
+    from config import story
+    if not isinstance(values, dict):
+        return
+    for key, value in values.items():
+        if key in _TUNABLE_CHOICES:
+            if isinstance(value, str) and value.strip() in _TUNABLE_CHOICES[key]:
+                setattr(story, key, value.strip())
+        elif isinstance(value, int) and hasattr(story, key):
+            # 老版本允许手动调整更多数值参数，读取时保留原值。
+            setattr(story, key, value)
+
+
+def _restore_author(name):
+    if name and name != "通用":
+        safe = "".join("_" if c in '\\/:*?"<>|' else c for c in name)
+        if not _os.path.exists(_data_path("data", "authors", f"{safe}.json")):
+            _logging.getLogger("config").warning("文风「%s」签名不存在，回退为「通用」", name)
+            name = "通用"
+    set_runtime_author_profile(name, persist=False)
+
+
 def _apply_webui_model_override():
-    """启动时恢复 Web 控制台上次选择的模型与生成通道（若存在且仍有效）。"""
+    """恢复已有选项。失效的服务商不触发其他付费通道，单项失效不丢其他偏好。"""
+    data = _read_settings(_WEBUI_MODEL_FILE)
+    if not data:
+        return
+    provider, model = data.get("provider"), data.get("model_id")
     try:
-        if not _os.path.exists(_WEBUI_MODEL_FILE):
-            return
-        with open(_WEBUI_MODEL_FILE, "r", encoding="utf-8") as f:
-            data = _json.load(f)
-        provider, model_id = data.get("provider"), data.get("model_id")
-        if provider and model_id:
-            set_runtime_model(provider, model_id, persist=False)
-        mode = data.get("mode")
-        if mode in ("api", "web"):
-            set_runtime_mode(mode, persist=False)
+        if provider and model:
+            set_runtime_model(provider, model, persist=False)
+        if data.get("mode") in ("api", "web"):
+            set_runtime_mode(data["mode"], persist=False)
         if data.get("random_writing_channel") is True:
             set_runtime_mode("random", persist=False)
-        if isinstance(data.get("writing_strategy"), str):
+    except (OSError, ValueError, TypeError, KeyError):
+        _logging.getLogger("config").warning("保存的模型不可用，保留默认模型和通道")
+    for key, apply in (
+        ("writing_strategy", set_writing_strategy),
+        ("web_driver", set_runtime_web_driver),
+        ("question_source", set_runtime_question_source),
+        ("custom_question_url", set_runtime_custom_question_url),
+    ):
+        if isinstance(data.get(key), str):
             try:
-                set_writing_strategy(data["writing_strategy"], persist=False)
+                apply(data[key], persist=False)
             except ValueError:
                 pass
-        headless = data.get("headless")
-        if isinstance(headless, bool):
-            set_runtime_browser_headless(headless, persist=False)
-        if "author_profile" in data:
-            name = data["author_profile"]
-            # 具体作者签名文件已不存在（如换了电脑/清了数据）→ 回退内置通用文风
-            if name and name != "通用":
-                safe = "".join(
-                    "_" if c in '\\/:*?"<>|' else c for c in name)
-                if not _os.path.exists(
-                        _data_path("data", "authors", f"{safe}.json")):
-                    import logging as _logging
-                    _logging.getLogger("config").warning(
-                        "文风「%s」签名不存在，回退为「通用」", name)
-                    name = "通用"
-            set_runtime_author_profile(name, persist=False)
-        web_driver = data.get("web_driver")
-        if web_driver:
-            try:
-                set_runtime_web_driver(web_driver, persist=False)
-            except ValueError:
-                pass  # 该驱动已下线/未实现 → 保持默认
-        question_source = data.get("question_source")
-        if question_source in ("recommend", "invited", "custom"):
-            set_runtime_question_source(question_source, persist=False)
-        if "custom_question_url" in data:
-            set_runtime_custom_question_url(
-                data["custom_question_url"], persist=False)
-        tunables = data.get("story_tunables")
-        if isinstance(tunables, dict):
-            from config import story as _story
-            choices = {
-                "PUBLISH_DRAFT_ORDER": ("newest_first", "oldest_first"),
-                "STORY_QUALITY_GATE_MODE": ("polish_and_shadow", "strict_enforce"),
-            }
-            for k, v in tunables.items():
-                if k in choices:
-                    if isinstance(v, str) and v.strip() in choices[k]:
-                        setattr(_story, k, v.strip())
-                elif hasattr(_story, k) and isinstance(v, int):
-                    setattr(_story, k, v)
-    except Exception:
-        pass  # 配置损坏/服务商被移除 → 保持默认
+    if isinstance(data.get("headless"), bool):
+        set_runtime_browser_headless(data["headless"], persist=False)
+    if "author_profile" in data and isinstance(data["author_profile"], (str, type(None))):
+        _restore_author(data["author_profile"])
+    _restore_tunables(data.get("story_tunables"))
 
 
 if _runtime_overrides_enabled():

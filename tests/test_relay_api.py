@@ -156,11 +156,10 @@ for module in ('applications.zhihu_story.browser_adapter',
             self.assertEqual(r.headers.get("cache-control"), "no-store")
 
     def test_task_runner_refuses_relay_browser_lease(self):
-        from fastapi import HTTPException
-        from webui.run_manager import TaskRunner, _RunSpec
+        from workflows.runner import RunRejected, TaskRunner, _RunSpec
         _RELAY_PREPARE["status"] = "running"
         runner = TaskRunner()
-        with self.assertRaises(HTTPException) as ctx:
+        with self.assertRaises(RunRejected) as ctx:
             runner.start(_RunSpec(mode="extract"))
         self.assertEqual(ctx.exception.status_code, 409)
 
@@ -177,9 +176,8 @@ for module in ('applications.zhihu_story.browser_adapter',
             self.assertEqual(_RELAY_PREPARE["status"], "idle")
 
     def test_simultaneous_runner_and_relay_admit_exactly_one(self):
-        from fastapi import HTTPException
         from webui.browser_tasks import try_acquire_browser_task
-        from webui.run_manager import TaskRunner, _RunSpec
+        from workflows.runner import RunRejected, TaskRunner, _RunSpec
         runner = TaskRunner()
         start = threading.Barrier(2)
         release = threading.Event()
@@ -191,7 +189,7 @@ for module in ('applications.zhihu_story.browser_adapter',
             try:
                 runner.start(_RunSpec(mode="select"))
                 results.append(True)
-            except HTTPException as exc:
+            except RunRejected as exc:
                 results.append(exc.status_code != 409)
 
         def start_relay():
@@ -232,5 +230,5 @@ for module in ('applications.zhihu_story.browser_adapter',
         tasks = [{"saved_at": "2026-12-26T10:01:00"}]
         for minute, stale in ((0, True), (2, False)):
             snapshot = {"generated_at": f"2026-12-26 10:0{minute}:00"}
-            with mock.patch("webui.drafts.load", return_value=snapshot):
+            with mock.patch("workflows.creator.drafts.load", return_value=snapshot):
                 self.assertEqual(relay_api._snapshot_is_stale(tasks), stale)

@@ -86,26 +86,24 @@ PICK_PROMPT = '''下面是读者留在我知乎回答下面的评论（只有编
 '''
 
 
-def filter_comments(comments):
-    '''过滤掉空评论，返回 [(编号, 归一化正文)]。
-
-    ★ 编号只对「留下的」评论连续编号，且**提示词与调用方共用这一个函数**，
-    这样模型回的编号能一对一映射回候选（早期版本用 enumerate 编号，
-    跳过一个空评论就会整体错位）。
-    '''
-    out = []
-    for c in comments or []:
-        text = clean_comment_text(c.get('text') if isinstance(c, dict) else c)
+def comment_choices(comments):
+    """每条有效评论保留原卡片。正文相同的两位读者仍是两个选择。"""
+    for card in comments or ():
+        text = clean_comment_text(card.get("text") if isinstance(card, dict) else card)
         if text:
-            out.append((len(out) + 1, text))
-    return out
+            yield card, text
+
+
+def filter_comments(comments):
+    """旧接口只返回连续编号与正文，提示词不包含姓名、链接或其他身份信息。"""
+    return [(i, text) for i, (_, text) in enumerate(comment_choices(comments), 1)]
 
 
 def build_pick_prompt(comments):
     '''comments: [{text}] 或 [str]；返回可直接发给模型的完整提示词。
 
     刻意不带用户名/主页链接：避免身份偏见，也避免模型把用户名写进回复。
-    模型回的编号 → 候选：用 filter_comments(comments)[编号 - 1]。
+    选中的编号对应 comment_choices 过滤后的同一位置。
     '''
     return PICK_PROMPT + chr(10).join(
         '%d. %s' % (n, t) for n, t in filter_comments(comments))

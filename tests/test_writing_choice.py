@@ -15,7 +15,8 @@ from fastapi.testclient import TestClient
 import config
 from config import story as settings
 from core import llm_route, paths, writing_choice as choice
-from webui import api_settings, run_manager
+from webui import api_settings
+from workflows import runner as run_manager
 from workflows.zhihu import ZhihuWorkflow
 
 
@@ -66,6 +67,20 @@ class WritingRotationTest(IsolatedWritingTest):
         data.write_text('{"random/web":[["invalid", "api"]]}', encoding="utf8")
         self.assertEqual({choice.draw("random", "web") for _ in range(4)},
                          {(s, "web") for s in choice.STRATEGIES})
+
+    def test_duplicate_choices_restart_just_one_cycle_and_invalid_json_is_preserved(self):
+        data = Path(paths.data("data", "state", "writing_draws.json"))
+        data.parent.mkdir(parents=True, exist_ok=True)
+        data.write_text(json.dumps({"random/web": [["v701", "web"]] * 4, "custom": "kept"}), encoding="utf8")
+        self.assertCountEqual([choice.draw("random", "web") for _ in range(4)],
+                              [(name, "web") for name in choice.STRATEGIES])
+        self.assertEqual(json.loads(data.read_text())["custom"], "kept")
+        data.write_bytes(b'{"unfinished":')
+        with self.assertLogs("core.writing_choice", level="WARNING"):
+            picked, channel = choice.draw("random", "web")
+        self.assertEqual(channel, "web")
+        self.assertIn(picked, choice.STRATEGIES)
+        self.assertEqual(data.read_bytes(), b'{"unfinished":')
 
     def test_scope_is_thread_local_and_released_after_exceptions(self):
         with self.assertRaises(RuntimeError), choice.strategy_scope("v720"):
@@ -149,8 +164,8 @@ class ArticleRouteTest(IsolatedWritingTest):
         config.WRITING_STRATEGY = "random"
         config.RANDOM_WRITING_CHANNEL = True
         self.runner = run_manager.TaskRunner()
-        self.addCleanup(lambda: run_manager.log_capture.uninstall(self.runner._handler))
-        self.enter(patch("webui.browser_tasks.busy_message", return_value=""))
+        self.enter(patch.object(config, "LLM_API_KEY", "test-key"))
+        self.enter(patch("workflows.browser_tasks.busy_message", return_value=""))
         self.enter(patch("web_drivers.browser_pool.profile_in_use", return_value=False))
         self.enter(patch("web_drivers.browser_pool.close_shared_browser"))
         self.reset = self.enter(patch("web_drivers.reset_driver"))

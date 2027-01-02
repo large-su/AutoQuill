@@ -47,7 +47,7 @@ class TestWebLoginRequiredPropagation(unittest.TestCase):
 
         runner = TaskRunner()
         with mock.patch("config.LLM_MODE", "api"), \
-                mock.patch("webui.run_manager._llm_configured", return_value=True), \
+                mock.patch("workflows.runner._llm_configured", return_value=True), \
                 mock.patch.object(runner, "_dispatch",
                                   side_effect=WebLoginRequired("signed out")), \
                 mock.patch("web_drivers.reset_driver"), \
@@ -66,7 +66,7 @@ class TestWebLoginRequiredPropagation(unittest.TestCase):
             runner = TaskRunner()
             with self.subTest(preflight=preflight), \
                     mock.patch("config.LLM_MODE", "web" if preflight else "api"), \
-                    mock.patch("webui.run_manager._llm_configured", return_value=True), \
+                    mock.patch("workflows.runner._llm_configured", return_value=True), \
                     mock.patch("web_drivers.web_llm_logged_in", side_effect=WebAccountRestricted("账号受限")), \
                     mock.patch.object(runner, "_dispatch", side_effect=WebAccountRestricted("账号受限")), \
                     mock.patch("web_drivers.reset_driver"), \
@@ -88,7 +88,7 @@ class TestWebLoginRequiredPropagation(unittest.TestCase):
                     "DeepSeek 网页登录已失效")
                 runner = TaskRunner()
                 with mock.patch("config.LLM_MODE", "api"), \
-                        mock.patch("webui.run_manager._llm_configured", return_value=True), \
+                        mock.patch("workflows.runner._llm_configured", return_value=True), \
                         mock.patch("workflows.zhihu.ZhihuWorkflow", return_value=workflow), \
                         mock.patch("web_drivers.reset_driver"), \
                         mock.patch("web_drivers.browser_pool.close_shared_browser"):

@@ -549,18 +549,18 @@ class FeedbackLoopBulkV61Test(unittest.TestCase):
              "comments": 0, "collects": 0, "favors": 0}
             for i in range(2, 52)
         ]
-        orig_read = pathlib.Path.read_text
-        counts = {"n": 0}
+        original = pathlib.Path.open
+        operations = []
 
-        def counting_read(path_self, *args, **kwargs):
-            if pathlib.Path(path_self) == self.perf:
-                counts["n"] += 1
-            return orig_read(path_self, *args, **kwargs)
+        def counting_open(path, mode="r", *args, **kwargs):
+            if path == self.perf:
+                operations.append(mode[0])
+            return original(path, mode, *args, **kwargs)
 
-        with mock.patch.object(pathlib.Path, "read_text", counting_read):
+        with mock.patch.object(pathlib.Path, "open", counting_open):
             n = fb.attach_snapshot_rows(rows, observed="2026-01-01")
         self.assertEqual(n, 51)
-        self.assertEqual(counts["n"], 1, "应只读取一次现有台账")
+        self.assertEqual(operations, ["r", "a"], "应只读取和追加一次现有台账")
         valid_lines = []
         for line in self.perf.read_text(encoding="utf-8").splitlines():
             try:
@@ -570,19 +570,20 @@ class FeedbackLoopBulkV61Test(unittest.TestCase):
         self.assertEqual(len(valid_lines), 52)
         self.assertEqual(sum(1 for r in valid_lines if r["url"] == "u1"), 1)
 
-        with mock.patch.object(pathlib.Path, "read_text", counting_read):
+        with mock.patch.object(pathlib.Path, "open", counting_open):
             again = fb.attach_snapshot_rows(rows, observed="2026-01-01")
         self.assertEqual(again, 0)
-        self.assertEqual(counts["n"], 2)
+        self.assertEqual(operations, ["r", "a", "r"], "重复批次无需打开写入流")
 
     def test_attach_snapshot_rows_io_failure_warns_without_raise(self):
         rows = [{"url": "u1", "title": "题", "reads": 1, "likes": 1}]
-        with mock.patch("builtins.open", side_effect=OSError("disk failure")):
-            with self.assertLogs("core.feedback_loop",
-                                 level="WARNING") as cm:
+        for step in ("iter_rows", "append_rows"):
+            with self.subTest(step=step), mock.patch.object(fb, step, side_effect=OSError("disk failure")), \
+                    self.assertLogs("core.feedback_loop", level="WARNING") as cm:
                 n = fb.attach_snapshot_rows(rows, observed="2026-02-01")
-        self.assertEqual(n, 0)
-        self.assertTrue(any("写入失败" in msg for msg in cm.output))
+                self.assertEqual(n, 0)
+                self.assertTrue(any("失败" in msg for msg in cm.output))
+                self.assertFalse(self.perf.exists())
 
     def test_attach_performance_still_works_independently(self):
         ok = fb.attach_performance(

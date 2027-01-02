@@ -11,7 +11,7 @@
 # 依赖方向（防错误耦合）：
 #     automation/store.py ──读──┐
 #                               ├──→ core/progress.py（只依赖 core.paths）
-#     webui/site_progress.py ──写┘
+#     workflows/creator/site_progress.py ──写┘
 #     反向依赖一律禁止：core 绝不 import webui / automation。
 #
 # 数据分层：
@@ -22,13 +22,13 @@
 
 import json
 import logging
-import os
-import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from collections import deque
 from core import paths
+from core.jsonl import append_row, iter_rows
 from core.atomic_file import atomic_write_text
 
 log = logging.getLogger(__name__)
@@ -284,20 +284,12 @@ def log_reconcile(*, day, ledger_units, snapshot, note="", extra=None):
         row["extra"] = extra
     path = reconcile_file()
     try:
-        if path.exists():                   # 同日同偏差只记一次，避免刷屏
-            with open(path, encoding="utf-8") as f:
-                for line in f.readlines()[-50:]:
-                    try:
-                        old = json.loads(line)
-                    except ValueError:
-                        continue
-                    if (str(old.get("day")) == row["day"]
-                            and int(old.get("delta") or 0) == row["delta"]
-                            and int(old.get("site_published") or 0)
-                            == row["site_published"]):
-                        return False
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        for old in deque(iter_rows(path), maxlen=50):
+            if (str(old.get("day")) == row["day"]
+                    and int(old.get("delta") or 0) == row["delta"]
+                    and int(old.get("site_published") or 0) == row["site_published"]):
+                return False
+        append_row(path, row)
         log.info("进度校核：台账 %d 篇 vs 线上 %d 篇（差 %+d）",
                  row["ledger_units"], row["site_published"], row["delta"])
         return True
@@ -308,23 +300,8 @@ def log_reconcile(*, day, ledger_units, snapshot, note="", extra=None):
 
 def load_reconcile(day="", limit=50):
     """读差异记录（倒序），供界面展示「哪几次原本会算错」。"""
-    path = reconcile_file()
-    if not path.exists():
-        return []
-    rows = []
     try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if day and str(row.get("day")) != str(day):
-                    continue
-                rows.append(row)
+        rows = (row for row in iter_rows(reconcile_file()) if not day or str(row.get("day")) == str(day))
+        return list(reversed(deque(rows, maxlen=max(1, int(limit)))))
     except OSError:
         return []
-    return rows[-max(1, int(limit)):][::-1]

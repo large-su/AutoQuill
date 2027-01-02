@@ -313,7 +313,7 @@ class ExecutorQidTest(unittest.TestCase):
     def _run(self, st):
         fake_runner = mock.Mock()
         fake_runner.status.side_effect = [st, st]
-        with mock.patch("webui.run_manager.runner", fake_runner), \
+        with mock.patch("workflows.runner.runner", fake_runner), \
                 mock.patch.object(executor, "_browser_busy", return_value=[]), \
                 mock.patch("web_drivers.browser_pool.profile_in_use",
                            return_value=False), \

@@ -5,6 +5,8 @@ website places models, modes, and thinking controls.
 """
 import re
 
+from web_drivers.browser_pool import _check_cancel, session_cleanup
+
 
 def _exact(value):
     return re.compile(r"^\s*" + re.escape(value) + r"\s*$")
@@ -23,13 +25,14 @@ def _rows(locator, label=None, id_attr=None):
     }).filter(e=>e.label && !e.disabled)""", {"label": label, "id": id_attr})
 
 
-def _option(key, label, choices, current):
+def _option(key, label, choices):
+    current = next((row["id"] for row in choices if row.get("selected")), "")
     return {"key": key, "label": label,
             "choices": [{"id": r["id"], "label": r["label"]} for r in choices],
             "current": current}
 
 
-class _Menu:
+class ModelMenu:
     trigger = ""
 
     def __init__(self, page):
@@ -44,7 +47,6 @@ class _Menu:
         self.page.wait_for_timeout(100)
 
     def open(self):
-        from web_drivers.browser_pool import _check_cancel
         _check_cancel()
         self.close()
         _visible(self.page, self.trigger).first.click(timeout=5000)
@@ -53,30 +55,78 @@ class _Menu:
     def models(self):
         raise NotImplementedError
 
-    def options(self):
+    def options(self, model):
         return []
 
     def choose(self, model):
         raise NotImplementedError
 
-    def set_option(self, key, value):
+    def set_option(self, model, key, value):
         raise ValueError(f"网页未适配选项：{key}")
 
-    def snapshot(self):
-        rows = self.models()
-        current = next((r["id"] for r in rows if r.get("selected")), "")
+    def _read(self):
+        """一次读取返回列表、选中项与可持久化的选择，保留站点独有的分组信息。"""
+        models = self.models()
+        current = next((row for row in models if row.get("selected")), None)
         if not current:
             raise RuntimeError("无法确认网页当前模型")
-        options = self.options()
-        return {"model": current, "options": {o["key"]: o["current"] for o in options}}
+        options = {spec["key"]: spec["current"] for spec in self.options(current)}
+        return models, current, {"model": current["id"], "options": options}
+
+    def _select(self, model, options, previous=None):
+        changed = not previous or previous["model"] != model["id"]
+        if changed:
+            self.choose(model)
+        for key, value in options.items():
+            if changed or previous["options"].get(key) != value:
+                self.set_option(model, key, value)
+        return self._read()[2]
+
+    def discover(self):
+        """检查账号可用模型。即使被取消，也要先恢复原选择再退出。"""
+        try:
+            models, original, saved = self._read()
+            try:
+                for model in models:
+                    specs = []
+                    if model.get("selectable", True):
+                        self.choose(model)
+                        specs = self.options(model)
+                    model.update(options=specs, defaults={s["key"]: s["current"] for s in specs})
+                    model.pop("selected", None)
+                    model.pop("disabled", None)
+            finally:
+                with session_cleanup():
+                    if self._select(original, saved["options"]) != saved:
+                        raise RuntimeError("模型能力检查未能恢复网页原选择")
+            return {"models": models, "current": saved}
+        finally:
+            self.close()
+
+    def apply(self, selection):
+        """只应用有变化的选项，回读网页确认成功后才允许发送。"""
+        try:
+            models, _, current = self._read()
+            target = next((row for row in models if row["id"] == selection["model"]), None)
+            if not target:
+                raise ValueError("所选网页模型已不可用")
+            if target.get("selectable") is False:
+                raise ValueError(target.get("unsupported_reason") or "该模型不适合文字故事工作流")
+            options = selection.get("options", {})
+            actual = self._select(target, options, current)
+            if actual["model"] != target["id"] or any(
+                    actual["options"].get(key) != value for key, value in options.items()):
+                raise RuntimeError("未确认所选模型或参数，已停止发送")
+            return actual
+        finally:
+            self.close()
 
 
-class _ChatGLM(_Menu):
+class _ChatGLM(ModelMenu):
     trigger = ".think-mode-trigger"
     model_rows = ".think-mode-list > .think-mode-item:not(.has-submenu)"
 
     def open(self):
-        from web_drivers.browser_pool import _check_cancel
         _check_cancel()
         if _visible(self.page, ".think-mode-list").count():
             return
@@ -92,10 +142,10 @@ class _ChatGLM(_Menu):
     def choose(self, model):
         self.open()
         _visible(self.page, self.model_rows).filter(
-            has=self.page.locator(".item-name", has_text=_exact(model))).first.click(timeout=5000)
+            has=self.page.locator(".item-name", has_text=_exact(model["id"]))).first.click(timeout=5000)
         self.page.wait_for_timeout(450)
 
-    def options(self):
+    def options(self, model):
         self.open()
         parent = _visible(self.page, ".think-mode-item.has-submenu")
         if not parent.count():
@@ -103,19 +153,18 @@ class _ChatGLM(_Menu):
         parent.first.hover(timeout=5000)
         self.page.wait_for_timeout(150)
         rows = _rows(_visible(self.page, ".think-submenu .think-mode-item"), ".item-name")
-        current = next((r["id"] for r in rows if r["selected"]), "")
-        return [_option("thinking", "思考强度", rows, current)] if rows else []
+        return [_option("thinking", "思考强度", rows)] if rows else []
 
-    def set_option(self, key, value):
+    def set_option(self, model, key, value):
         if key != "thinking":
-            return super().set_option(key, value)
-        self.options()
+            return super().set_option(model, key, value)
+        self.options(model)
         _visible(self.page, ".think-submenu .think-mode-item").filter(
             has=self.page.locator(".item-name", has_text=_exact(value))).first.click(timeout=5000)
         self.page.wait_for_timeout(450)
 
 
-class _Kimi(_Menu):
+class _Kimi(ModelMenu):
     trigger = '[data-testid="model-select-trigger"]'
 
     def models(self):
@@ -131,20 +180,20 @@ class _Kimi(_Menu):
 
     def choose(self, model):
         rows = self.models()
-        if model not in {r["id"] for r in rows}:
+        if model["id"] not in {r["id"] for r in rows}:
             raise ValueError("Kimi 模型已不可用")
         loc = self.page.locator('[data-testid="model-option"], [data-testid="model-more-option"]')
         for attr in ("data-moon-key", "data-model-id"):
             target = loc.filter(visible=True)
             for i in range(target.count()):
                 item = target.nth(i)
-                if item.get_attribute(attr) == model:
+                if item.get_attribute(attr) == model["id"]:
                     item.click(timeout=5000)
                     self.page.wait_for_timeout(200)
                     return
         raise RuntimeError("Kimi 模型入口无法确认")
 
-    def options(self):
+    def options(self, model):
         specs = []
         for key, label, testid, choice in (
                 ("thinking", "思考强度", "model-effort-item", "model-effort-option"),
@@ -156,23 +205,22 @@ class _Kimi(_Menu):
             entry.first.hover(timeout=5000)
             self.page.wait_for_timeout(200)
             rows = _rows(_visible(self.page, f'[data-testid="{choice}"]'), ".effort-name")
-            current = next((r["id"] for r in rows if r["selected"]), "")
             if rows:
-                specs.append(_option(key, label, rows, current))
+                specs.append(_option(key, label, rows))
         return specs
 
-    def set_option(self, key, value):
+    def set_option(self, model, key, value):
         names = {"thinking": ("model-effort-item", "model-effort-option"),
                  "context_length": ("model-context-length-item", "model-context-length-option")}
         if key not in names:
-            return super().set_option(key, value)
+            return super().set_option(model, key, value)
         entry, choice = names[key]
         self.open()
         _visible(self.page, f'[data-testid="{entry}"]').first.hover(timeout=5000)
         _visible(self.page, f'[data-testid="{choice}"]').filter(has_text=_exact(value)).first.click(timeout=5000)
 
 
-class _Doubao(_Menu):
+class _Doubao(ModelMenu):
     trigger = '[data-testid="chat_input_action_model"]'
 
     def close(self):
@@ -181,7 +229,6 @@ class _Doubao(_Menu):
         self.page.wait_for_timeout(150)
 
     def open(self):
-        from web_drivers.browser_pool import _check_cancel
         _check_cancel()
         self.close()
         _visible(self.page, self.trigger).first.click(timeout=5000)
@@ -198,16 +245,15 @@ class _Doubao(_Menu):
 
     def choose(self, model):
         self.open()
-        _visible(self.page, '[role="menu"][data-state="open"] [role="menuitem"]').filter(has_text=_exact(model)).first.click(timeout=5000)
+        _visible(self.page, '[role="menu"][data-state="open"] [role="menuitem"]').filter(has_text=_exact(model["id"])).first.click(timeout=5000)
 
 
-class _Yuanbao(_Menu):
+class _Yuanbao(ModelMenu):
     trigger = 'button[aria-label="切换模型"]'
     model_rows = '[role="menu"][aria-label="模型列表"] [role="menuitemradio"]'
     mode_rows = '[role="menu"]:not([aria-label="模型列表"]) [role="menuitemradio"]'
 
     def open(self):
-        from web_drivers.browser_pool import _check_cancel
         _check_cancel()
         entry = _visible(self.page, 'button[aria-label="选择模型"]')
         if not entry.count():
@@ -225,31 +271,30 @@ class _Yuanbao(_Menu):
 
     def choose(self, model):
         rows = self.models()
-        if model not in {r["id"] for r in rows}:
+        if model["id"] not in {r["id"] for r in rows}:
             raise ValueError("元宝模型已不可用")
-        if any(r["id"] == model and r["selected"] for r in rows):
+        if any(r["id"] == model["id"] and r["selected"] for r in rows):
             return
         target = _visible(self.page, self.model_rows).filter(
-            has=self.page.locator("span.text-sm", has_text=_exact(model)))
+            has=self.page.locator("span.text-sm", has_text=_exact(model["id"])))
         target.first.click(timeout=5000)
         self.models()
         _visible(self.page, self.model_rows + '[aria-checked="true"]').filter(
-            has=self.page.locator("span.text-sm", has_text=_exact(model))).first.wait_for(
+            has=self.page.locator("span.text-sm", has_text=_exact(model["id"]))).first.wait_for(
                 state="visible", timeout=5000)
 
-    def options(self):
+    def options(self, model):
         self.open()
         _visible(self.page, self.mode_rows + '[aria-checked="true"]').first.wait_for(
             state="visible", timeout=5000)
         rows = _rows(_visible(self.page, self.mode_rows),
                      "span.text-sm span.truncate")
-        current = next((r["id"] for r in rows if r["selected"]), "")
-        return [_option("mode", "回答模式", rows, current)] if rows else []
+        return [_option("mode", "回答模式", rows)] if rows else []
 
-    def set_option(self, key, value):
+    def set_option(self, model, key, value):
         if key != "mode":
-            return super().set_option(key, value)
-        specs = self.options()
+            return super().set_option(model, key, value)
+        specs = self.options(model)
         if not specs or value not in {c["id"] for c in specs[0]["choices"]}:
             raise ValueError("元宝回答模式已不可用")
         target = _visible(self.page, self.mode_rows).filter(
@@ -261,7 +306,7 @@ class _Yuanbao(_Menu):
                 state="visible", timeout=5000)
 
 
-class _Qianwen(_Menu):
+class _Qianwen(ModelMenu):
     trigger = 'div[type="button"][aria-haspopup="dialog"]'
 
     def models(self):
@@ -276,10 +321,10 @@ class _Qianwen(_Menu):
     def choose(self, model):
         self.open()
         _visible(self.page, '[role="dialog"][data-state="open"] div.group.cursor-pointer').filter(
-            has=self.page.locator(".truncate", has_text=_exact(model))).first.click(timeout=5000)
+            has=self.page.locator(".truncate", has_text=_exact(model["id"]))).first.click(timeout=5000)
         self.page.wait_for_timeout(200)
 
-    def options(self):
+    def options(self, model):
         self.close()
         entry = _visible(self.page, 'button[aria-label="快速"], button[aria-label="思考研究"]')
         if not entry.count():
@@ -287,13 +332,12 @@ class _Qianwen(_Menu):
         entry.first.click(timeout=5000)
         self.page.wait_for_timeout(150)
         rows = _rows(_visible(self.page, '[role="menu"] [role="menuitemcheckbox"]'), ".text-14")
-        current = next((r["id"] for r in rows if r["selected"]), "")
-        return [_option("mode", "回答模式", rows, current)] if rows else []
+        return [_option("mode", "回答模式", rows)] if rows else []
 
-    def set_option(self, key, value):
+    def set_option(self, model, key, value):
         if key != "mode":
-            return super().set_option(key, value)
-        self.options()
+            return super().set_option(model, key, value)
+        self.options(model)
         _visible(self.page, '[role="menu"] [role="menuitemcheckbox"]').filter(
             has=self.page.locator(".text-14", has_text=_exact(value))).first.click(timeout=5000)
 
@@ -302,49 +346,18 @@ _MENUS = {"ChatGLM": _ChatGLM, "Kimi": _Kimi, "Doubao": _Doubao,
           "Yuanbao": _Yuanbao, "Qianwen": _Qianwen}
 
 
-def discover_options(name, page):
+def _menu(name, page):
     if name == "Aizex":
-        from web_drivers.aizex_options import discover_options as discover_aizex
-        return discover_aizex(page)
+        from web_drivers.aizex_options import AizexOptions
+        return AizexOptions(page)
     if name not in _MENUS:
         raise ValueError(f"{name} 站内模型菜单尚未适配")
-    menu = _MENUS[name](page)
-    original = menu.snapshot()
-    models = menu.models()
-    try:
-        for model in models:
-            menu.choose(model["id"])
-            specs = menu.options()
-            model.update(options=specs, defaults={s["key"]: s["current"] for s in specs})
-            model.pop("selected", None)
-            model.pop("disabled", None)
-    finally:
-        from web_drivers.browser_pool import session_cleanup
-        with session_cleanup():
-            try:
-                menu.choose(original["model"])
-                for key, value in original["options"].items():
-                    menu.set_option(key, value)
-                restored = menu.snapshot()
-                if restored != original:
-                    raise RuntimeError("模型能力检查未能恢复网页原选择")
-            finally:
-                menu.close()
-    return {"models": models, "current": original}
+    return _MENUS[name](page)
+
+
+def discover_options(name, page):
+    return _menu(name, page).discover()
 
 
 def apply_options(name, page, selection):
-    if name == "Aizex":
-        from web_drivers.aizex_options import apply_options as apply_aizex
-        return apply_aizex(page, selection)
-    menu = _MENUS[name](page)
-    try:
-        current = menu.snapshot()
-        if current["model"] != selection["model"]:
-            menu.choose(selection["model"])
-        for key, value in selection.get("options", {}).items():
-            if current.get("options", {}).get(key) != value or current["model"] != selection["model"]:
-                menu.set_option(key, value)
-        return menu.snapshot()
-    finally:
-        menu.close()
+    return _menu(name, page).apply(selection)

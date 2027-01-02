@@ -23,25 +23,22 @@ class LogStreamsTest(unittest.TestCase):
     def test_two_open_consoles_receive_same_log(self):
         async def check():
             original_subscribers = set(log_capture._SUBSCRIBERS)
-            # Stop the legacy synchronous polling loop once its queue is empty;
-            # this makes the missing second-client event fail without hanging.
-            with mock.patch.object(api_runs.time, "sleep", side_effect=EOFError):
-                left = api_runs.api_events().body_iterator
-                right = api_runs.api_events().body_iterator
-                try:
-                    await anext(left)   # initial state / subscription
-                    await anext(right)
-                    log_capture.CaptureHandler().emit(logging.makeLogRecord({
-                        "msg": "health-stream-event", "levelno": logging.INFO}))
-                    a = await anext(left)
-                    b = await anext(right, "")
-                    self.assertIn("health-stream-event", a)
-                    self.assertIn("health-stream-event", b)
-                finally:
-                    await left.aclose()
-                    await right.aclose()
+            left = api_runs.api_events().body_iterator
+            right = api_runs.api_events().body_iterator
+            try:
+                await anext(left)   # initial state / subscription
+                await anext(right)
+                log_capture.CaptureHandler().emit(logging.makeLogRecord({
+                    "msg": "health-stream-event", "levelno": logging.INFO}))
+                a = await anext(left)
+                b = await anext(right, "")
+                self.assertIn("health-stream-event", a)
+                self.assertIn("health-stream-event", b)
+            finally:
+                await left.aclose()
+                await right.aclose()
             self.assertEqual(log_capture._SUBSCRIBERS, original_subscribers)
-        asyncio.run(check())
+        asyncio.run(asyncio.wait_for(check(), timeout=5))
 
     def test_disconnected_client_releases_subscription(self):
         async def check():
@@ -51,7 +48,7 @@ class LogStreamsTest(unittest.TestCase):
             stream = api_runs.api_events(request).body_iterator
             self.assertEqual(await anext(stream, "closed"), "closed")
             self.assertEqual(log_capture._SUBSCRIBERS, before)
-        asyncio.run(check())
+        asyncio.run(asyncio.wait_for(check(), timeout=5))
 
     def test_cancellation_releases_subscription_while_idle(self):
         async def check():
@@ -64,7 +61,7 @@ class LogStreamsTest(unittest.TestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await waiting
             self.assertEqual(log_capture._SUBSCRIBERS, before)
-        asyncio.run(check())
+        asyncio.run(asyncio.wait_for(check(), timeout=5))
 
     def test_slow_subscriber_keeps_latest_bounded_tail(self):
         q = log_capture.subscribe()

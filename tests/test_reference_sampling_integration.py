@@ -77,6 +77,19 @@ class ReferenceSamplingIntegrationTest(unittest.TestCase):
                 source.write_text('second', encoding='utf-8')
                 self.assertNotEqual(first, evolution._code_id())
 
+    def test_extracted_v8_modules_participate_in_both_fingerprints(self):
+        from tools.evolution_history import current_writing_code_id
+        with tempfile.TemporaryDirectory() as root, patch("core.paths.program", lambda *p: str(Path(root, *p))):
+            previous = current_writing_code_id(root)
+            for name in ("core/topic_evidence.py", "workflows/topic_material.py"):
+                path = Path(root, name)
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"test")
+                current = current_writing_code_id(root)
+                self.assertNotEqual(previous, current)
+                self.assertEqual(evolution._code_id(), current)
+                previous = current
+
     def test_pre_sampler_fingerprint_is_unchanged(self):
         from tools.evolution_history import current_writing_code_id
         with tempfile.TemporaryDirectory() as root:

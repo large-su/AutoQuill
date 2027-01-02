@@ -4,6 +4,10 @@ Matched against the published EXE digest, its checksum and the local release bui
 """
 
 ROLLBACK_CATALOG = {
+    "7.3.1": {
+        "size": 44704226,
+        "sha256": "429744460ed73b3df5aa6d78ddb90f1da55d8781784c75bde2a4c25b1710f475"
+    },
     "7.3.0": {
         "size": 44680526,
         "sha256": "9aba86fe5f5dca096d8c88a74dc2a10c940b44558d3692e04b70ade4ee616d53"

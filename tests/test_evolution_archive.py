@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core import evolution, feedback_archive, paths
-from webui import _snapshot
+from workflows.creator import _snapshot
 
 
 class EvolutionArchiveTest(unittest.TestCase):
@@ -90,7 +90,7 @@ class EvolutionArchiveTest(unittest.TestCase):
     def test_local_api_does_not_start_collection_or_release_sync(self):
         from fastapi.testclient import TestClient
         from webui.server import app
-        with patch('webui.published.refresh_feedback', side_effect=AssertionError('collection forbidden')), \
+        with patch('workflows.creator.published.refresh_feedback', side_effect=AssertionError('collection forbidden')), \
                 patch('core.release_windows.urlopen', side_effect=AssertionError('network forbidden')):
             result = TestClient(app).post('/api/evolution/rebuild')
             self.assertTrue(result.json()['ok'])

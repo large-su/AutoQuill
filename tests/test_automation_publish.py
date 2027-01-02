@@ -551,7 +551,7 @@ class PublishDraftExecutorTest(unittest.TestCase):
         self._patches = [
             mock.patch("applications.zhihu_story.browser_adapter.ZhihuBrowser",
                        _ExecFakeBrowser),
-            mock.patch("webui.browser_tasks.browser_busy", lambda: []),
+            mock.patch("workflows.browser_tasks.browser_busy", lambda: []),
             mock.patch("core.evolution.record_publication", self.receipt),
         ]
         for p in self._patches:
@@ -662,7 +662,7 @@ class PublishDraftExecutorTest(unittest.TestCase):
             execute({"type": "publish_drafts", "params": {}})
 
     def test_busy_browser_defers_instead_of_failing(self):
-        with mock.patch("webui.browser_tasks.browser_busy", lambda: ["审批任务"]):
+        with mock.patch("workflows.browser_tasks.browser_busy", lambda: ["审批任务"]):
             with self.assertRaises(BrowserBusy):
                 execute({"type": "publish_drafts", "params": {}})
 

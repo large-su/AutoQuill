@@ -13,8 +13,8 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, field_validator
 
-from core import prompt_relay as relay
-from webui.browser_tasks import (
+from workflows import prompt_relay as relay
+from workflows.browser_tasks import (
     _RELAY_PREPARE, _RELAY_SAVE, release_browser_task, try_acquire_browser_task,
 )
 
@@ -101,7 +101,7 @@ def _status_summary(tasks):
 
 def _snapshot_is_stale(tasks):
     try:
-        from webui import drafts
+        from workflows.creator import drafts
 
         def parse(value):
             return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()

@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 |---|---|
 | **适用版本** | v5.11.0 起 |
-| **最后更新** | 2026-12-01 |
+| **最后更新** | 2027-01-02 |
 | **状态** | 活跃 |
 | **说明** | 测试、校验、打包脚本清单与发布前检查清单 |
 
@@ -45,12 +45,18 @@ python -m unittest tests.test_updater tests.test_update_ui
 
 ### 大范围或公共模块改动（完整回归）
 
-V6 写作改动按[写作策略](WRITING-STRATEGY.md)验收：自然段、引号、破折号、不同开篇与短篇可正常输出；空稿、照抄、明确非故事内容、题目数字范围不符继续拦截。覆盖经典四素材模式、极简纯净、可选精审、定向篇幅修订与批量并行路径；真实样稿使用隔离数据目录，不自动公开发布。API 流中断的部分正文不能当成成功稿。
-```bash
-python tests/run_all.py
-# 前端交互大改时按需运行 Playwright 全流程
-python tools/auto_test.py
+在有用户数据的开发机上，建议使用隔离副本。下面的命令需要 Git 工作区和已安装的测试依赖。`--ui` 额外运行 Edge 无头交互用例，业务请求由固定响应替代。
+
+```powershell
+$env:PYTHONIOENCODING = 'utf-8'
+.venv/Scripts/python.exe tests/run_all.py --isolated --ui
 ```
+
+`tools/source_snapshot.py` 将工作区内的源码和受控资源复制到临时目录，提供示例配置并重定向用户目录。隔离副本不携带真实采集库，依赖该库的开篇检查会显示跳过。需要验证本地语料时单独运行 `tests.test_opening_event.SummaryOpeningDetectorTest.test_collected_corpus_zero_false_positive`。
+
+- 改代码分层时运行 `tests.test_v8_architecture`。它核对导入方向、旧接口复用同一状态、任务准入失败以及进度隔离。
+- 改创作时按[写作策略](WRITING-STRATEGY.md)覆盖四种写法、纯净、接力、批量和修订。保留题目约束、空稿与照搬检查，以及 API 流中断、取消和网页通道隔离测试。
+- 改排班和存储时核对跨日、同日不重抽、崩溃未确认的发布、旧状态、并发写入和写失败时保留原件。方法与实测范围见 [V8 验证记录](V8-ARCHITECTURE.md)。
 
 ### 前端单独回归（改样式/JS 后）
 ```bash

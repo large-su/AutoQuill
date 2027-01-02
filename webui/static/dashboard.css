@@ -50,11 +50,6 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-.dc-level-pill .lv-delta {
-  color: #6ee7b7;
-  font-weight: 600;
-}
-
 .dc-action-ops {
   margin-left: auto;
   display: flex;
@@ -63,10 +58,6 @@
   flex-wrap: wrap;
 }
 
-/* 历史节点折叠面板（兼容 #dashSrcLine 测试，紧凑单行） */
-.dc-src-popover {
-  position: relative;
-}
 .dc-src-details {
   display: flex;
   align-items: center;
@@ -146,7 +137,7 @@
   background: linear-gradient(90deg, var(--accent), var(--cyan));
   transition: width 0.45s ease;
 }
-.dp-bar .dp-fill.indet { width: 30%; animation: dpindet 1.2s ease-in-out infinite; }
+.dp-bar .dp-fill.indet { width: 30%; animation: indeterminate 1.2s ease-in-out infinite; }
 .dp-text { font-size: 11.5px; color: var(--muted); }
 .dash-status .dp-bar { flex: 1 1 180px; min-width: 150px; }
 

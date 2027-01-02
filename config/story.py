@@ -1,14 +1,4 @@
-# ============================================================
-# config/story.py — 故事创作业务参数（单一事实来源）
-#
-# 架构位置：Config 层 — 被 workflows / core / llm_api / kb_manager 等
-# 跨层共享。原位于 applications/zhihu_story/config.py，因被底层/中间层
-# 反向引用造成分层倒置，2026-08 迁出收敛于此。
-#
-# 原则：只放「故事创作域」参数；框架级通用参数在顶层 config.py；
-# 应用私有参数（browser_adapter 等内部用、无跨层引用的）也可在此，
-# 应用层通过 applications/zhihu_story/config.py 的 re-export 读取。
-# ============================================================
+"""故事创作参数。旧导入路径 applications.zhihu_story.config 继续转发同一份定义。"""
 
 __all__ = [
     "TOPIC_RADAR_HOT_ENABLE", "TOPIC_RADAR_STORY_DOMAIN",
@@ -58,8 +48,6 @@ __all__ = [
     # 开篇策略与问题池筛选（补齐 export）
     "READER_CONTRACT_ENABLE", "OPENING_MIRROR_REFERENCE",
     "OPENING_COPY_MIN_RUN", "OPENING_VARIETY", "QUESTION_AI_SCREEN",
-    # 知识库
-    "KB_MAX_PER_GENRE", "KB_MERGE_TRIGGER", "KB_ENABLE", "RECIPE_VERBOSE_MODE",
     # reader_score
     "READER_SCORE_W_LIKES", "READER_SCORE_W_COMMENTS", "READER_SCORE_W_COLLECTS",
     "READER_SCORE_W_HEARTS", "READER_SCORE_REF_AGE_DAYS", "READER_SCORE_DECAY_EXPONENT",
@@ -67,8 +55,7 @@ __all__ = [
     "FEEDBACK_LOOP_ENABLE", "TOPIC_GENRE_PRIOR_ENABLE",
     "TOPIC_GENRE_PRIOR_WEIGHT", "TOPIC_GENRE_BOOST_MIN",
     "TOPIC_GENRE_BOOST_MAX",
-    # P1 质量与可靠性：守则前置已内置于 prompt（story_prompt 常量）；
-    # Web 降级 / 提取自适应为以下配置
+    # Web 降级旧字段及提取自适应设置
     "WEB_FAILOVER_TO_API", "WEB_FAILOVER_MAX_CONSECUTIVE",
     "EXTRACT_ADAPTIVE_RELAX", "EXTRACT_LENGTH_FACTORS",
     "EXTRACT_LIKES_FACTORS", "EXTRACT_MIN_LENGTH_FLOOR",
@@ -78,7 +65,7 @@ __all__ = [
     # URL
     "ZHIHU_RECOMMEND_URL", "ZHIHU_INVITED_URL",
     # 自动选题与提取
-    "MIN_ANSWER_LENGTH", "MAX_ANSWER_RETRIES", "MAX_TOPIC_RETRY",
+    "MIN_ANSWER_LENGTH", "MAX_TOPIC_RETRY",
     "ENABLE_DOM_ANSWER_EXTRACTION", "PARALLEL_EXTRACT_LIMIT",
     "ENABLE_MATERIAL_LIKES_GATE", "MATERIAL_MIN_LIKES", "MATERIAL_UNKNOWN_LIKES_POLICY",
     "AUTHOR_PROFILE",
@@ -280,18 +267,6 @@ STORY_EDITOR_ENABLE = False
 # 纯净模式不读取此开关。
 STORY_ENDING_CLOSURE_ENABLE = True
 
-# ============================================================
-# 知识库配置
-# ============================================================
-
-KB_MAX_PER_GENRE = 30
-KB_MERGE_TRIGGER = 120
-# [2026-08 已退役] kb_manager 配方闭环停止维护（2404 配方零消费）；
-# 反馈闭环的后续形态见 core/feedback_loop.py。保留 False 以兼容旧读取。
-KB_ENABLE = False
-
-# 配方提炼详细模式开关（影响 RECIPE_EXTRACT_PROMPT 组装）
-RECIPE_VERBOSE_MODE = True
 
 # ============================================================
 # reader_score：基于真实读者互动的评分
@@ -332,15 +307,8 @@ TOPIC_GENRE_BOOST_MAX = 2.0
 # 0 = 关闭该保护（恢复旧行为）。
 TOPIC_GENRE_PRIOR_MIN_AGE_DAYS = 7
 
-# ============================================================
-# Web 通道自动降级（P1：8/29 曾因 DeepSeek 前端改版 3 连败）
-# ============================================================
-
-# Web 生成通道遇「前端改版/输入框丢失」类错误时，默认不静默降级消耗 API Token；
-# 仅在显式开启时自动降级到 API 通道（需已配置 API Key）。
+# 仅保留旧脚本的读写入口。网页写作途中不会自动改用付费 API。
 WEB_FAILOVER_TO_API = False
-
-# 同一次生成任务内连续失败多少次后，跳过 Web 直接走 API（断路器）。
 WEB_FAILOVER_MAX_CONSECUTIVE = 2
 
 # ============================================================
@@ -394,7 +362,6 @@ ZHIHU_INVITED_URL = "https://www.zhihu.com/creator/featured-question/invited"
 # ============================================================
 
 MIN_ANSWER_LENGTH = 500
-MAX_ANSWER_RETRIES = 3
 
 # 选题重试次数：首答过短 / 问题不可回答 / 未过点赞门槛时重新选题的次数。
 # 总尝试 = MAX_TOPIC_RETRY + 1（默认 5 次重试共 6 次尝试）。

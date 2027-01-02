@@ -44,8 +44,32 @@ def _normalized_headers(response):
     return {str(k).lower(): str(v).lower() for k, v in raw.items()}
 
 
-def _safe_endpoint(path):
-    return path if re.fullmatch(r"/api/v0/[a-z_/]+", path or "") else "/api/v0/[other]"
+_GENERATING = {_COMPLETION_PATH: "completion", _POW_PATH: "pow"}
+
+
+def _endpoint(url):
+    parsed = urlsplit(url or "")
+    if (parsed.scheme != "https" or parsed.netloc != "chat.deepseek.com"
+            or not parsed.path.startswith("/api/v0/")):
+        return None
+    path = parsed.path
+    return path if re.fullmatch(r"/api/v0/[a-z_/]+", path) else "/api/v0/[other]"
+
+
+def _response_kind(headers):
+    mime = headers.get("content-type", "").split(";", 1)[0].strip()
+    if mime == "text/event-stream":
+        return "sse"
+    if mime == "application/json" or mime.endswith("+json"):
+        return "json"
+    return "other" if mime else ""
+
+
+def _gateway_challenge(status, headers):
+    action = headers.get("x-amzn-waf-action", "")
+    return ((status == 405 and action == "captcha")
+            or (status == 202 and action == "challenge")
+            or (status in (403, 429) and headers.get("cf-mitigated") == "challenge"))
 
 
 class DeepSeekAuthObserver:
@@ -106,251 +130,135 @@ class DeepSeekAuthObserver:
 
     def _request_started(self, request):
         try:
-            url = urlsplit(getattr(request, "url", "") or "")
-            if (url.scheme != "https" or url.netloc != "chat.deepseek.com"
-                    or not url.path.startswith("/api/v0/")):
-                return
-            endpoint = _safe_endpoint(url.path)
-            if endpoint in (_COMPLETION_PATH, _POW_PATH):
+            stage = _GENERATING.get(_endpoint(request.url))
+            if stage:
                 if len(self._request_turns) >= 64:
                     self._request_turns.clear()
                 self._request_turns[id(request)] = self._turn_seq
-                if endpoint == _POW_PATH:
-                    self._turn["pow_requested"] = True
-                elif endpoint == _COMPLETION_PATH:
-                    self._turn["completion_requested"] = True
+                self._turn[f"{stage}_requested"] = True
         except Exception:
             return
 
+    def _current_request(self, request):
+        return self._request_turns.pop(id(request), self._turn_seq) == self._turn_seq
+
+    def _fail_generation(self, endpoint, outcome, message):
+        self._turn["outcome"] = outcome
+        if self._generation_failure is None:
+            self._generation_failure = message
+            log.warning("DeepSeek 生成请求失败：endpoint=%s outcome=%s", endpoint, outcome)
+
     def _request_failed(self, request):
         try:
-            req_turn = self._request_turns.pop(id(request), None)
-            if req_turn is not None and req_turn != self._turn_seq:
+            if not self._current_request(request):
                 return
-            url = urlsplit(getattr(request, "url", "") or "")
-            if (url.scheme != "https" or url.netloc != "chat.deepseek.com"
-                    or not url.path.startswith("/api/v0/")):
-                return
-            endpoint = _safe_endpoint(url.path)
-            if endpoint in (_COMPLETION_PATH, _POW_PATH):
+            endpoint = _endpoint(request.url)
+            if endpoint in _GENERATING:
                 self._turn["request_failed_path"] = endpoint
-                self._turn["outcome"] = "network_failed"
-                if self._generation_failure is None:
-                    self._generation_failure = (
-                        "network_failed",
-                        None,
-                        None,
-                        None,
-                        f"DeepSeek 请求网络中断（{endpoint}），已停止等待",
-                    )
-                    log.warning("DeepSeek 生成请求网络失败：endpoint=%s", endpoint)
+                self._fail_generation(endpoint, "network_failed",
+                                      f"DeepSeek 请求网络中断（{endpoint}），已停止等待")
         except Exception:
             return
 
     def _request_finished(self, request):
+        # 导航时请求可能失效。只处理目标站点已结束的请求，不读取 SSE 或记录响应正文。
         try:
-            req_turn = self._request_turns.pop(id(request), None)
-            is_stale_turn = (req_turn is not None and req_turn != self._turn_seq)
+            current = self._current_request(request)
             response = request.response()
-            if response is None:
-                return
-            url = urlsplit(response.url)
-            if (url.scheme != "https" or url.netloc != "chat.deepseek.com"
-                    or not url.path.startswith("/api/v0/")):
-                return
-            endpoint = _safe_endpoint(url.path)
-            status = response.status
-            headers = _normalized_headers(response)
-            content_type = headers.get("content-type", "").split(";", 1)[0].strip().lower()
-
-            if not is_stale_turn:
-                if endpoint == _POW_PATH:
-                    self._turn["pow_seen"] = True
-                elif endpoint == _COMPLETION_PATH:
-                    self._turn["completion_seen"] = True
-                    self._turn["completion_http"] = status
-                    if content_type == "text/event-stream":
-                        self._turn["response_kind"] = "sse"
-                    elif content_type == "application/json" or content_type.endswith("+json"):
-                        self._turn["response_kind"] = "json"
-                    elif content_type:
-                        self._turn["response_kind"] = "other"
-
-            if self._rejection is not None:
-                return
-
-            # 1. Explicit gateway challenge headers (AWS WAF / Cloudflare)
-            waf_action = headers.get("x-amzn-waf-action", "")
-            cf_mitigated = headers.get("cf-mitigated", "")
-            if ((status == 405 and waf_action == "captcha")
-                    or (status == 202 and waf_action == "challenge")
-                    or (status in (403, 429) and cf_mitigated == "challenge")):
-                # Interactive login window lets the user solve CAPTCHA in place;
-                # automated checks/generation latch challenge immediately.
-                if not self._ignore_auth_errors:
-                    self._rejection = (status, None, None, "challenge")
-                if not is_stale_turn:
-                    self._turn["outcome"] = "verification_required"
-                log.warning("DeepSeek 触发网关安全验证：endpoint=%s http=%s", endpoint, status)
-                return
-
-            # 2. Explicit HTTP 429 rate limiting
-            if status == 429:
-                self._rejection = (status, 429, None, "rate_limited")
-                if not is_stale_turn:
-                    self._turn["outcome"] = "rate_limited"
-                log.warning("DeepSeek 触发频率限制：endpoint=%s http=429", endpoint)
-                return
-
-            # 3. Explicit HTTP 401 unauthorized (ignored only in interactive login window)
-            if status == 401:
-                if self._ignore_auth_errors:
-                    return
-                self._rejection = (status, None, None, "logged_out")
-                if not is_stale_turn:
-                    self._turn["outcome"] = "logged_out"
-                log.warning("DeepSeek 账号不可用：endpoint=%s http=401 code=None biz_code=None", endpoint)
-                return
-
-            # 4. Explicit HTTP 5xx on generation endpoints (check BEFORE SSE/JSON parsing!)
-            if (not is_stale_turn
-                    and endpoint in (_COMPLETION_PATH, _POW_PATH)
-                    and isinstance(status, int) and status >= 500):
-                self._turn["outcome"] = f"http_{status}"
-                if self._generation_failure is None:
-                    self._generation_failure = (
-                        "server_unavailable",
-                        status,
-                        None,
-                        None,
-                        f"DeepSeek 服务端暂时繁忙或不可用（HTTP {status}），已停止等待",
-                    )
-                    log.warning("DeepSeek 服务端异常：endpoint=%s http=%s", endpoint, status)
-                return
-
-            # 5. Never read SSE streams
-            if content_type == "text/event-stream":
-                return
-
-            # 6. Parse JSON payload when present (strictly keeping integer codes only)
-            code = biz_code = None
-            if content_type == "application/json" or content_type.endswith("+json"):
-                try:
-                    payload = response.json()
-                except Exception:
-                    payload = None
-                if isinstance(payload, dict):
-                    code = _as_int_code(payload.get("code"))
-                    data = payload.get("data")
-                    biz_code = _as_int_code(data.get("biz_code")) if isinstance(data, dict) else None
-                    if not is_stale_turn and endpoint in (_COMPLETION_PATH, _POW_PATH):
-                        self._turn["code"] = code
-                        self._turn["biz_code"] = biz_code
-
-            codes = {c for c in (code, biz_code) if c is not None}
-
-            if codes & _CHALLENGE_CODES:
-                if not self._ignore_auth_errors:
-                    self._rejection = (status, code, biz_code, "challenge")
-                if not is_stale_turn:
-                    self._turn["outcome"] = "verification_required"
-                log.warning(
-                    "DeepSeek 需要人机验证：endpoint=%s http=%s code=%s biz_code=%s",
-                    endpoint, status, code, biz_code)
-                return
-
-            if codes & _RATE_LIMIT_CODES:
-                self._rejection = (status, code, biz_code, "rate_limited")
-                if not is_stale_turn:
-                    self._turn["outcome"] = "rate_limited"
-                log.warning(
-                    "DeepSeek 触发访问频率限制：endpoint=%s http=%s code=%s biz_code=%s",
-                    endpoint, status, code, biz_code)
-                return
-
-            if codes & _RESTRICTED_CODES:
-                self._rejection = (status, code, biz_code, "restricted")
-                if not is_stale_turn:
-                    self._turn["outcome"] = "restricted"
-                log.warning(
-                    "DeepSeek 账号不可用：endpoint=%s http=%s code=%s biz_code=%s",
-                    endpoint, status, code, biz_code)
-                return
-
-            if endpoint == _COMPLETION_PATH and biz_code == 5:
-                self._rejection = (status, code, 50006, "restricted")
-                if not is_stale_turn:
-                    self._turn["outcome"] = "muted"
-                log.warning(
-                    "DeepSeek 账号处于禁言限制：endpoint=%s http=%s biz_code=5",
-                    endpoint, status)
-                return
-
-            if (codes & _AUTH_CODES) and not self._ignore_auth_errors:
-                self._rejection = (status, code, biz_code, "logged_out")
-                if not is_stale_turn:
-                    self._turn["outcome"] = "logged_out"
-                log.warning(
-                    "DeepSeek 账号不可用：endpoint=%s http=%s code=%s biz_code=%s",
-                    endpoint, status, code, biz_code)
-                return
-
-            if is_stale_turn:
-                return
-
-            # 7. Generation-scoped non-logout failures (fast-fail during active generation)
-            if codes & _POW_ERROR_CODES:
-                self._turn["outcome"] = "pow_failed"
-                if self._generation_failure is None:
-                    self._generation_failure = (
-                        "pow_failed",
-                        status,
-                        code,
-                        biz_code,
-                        f"DeepSeek 请求安全校验（PoW）未通过（状态码 {code or biz_code}），已停止等待",
-                    )
-                    log.warning(
-                        "DeepSeek PoW 校验失败：endpoint=%s http=%s code=%s biz_code=%s",
-                        endpoint, status, code, biz_code)
-                return
-
-            if endpoint == _COMPLETION_PATH and biz_code not in (None, 0, 22):
-                self._turn["outcome"] = f"completion_biz_{biz_code}"
-                if self._generation_failure is None:
-                    msg = _COMPLETION_BIZ_MESSAGES.get(
-                        biz_code,
-                        f"DeepSeek 生成请求被平台拒绝（biz_code={biz_code}），已停止等待",
-                    )
-                    self._generation_failure = ("completion_rejected", status, code, biz_code, msg)
-                    log.warning(
-                        "DeepSeek 生成请求被拒绝：endpoint=%s http=%s code=%s biz_code=%s",
-                        endpoint, status, code, biz_code)
-                return
-
-            if endpoint == _POW_PATH and biz_code not in (None, 0):
-                self._turn["outcome"] = f"pow_biz_{biz_code}"
-                if self._generation_failure is None:
-                    self._generation_failure = (
-                        "pow_failed",
-                        status,
-                        code,
-                        biz_code,
-                        f"DeepSeek 生成前校验未通过（biz_code={biz_code}），已停止等待",
-                    )
-                    log.warning(
-                        "DeepSeek PoW 接口返回异常：endpoint=%s http=%s biz_code=%s",
-                        endpoint, status, biz_code)
-                return
+            if response is not None and (endpoint := _endpoint(response.url)):
+                self._observe_response(response, endpoint, current)
         except Exception:
-            # A response disappearing during navigation is not evidence of logout.
             return
+
+    def _observe_response(self, response, endpoint, current):
+        status = response.status
+        headers = _normalized_headers(response)
+        kind = _response_kind(headers)
+        in_generation = current and endpoint in _GENERATING
+        if in_generation:
+            self._turn[f"{_GENERATING[endpoint]}_seen"] = True
+            if endpoint == _COMPLETION_PATH:
+                self._turn["completion_http"] = status
+                if kind:
+                    self._turn["response_kind"] = kind
+        if self._rejection is not None:
+            return
+
+        def reject(reason, code=None, biz_code=None, outcome=None):
+            # 风控信号对整个页面有效，但迟到的请求不能更改当前轮次的诊断。
+            if reason != "challenge" or not self._ignore_auth_errors:
+                self._rejection = (status, code, biz_code, reason)
+            if current:
+                self._turn["outcome"] = outcome or reason
+            log.warning("DeepSeek 账号状态 %s：endpoint=%s http=%s code=%s biz_code=%s",
+                        reason, endpoint, status, code, biz_code)
+
+        # 网关有时也通过 429 发出验证挑战。HTTP 层的明确证据优先于正文。
+        if _gateway_challenge(status, headers):
+            return reject("challenge", outcome="verification_required")
+        if status == 429:
+            return reject("rate_limited", 429)
+        if status == 401:
+            if not self._ignore_auth_errors:
+                reject("logged_out")
+            return
+        if in_generation and isinstance(status, int) and status >= 500:
+            return self._fail_generation(endpoint, f"http_{status}",
+                                         f"DeepSeek 服务端暂时繁忙或不可用（HTTP {status}），已停止等待")
+        if kind != "json":
+            return
+
+        payload = response.json()
+        if not isinstance(payload, dict):
+            return
+        code = _as_int_code(payload.get("code"))
+        data = payload.get("data")
+        biz_code = _as_int_code(data.get("biz_code")) if isinstance(data, dict) else None
+        if in_generation:
+            self._turn.update(code=code, biz_code=biz_code)
+        codes = {code, biz_code}
+        if codes & _CHALLENGE_CODES:
+            return reject("challenge", code, biz_code, "verification_required")
+        if codes & _RATE_LIMIT_CODES:
+            return reject("rate_limited", code, biz_code)
+        if codes & _RESTRICTED_CODES:
+            return reject("restricted", code, biz_code)
+        if endpoint == _COMPLETION_PATH and biz_code == 5:
+            return reject("restricted", code, 50006, "muted")
+        if codes & _AUTH_CODES and not self._ignore_auth_errors:
+            return reject("logged_out", code, biz_code)
+        if not current:
+            return
+
+        if codes & _POW_ERROR_CODES:
+            self._fail_generation(endpoint, "pow_failed",
+                                  f"DeepSeek 请求安全校验（PoW）未通过（状态码 {code or biz_code}），已停止等待")
+        elif endpoint == _COMPLETION_PATH and biz_code not in (None, 0, 22):
+            message = _COMPLETION_BIZ_MESSAGES.get(
+                biz_code, f"DeepSeek 生成请求被平台拒绝（biz_code={biz_code}），已停止等待")
+            self._fail_generation(endpoint, f"completion_biz_{biz_code}", message)
+        elif endpoint == _POW_PATH and biz_code not in (None, 0):
+            self._fail_generation(endpoint, f"pow_biz_{biz_code}",
+                                  f"DeepSeek 生成前校验未通过（biz_code={biz_code}），已停止等待")
+
+    def _record_rejection_once(self, kind):
+        if self._telemetry_logged:
+            return
+        self._telemetry_logged = True
+        try:
+            from core import route_metrics
+            record = (route_metrics.record_rate_limited if kind == "rate_limited"
+                      else route_metrics.record_login_required)
+            record(provider="DeepSeek")
+        except Exception:
+            pass
 
     def raise_if_rejected(self):
         if self._rejection is None:
             return
+        from web_drivers.account_status import remember_status
         status, code, biz_code, kind = self._rejection
         if kind == "challenge":
-            from web_drivers.account_status import remember_status
             detail = code or biz_code or status
             message = (
                 f"DeepSeek 网页端要求完成人机/安全验证（状态码 {detail}），"
@@ -359,23 +267,15 @@ class DeepSeekAuthObserver:
             remember_status("DeepSeek", "challenge", message)
             raise WebVerificationRequired(message)
         if kind == "rate_limited":
-            from web_drivers.account_status import remember_status
             detail = "HTTP 429" if status == 429 else f"状态码 {code or biz_code}"
             message = (
                 f"DeepSeek 网页端触发频率限制（{detail}），"
                 "已自动停止发送以保护账号，请稍后再试"
             )
             remember_status("DeepSeek", "rate_limited", message)
-            if not self._telemetry_logged:
-                self._telemetry_logged = True
-                try:
-                    from core import route_metrics
-                    route_metrics.record_rate_limited(provider="DeepSeek")
-                except Exception:  # noqa: BLE001
-                    pass
+            self._record_rejection_once(kind)
             raise WebRateLimited(message)
         if kind == "restricted":
-            from web_drivers.account_status import remember_status
             restricted_code = next((c for c in (code, biz_code)
                                     if c in _RESTRICTED_CODES), None)
             if restricted_code in _MUTED_CODES:
@@ -394,13 +294,7 @@ class DeepSeekAuthObserver:
         detail = f"HTTP {status}"
         if auth_code is not None:
             detail += f"，认证码 {auth_code}"
-        if not self._telemetry_logged:
-            self._telemetry_logged = True
-            try:
-                from core import route_metrics
-                route_metrics.record_login_required(provider="DeepSeek")
-            except Exception:  # noqa: BLE001
-                pass
+        self._record_rejection_once(kind)
         raise WebLoginRequired(
             "DeepSeek 网页登录已失效"
             f"（{detail}），"
@@ -410,5 +304,4 @@ class DeepSeekAuthObserver:
         """Raise immediately during active generation on terminal or non-logout failures."""
         self.raise_if_rejected()
         if self._generation_failure is not None:
-            _kind, _status, _code, _biz_code, message = self._generation_failure
-            raise WebModelUnavailable(message)
+            raise WebModelUnavailable(self._generation_failure)

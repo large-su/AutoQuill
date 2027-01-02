@@ -23,8 +23,17 @@
 """
 
 import copy
+import math
 import re
-from datetime import time as _time
+from datetime import datetime, time as _time
+
+STATUS_PLANNED = "planned"
+STATUS_RUNNING = "running"
+STATUS_DONE = "done"
+STATUS_FAILED = "failed"
+STATUS_SKIPPED = "skipped"
+STATUS_NEEDS_HUMAN = "needs_human"
+CONSUMED = (STATUS_DONE, STATUS_RUNNING)
 
 # ------------------------------------------------------------
 # 任务类型契约：新增任务只需在这里登记 + 在 executor 里实现
@@ -248,8 +257,7 @@ def _norm_task(task_type, raw):
         cap = max(0, int(cap))
     except (TypeError, ValueError, OverflowError):
         cap = meta["default_cap"]
-    if task_type == "prepare_relay":
-        cap = min(int(meta.get("max_cap", 3)), cap)
+    cap = min(cap, meta.get("max_cap", cap))
     params = copy.deepcopy(meta["params"])
     if isinstance(raw.get("params"), dict):
         params.update(raw["params"])
@@ -282,7 +290,8 @@ def _norm_task(task_type, raw):
         "daily_cap": 1 if meta.get("cap_fixed") else cap,
         "min_gap_minutes": gap,
         # None = 用计划全局值；任务类型自带默认时段时用它的（如打卡巡检在晚上）
-        "window": raw.get("window") or meta.get("default_window"),
+        "window": (raw.get("window") if isinstance(raw.get("window"), dict) else None)
+                  or copy.deepcopy(meta.get("default_window")),
         "params": params,
     }
     if meta.get("job_mode") == "fixed_daily":
@@ -322,9 +331,9 @@ def normalize_plan(raw):
                                  ("gap_jitter_ratio", 0.0, 1.0, 0.6)):
         try:
             val = float(raw.get(key, default))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             val = default
-        val = min(max(val, lo), hi)
+        val = default if math.isnan(val) else min(max(val, lo), hi)
         plan[key] = int(val) if key != "gap_jitter_ratio" else val
     catch_up = str(raw.get("catch_up", "same_day")).strip()
     plan["catch_up"] = catch_up if catch_up in ("none", "same_day", "next_window") \
@@ -353,3 +362,61 @@ def task_lane(task_type):
 def job_key(task_type, day, target="", seq=0):
     """幂等键：同一天 + 同类型 + 同目标 只执行一次（重启/重试都不重复）。"""
     return ":".join(["auto", str(day), task_type, str(target or "-"), str(seq)])
+
+
+def initial_plan():
+    """首次安装使用独立排班。已有计划缺失模式时仍走历史随机排班。"""
+    return normalize_plan({"schedule_mode": "independent"})
+
+
+def day_state(day, *, plan_hash="", counters=None, notes=None):
+    return {"date": day, "plan_hash": plan_hash, "schedule": [], "counters": dict(counters or {}),
+            "rescheduled": 0, "notes": list(notes or ())}
+
+
+def retry_allowed(job):
+    """正式重试、熔断探测使用同一许可。不得将演练或明确禁止重试的回执送回排班。"""
+    return isinstance(job, dict) and not (job.get("dry_run") or job.get("no_retry"))
+
+
+def consumed_jobs(schedule, task):
+    """已完成与正在执行的正式任务占用配额，演练不占。"""
+    return [j for j in schedule if j.get("type") == task
+            and j.get("status") in CONSUMED and not j.get("dry_run")]
+
+
+def job_time(job):
+    """同一作业用于间隔校核的时间以完成、开始、计划时间依次为准。"""
+    stamp = job.get("finished_at") or job.get("started_at") or job.get("planned_at")
+    try:
+        return datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return None
+
+
+def slot_keys(day, task, schedule, start, *, kind="slot"):
+    """按本次已消耗数量接续编号，重排时跳过所有保留的旧键。"""
+    occupied = {job.get("key") for job in schedule}
+    seq = start
+    while True:
+        key = job_key(task, day, kind, seq)
+        if key not in occupied:
+            yield key
+        seq += 1
+
+
+def scheduled_job(task, key, when, params, *, note="", units=1, paired_key=None):
+    """所有排班模式写入相同作业结构。无可用时刻的占位项不会消耗配额。"""
+    job = {"key": key, "type": task, "params": dict(params or {}), "note": note,
+           "planned_at": when.replace(microsecond=0).isoformat() if when else "",
+           "status": STATUS_PLANNED if when else STATUS_SKIPPED,
+           "units": units if when else 0}
+    if paired_key:
+        job["paired_write_key"] = paired_key
+    return job
+
+
+def job_result(status, message, *, units=0, artifacts=None, **details):
+    """执行器和调度器的统一回执。零产出也可能是已完成的检查任务。"""
+    return {"ok": status == STATUS_DONE, "units": units, "status": status,
+            "message": message, "artifacts": artifacts or [], **details}

@@ -101,7 +101,12 @@ def route_scope(mode=None, *, event: str | None = None, record: bool = True):
         except Exception:  # noqa: BLE001
             pass
     try:
-        yield route
+        if route == "api" and frozen is None:
+            from config import api_session
+            with api_session():
+                yield route
+        else:
+            yield route
     finally:
         if ev_token is not None:
             _ACTIVE_EVENT.reset(ev_token)

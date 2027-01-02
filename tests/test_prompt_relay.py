@@ -10,7 +10,8 @@ from unittest.mock import Mock, patch
 from applications.zhihu_story.browser_write import DraftConflict, WriteActionsMixin
 from applications.zhihu_story.browser_utils import story_markdown_to_html
 from config import story as settings
-from core import evolution, paths, prompt_relay as relay, story_studio, topic_ledger
+from core import evolution, paths, story_studio, topic_ledger
+from workflows import prompt_relay as relay
 from workflows.zhihu import ZhihuWorkflow
 
 
@@ -116,7 +117,7 @@ class PromptRelayTests(unittest.TestCase):
         self.assertEqual(relay.get_relay_task("49")["status"], "prepared")
         relay._save_update(task_id, status="saving")
         self.assertEqual(relay.get_relay_task(task_id)["status"], "needs_review")
-        with patch.object(relay.os, "replace", side_effect=OSError("disk")):
+        with patch("core.atomic_file.os.replace", side_effect=OSError("disk")):
             with self.assertRaises(OSError):
                 relay.discard_relay_task(task_id)
         self.assertFalse(relay._path().with_suffix(".json.tmp").exists())
@@ -322,8 +323,10 @@ class PromptRelayTests(unittest.TestCase):
         topic_ledger.record(URL, meta=dict(meta, session_id="two"))
         topic_ledger.record(URL, meta=dict(meta, source="manual"))
         self.assertEqual(len(list(topic_ledger._iter_recent_records())), 4)
-        with patch("builtins.open", side_effect=OSError("磁盘已满")), self.assertRaises(OSError):
+        with patch.object(Path, "open", side_effect=PermissionError("读取失败")), self.assertRaises(OSError):
             topic_ledger.record(URL, meta=meta)
+        with patch.object(topic_ledger, "append_row", side_effect=OSError("磁盘已满")), self.assertRaises(OSError):
+            topic_ledger.record(URL, meta=dict(meta, session_id="disk-full"))
 
     def test_clean_story_saves_without_force_and_repairs_interrupted_generation(self):
         task_id = self.prepare()

@@ -14,7 +14,7 @@ import json
 import logging
 import os
 import sys
-import tempfile
+from core.atomic_file import atomic_write_json
 
 from core import paths
 
@@ -92,10 +92,7 @@ def save(patch):
     target = path()
     try:
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(target), suffix=".tmp")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, target)
+        atomic_write_json(target, cfg)
     except Exception as exc:      # noqa: BLE001
         log.warning("启动器设置保存失败：%s", exc)
     return cfg

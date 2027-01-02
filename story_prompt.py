@@ -378,134 +378,20 @@ def render_reference_opening_instruction(info):
     return text + '\n'
 
 
-def build_story_prompt(question_title, reference_answer=None, recipe=None,
-                       meta_knowledge=None, author_profile=None,
-                       feedback=None, opening_style=None, opening_auto=True,
-                       previous_story=None):
-    """
-    根据 STORY_MATERIAL_MODE 构建故事生成 prompt。
+def _meta_section(meta_knowledge, recipe):
+    content, _ = _resolve_meta_content(meta_knowledge, recipe)
+    if not content:
+        return ""
+    try:
+        from applications.zhihu_story.prompts import META_STORY_INJECT_SECTION
+        return META_STORY_INJECT_SECTION.format(meta_knowledge=content)
+    except ImportError:
+        return "\n\n## 创作心法（来自跨篇作品的积累）\n\n" + content + "\n"
 
-    四种模式：
-      - "sample"               参考文章有界采样（默认）：开头/中部/末段，零 LLM 提炼
-      - "recipe"               配方驱动（从当前文章提炼配方，不附参考原文）
-      - "reference"            参考文章模式（整篇注入，旧逻辑）
-      - "recipe_and_reference" 配方 + 参考文章结合
 
-    参数：
-        question_title:    问题标题
-        reference_answer:  参考回答文本
-        recipe:            配方 dict（包含 hook/conflict/... 字段）
-        meta_knowledge:    跨任务积累的元知识文本（可选）。
-                          若 STORY_RECIPE_PROMPT 内含 {meta_knowledge} 占位符，
-                          会直接填入；否则作为一个独立的"心法节"追加到 prompt 末尾。
-        author_profile:    作者技能签名 dict（author_profiler.load_author_profile
-                          的返回）。非 None 时把风格签名渲染为独立节追加到 prompt
-                          末尾（generate_story 的 author= 参数会自动加载）。
-        feedback:          重试修正反馈（可选）。str 或 str 列表，是上一版故事的
-                          失败原因；非空时在 prompt 末尾渲染成「必须修正」段，
-                          供模型针对性重写。
-        opening_style:     指定本篇的开篇起手式（OPENING_STYLES 里的一项）；
-                          默认 None = 按轮换自动取下一个（防篇篇「我」字起手）。
-        opening_auto:      False 时两种自动选择都不注入（单测/特殊场景用）。
-
-    返回：(user_message, mode_str)
-    """
-    if previous_story is not None:
-        return build_revision_prompt(question_title, previous_story, feedback)
-
-    from applications.zhihu_story.prompts import (
-        READER_CONTRACT_STORY_RECIPE_PROMPT,
-        READER_CONTRACT_STORY_SYSTEM_PROMPT,
-        STORY_RECIPE_PROMPT,
-        STORY_SYSTEM_PROMPT,
-    )
-    from config.story import (READER_CONTRACT_ENABLE, STORY_MATERIAL_MODE,
-                              REFERENCE_NARRATIVE_SAMPLE_ENABLE)
-
-    system_template = (READER_CONTRACT_STORY_SYSTEM_PROMPT
-                       if READER_CONTRACT_ENABLE else STORY_SYSTEM_PROMPT)
-    recipe_template = (READER_CONTRACT_STORY_RECIPE_PROMPT
-                       if READER_CONTRACT_ENABLE else STORY_RECIPE_PROMPT)
-    from core.story_length import fit_template, budget_instruction
-    system_template = fit_template(system_template, question_title)
-    recipe_template = fit_template(recipe_template, question_title)
-
-    # 预先格式化 meta 节（占位符注入 + 追加节 两种路径共用）
-    _meta_text_for_placeholder = ""  # 填进 {meta_knowledge} 占位符的完整文本
-    _meta_section_for_append = ""    # 用作追加节的完整文本
-
-    # 分层检索（有 recipe 时取最相关小节，否则全量）
-    _meta_content, _meta_retrieved = _resolve_meta_content(
-        meta_knowledge, recipe
-    )
-    _has_meta = bool(_meta_content)
-
-    if _has_meta:
-        try:
-            from applications.zhihu_story.prompts import META_STORY_INJECT_SECTION
-            # 渲染好的完整心法节，含前导标题
-            rendered_section = META_STORY_INJECT_SECTION.format(
-                meta_knowledge=_meta_content
-            )
-            _meta_text_for_placeholder = rendered_section
-            _meta_section_for_append = rendered_section
-        except ImportError:
-            # 兜底：META_STORY_INJECT_SECTION 未配置时，退回到裸文本
-            _meta_text_for_placeholder = (
-                "\n\n## 创作心法（来自跨篇作品的积累）\n\n"
-                + str(_meta_content).strip() + "\n"
-            )
-            _meta_section_for_append = _meta_text_for_placeholder
-
-    def _format_recipe(template, recipe, reference_section=""):
-        """
-        格式化 recipe 到 prompt。
-
-        reference_section：
-          - "recipe" 模式 → ""
-          - "recipe_and_reference" 模式 → 参考文章指引块
-        """
-        return template.format(
-            hook=recipe.get("hook", "自由发挥"),
-            conflict=recipe.get("conflict", "自由发挥"),
-            pacing=recipe.get("pacing", "自由发挥"),
-            style=recipe.get("style", "自由发挥"),
-            character=recipe.get("character", "自由发挥"),
-            perspective=recipe.get("perspective", "不限"),
-            tone=recipe.get("tone", "不限"),
-            meta_knowledge=_meta_text_for_placeholder,
-            reference_section=reference_section,
-        )
-
-    def _maybe_append_meta(prompt_body, template_source):
-        """
-        若 meta 存在且 template 中没有 {meta_knowledge} 占位符
-        （说明 meta 没有被 _format_recipe 注入），则追加心法节到 prompt 末尾。
-
-        返回：(最终 prompt, 是否实际注入了 meta)
-        """
-        if not _has_meta:
-            return prompt_body, False
-        # 检查原 template 是否含占位符
-        if "{meta_knowledge}" in template_source:
-            # 已在 _format_recipe 中填入，不再追加
-            return prompt_body, True
-        # 没占位符 → 追加
-        return prompt_body + _meta_section_for_append, True
-
-    # === 模式1：纯配方 ===
-    if STORY_MATERIAL_MODE == "recipe" and recipe:
-        recipe_prompt = _format_recipe(recipe_template, recipe,
-                                       reference_section="")
-        recipe_prompt, injected = _maybe_append_meta(
-            recipe_prompt, recipe_template
-        )
-        user_message = f"{recipe_prompt}\n\n请为以下知乎问题创作一个全新的故事：\n\n{question_title}"
-        meta_tag = " +心法" if injected else ""
-        mode_str = f"配方模式{meta_tag} [{recipe.get('genre', '?')}] {recipe.get('perspective', '?')} hook={recipe.get('hook', '?')[:15]}"
-
-    # === 模式2：配方 + 参考文章 ===
-    elif STORY_MATERIAL_MODE == "recipe_and_reference" and recipe:
+def _recipe_material(question_title, reference_answer, recipe, template, meta, with_reference):
+    ref_section = ""
+    if with_reference:
         ref_section = (
             "\n## 参考文章\n\n"
             "以下\"高赞文章\"重点学习其\"开头引入\"的手法与风格（第一句如何抛钩子、"
@@ -513,12 +399,17 @@ def build_story_prompt(question_title, reference_answer=None, recipe=None,
             "注意：必须是全新构思的故事，情节设定必须完全避开参考文章！"
             "绝不允许搬运任何情节或角色！\n"
         )
-        recipe_prompt = _format_recipe(recipe_template, recipe,
-                                       reference_section=ref_section)
-        recipe_prompt, injected = _maybe_append_meta(
-            recipe_prompt, recipe_template
-        )
-        user_message = f"""{recipe_prompt}
+    body = template.format(
+        **{field: recipe.get(field, "自由发挥") for field in ("hook", "conflict", "pacing", "style", "character")},
+        perspective=recipe.get("perspective", "不限"), tone=recipe.get("tone", "不限"),
+        meta_knowledge=meta, reference_section=ref_section)
+    if "{meta_knowledge}" not in template:
+        body += meta
+    tag = " +心法" if meta else ""
+    info = f"{tag} [{recipe.get('genre', '?')}] {recipe.get('perspective', '?')} hook={recipe.get('hook', '?')[:15]}"
+    if not with_reference:
+        return f"{body}\n\n请为以下知乎问题创作一个全新的故事：\n\n{question_title}", "配方模式" + info
+    prompt = f"""{body}
 
 以下是"全新文章主题"（知乎问题）：
 {question_title}
@@ -527,65 +418,49 @@ def build_story_prompt(question_title, reference_answer=None, recipe=None,
 {reference_answer or '（无参考文章）'}
 
 请根据以上创作指引和风格参考，创作一个全新的故事。"""
-        meta_tag = " +心法" if injected else ""
-        mode_str = (f"配方+参考{meta_tag} [{recipe.get('genre', '?')}] {recipe.get('perspective', '?')} "
-                    f"hook={recipe.get('hook', '?')[:15]}（参考{len(reference_answer or '')}字）")
+    return prompt, f"配方+参考{info}（参考{len(reference_answer or '')}字）"
 
-    # === 模式3：参考文章采样（总预算 3000 字符，零 LLM 提炼） ===
-    elif STORY_MATERIAL_MODE == "sample":
-        from core.story_text import sample_reference_sections
-        from core.reference_sample import sample_reference_narrative
-        sampler = (sample_reference_narrative if REFERENCE_NARRATIVE_SAMPLE_ENABLE
-                   else sample_reference_sections)
-        sample = sampler(reference_answer) if reference_answer else ""
-        reference_heading = ('参考文章（高赞回答开头——重点学习其"开头引入"的手法：第一句如何抛钩子、用什么视角/语气引入人物与事件；其余仅供感受语感与节奏，严禁借鉴情节）')
-        if REFERENCE_NARRATIVE_SAMPLE_ENABLE:
-            reference_heading = (
-                '参考文章（仅学习表达手法，严禁借鉴情节）\n\n'
-                '长参考按开头、中部、原文末段摘录，省略处不连续；短参考完整保留。'
-                '学习开场怎样建立关注、场内怎样用动作和对话推进、末段怎样处理语气与余味。'
-                '原文可能未完，末段不等于完整结局；不得推测省略情节、续写参考或照搬人物、事件与结构顺序。'
-                '标记仅说明摘录位置，不写入新故事；新故事按题意独立构思并兑现主线。')
-        system_body = system_template
-        injected = False
-        if _has_meta:
-            system_body = system_body + _meta_section_for_append
-            injected = True
-        meta_tag = " +心法" if injected else ""
-        if sample:
-            user_message = f"""{system_body}
 
-## 全新文章主题（知乎问题）
+def _sample_material(question_title, reference_answer, system_body, meta_tag):
+    from config.story import REFERENCE_NARRATIVE_SAMPLE_ENABLE
+    from core.story_text import sample_reference_sections
+    from core.reference_sample import sample_reference_narrative
+    sampler = (sample_reference_narrative if REFERENCE_NARRATIVE_SAMPLE_ENABLE
+               else sample_reference_sections)
+    sample = sampler(reference_answer) if reference_answer else ""
+    reference_heading = ('参考文章（高赞回答开头——重点学习其"开头引入"的手法：第一句如何抛钩子、用什么视角/语气引入人物与事件；其余仅供感受语感与节奏，严禁借鉴情节）')
+    if REFERENCE_NARRATIVE_SAMPLE_ENABLE:
+        reference_heading = (
+            '参考文章（仅学习表达手法，严禁借鉴情节）\n\n'
+            '长参考按开头、中部、原文末段摘录，省略处不连续；短参考完整保留。'
+            '学习开场怎样建立关注、场内怎样用动作和对话推进、末段怎样处理语气与余味。'
+            '原文可能未完，末段不等于完整结局；不得推测省略情节、续写参考或照搬人物、事件与结构顺序。'
+            '标记仅说明摘录位置，不写入新故事；新故事按题意独立构思并兑现主线。')
+    prompt = f"{system_body}\n\n## 全新文章主题（知乎问题）\n\n{question_title}"
+    if sample:
+        prompt += f"\n\n## {reference_heading}\n\n{sample}"
+    note = f"参考{len(sample)}字" if sample else "无参考文章"
+    return prompt + "\n\n请根据以上要求，创作一个全新的故事。", f"采样模式{meta_tag}（{note}）"
 
-{question_title}
 
-## {reference_heading}
+def _material_prompt(question_title, reference_answer, recipe, meta_knowledge):
+    from applications.zhihu_story import prompts
+    from config.story import READER_CONTRACT_ENABLE, STORY_MATERIAL_MODE
+    from core.story_length import fit_template
 
-{sample}
-
-请根据以上要求，创作一个全新的故事。"""
-            mode_str = f"采样模式{meta_tag}（参考{len(sample)}字）"
-        else:
-            # 无参考文章：仅基础要求 + 主题
-            user_message = f"""{system_body}
-
-## 全新文章主题（知乎问题）
-
-{question_title}
-
-请根据以上要求，创作一个全新的故事。"""
-            mode_str = f"采样模式{meta_tag}（无参考文章）"
-
-    # === 模式4：纯参考文章（旧逻辑 / 兜底） ===
-    else:
-        # 参考文章模式：STORY_SYSTEM_PROMPT 里没有 recipe 占位符，
-        # 直接追加心法节即可
-        system_body = system_template
-        injected = False
-        if _has_meta:
-            system_body = system_body + _meta_section_for_append
-            injected = True
-        user_message = f"""{system_body}
+    meta = _meta_section(meta_knowledge, recipe)
+    if recipe and STORY_MATERIAL_MODE in ("recipe", "recipe_and_reference"):
+        template = (prompts.READER_CONTRACT_STORY_RECIPE_PROMPT if READER_CONTRACT_ENABLE
+                    else prompts.STORY_RECIPE_PROMPT)
+        return _recipe_material(question_title, reference_answer, recipe, fit_template(template, question_title),
+                                meta, with_reference=STORY_MATERIAL_MODE == "recipe_and_reference")
+    template = (prompts.READER_CONTRACT_STORY_SYSTEM_PROMPT if READER_CONTRACT_ENABLE
+                else prompts.STORY_SYSTEM_PROMPT)
+    body = fit_template(template, question_title) + meta
+    tag = " +心法" if meta else ""
+    if STORY_MATERIAL_MODE == "sample":
+        return _sample_material(question_title, reference_answer, body, tag)
+    prompt = f"""{body}
 
 以下是"全新文章主题"（知乎问题）：
 {question_title}
@@ -594,65 +469,55 @@ def build_story_prompt(question_title, reference_answer=None, recipe=None,
 {reference_answer}
 
 请根据以上内容，按照要求，开始创作全新的故事。"""
-        meta_tag = " +心法" if injected else ""
-        mode_str = f"参考文章模式{meta_tag}（{len(reference_answer or '')} 字符）"
+    return prompt, f"参考文章模式{tag}（{len(reference_answer or '')} 字符）"
 
-    # === 风格签名注入（二选一：通用模板 或 具体作者签名，不再叠加） ===
-    # 选中具体作者时只注入该作者签名，避免「通用模板 + 作者」两套规则
-    # 混合（通用是跨作者模板、偏普通；叠加会让写出来的东西都一个味）。
-    author_tag = ""
-    if author_profile:
-        try:
-            from applications.zhihu_story.author_profiler import (
-                render_style_section, render_general_section,
-                load_general_profile)
-            # 判断是否为「通用」模板：通用 profile 的 author 键为 "通用"
-            # （内置文件即如此）；否则视为具体作者签名。
-            is_general = author_profile.get("author") in (None, "", "通用")
-            if is_general:
-                # 只注入通用模板（用户选"通用"或未置空时）
-                general = author_profile if author_profile.get("signature") \
-                    else load_general_profile()
-                general_section = render_general_section(general)
-                if general_section:
-                    user_message += general_section
-                    author_tag = " +通用风格"
-            else:
-                # 只注入选中作者的签名，不再叠加通用模板
-                user_message += render_style_section(author_profile)
-                author_tag = f" +作者:{author_profile.get('author', '?')}"
-        except Exception as e:
-            log.warning(f"  [作者风格注入] 渲染失败，跳过：{e}")
-    mode_str = mode_str + author_tag
 
-    # === 开篇起手式多样化（公共：经典/常规链路生效；纯净模式刻意不注入） ===
-    # 真实产物统计（2026-09-19）：经典模式最近 22 篇里 20 篇以「我」字开头，
-    # 最近 20 篇 100% 同构（我+强动作/物件/数字）。守则叠加把开头挤成了唯一解，
-    # 这里按篇轮换指定起手式——各篇生成互相看不见，只能靠外部轮换保证不重样。
+def _author_section(profile):
+    if not profile:
+        return "", ""
     try:
-        from config.story import OPENING_MIRROR_REFERENCE, OPENING_VARIETY
-    except Exception:      # 配置缺失时按开启处理（防回归成同构）
-        OPENING_MIRROR_REFERENCE, OPENING_VARIETY = True, True
-    _opening_block = ""
-    _opening_tag = ""
-    if opening_style:                       # 显式指定（测试/特殊场景）最优先
-        _opening_block = render_opening_instruction(opening_style)
-        _opening_tag = opening_style[0]
-    else:
-        _ref_opening = (analyze_reference_opening(reference_answer)
-                        if (OPENING_MIRROR_REFERENCE and opening_auto)
-                        else None)
-        if _ref_opening:
-            # ① 用户口径：模仿本题最受认可那篇参考文章的起手方式（学手法不抄句子）
-            _opening_block = render_reference_opening_instruction(_ref_opening)
-            _opening_tag = "参考起手:" + _ref_opening["label"]
-        elif OPENING_VARIETY and opening_auto:
-            # ② 没有参考文章时才用轮换表兜底（不再是固定循环指定）
-            _style = next_opening_style()
-            _opening_block = render_opening_instruction(_style)
-            _opening_tag = _style[0]
+        from applications.zhihu_story.author_profiler import (
+            load_general_profile, render_general_section, render_style_section)
+        author = profile.get("author")
+        if author not in (None, "", "通用"):
+            return render_style_section(profile), f" +作者:{author}"
+        section = render_general_section(profile if profile.get("signature") else load_general_profile())
+        if section:
+            return section, " +通用风格"
+    except Exception as exc:
+        log.warning("作者风格注入失败，跳过：%s", exc)
+    return "", ""
 
-    # === 题目优先、命名与行文建议、排版（经典各素材模式共享） ===
+
+def _opening_section(reference, style, auto):
+    from config.story import OPENING_MIRROR_REFERENCE, OPENING_VARIETY
+    if style:
+        return render_opening_instruction(style), style[0]
+    if auto and OPENING_MIRROR_REFERENCE:
+        info = analyze_reference_opening(reference)
+        if info:
+            return render_reference_opening_instruction(info), "参考起手:" + info["label"]
+    if auto and OPENING_VARIETY:
+        style = next_opening_style()
+        return render_opening_instruction(style), style[0]
+    return "", ""
+
+
+def build_story_prompt(question_title, reference_answer=None, recipe=None,
+                       meta_knowledge=None, author_profile=None,
+                       feedback=None, opening_style=None, opening_auto=True,
+                       previous_story=None):
+    """传统写作入口。修稿只传前稿和反馈，初稿按原顺序拼接素材、文风、开篇和格式要求。"""
+    from config.story import READER_CONTRACT_ENABLE
+    from core.story_length import budget_instruction, fit_template
+
+    if previous_story is not None:
+        return build_revision_prompt(question_title, previous_story, feedback)
+    user_message, mode_str = _material_prompt(question_title, reference_answer, recipe, meta_knowledge)
+    section, tag = _author_section(author_profile)
+    user_message += section
+    mode_str += tag
+    _opening_block, _opening_tag = _opening_section(reference_answer, opening_style, opening_auto)
     if not READER_CONTRACT_ENABLE:
         user_message += QUESTION_FIRST_RULE
     # 经典模式 already contains the contract by replacing its conflicting
@@ -688,7 +553,6 @@ def build_story_prompt(question_title, reference_answer=None, recipe=None,
                              + '\n按本题要求重新构思，直接输出完整正文。')
         else:
             user_message += _render_retry_feedback(feedback)
-
     return user_message, mode_str
 
 # ============================================================

@@ -399,23 +399,49 @@ class TestCleanExtract(unittest.TestCase):
 
 class TestCleanRunContract(unittest.TestCase):
     def test_run_clean_exists_and_guards_publish(self):
+        from unittest import mock
         from workflows.base import WorkflowBase
-        src = inspect.getsource(WorkflowBase.run_clean)
-        self.assertIn("select_topic_clean", src)
-        self.assertIn("extract_content_clean", src)
-        self.assertIn("generate_clean_with_retry", src)
-        self.assertIn("audit", src)
-        # 审核不通过 → 不发布
-        publish_call = src.index("self.publish(")
-        audit_check = src.index('not audit.get("passed")')
-        self.assertLess(audit_check, publish_call)
+        for audit in (None, {"passed": False, "verdict": "洗稿"}, {"passed": True}):
+            with self.subTest(audit=audit):
+                wf = WorkflowBase()
+                wf.select_topic_clean = mock.Mock(return_value="初始链接")
+                material = ("题", "高赞回答", {}, "最终链接")
+                wf.extract_content_clean = mock.Mock(return_value=material)
+                wf.maybe_checkin_interact = mock.Mock()
+                wf.generate_clean_with_retry = mock.Mock(return_value=("本地稿", audit))
+                wf.save_story_file = mock.Mock(return_value="稿件.md")
+                wf.publish = mock.Mock(return_value=True)
+                wf._record_feedback = mock.Mock()
+                extracted, on_story = mock.Mock(), mock.Mock()
+                accepted = bool(audit and audit["passed"])
+                self.assertIs(wf.run_clean(extracted, on_story), accepted)
+                wf.select_topic_clean.assert_called_once_with()
+                wf.extract_content_clean.assert_called_once_with(initial_url="初始链接")
+                extracted.assert_called_once_with(*material)
+                wf.generate_clean_with_retry.assert_called_once_with("题", "高赞回答")
+                on_story.assert_called_once_with("本地稿", "稿件.md", audit)
+                if accepted:
+                    wf.publish.assert_called_once_with("本地稿", "题", "最终链接", "稿件.md")
+                    wf._record_feedback.assert_called_once()
+                else:
+                    wf.publish.assert_not_called()
+                    wf._record_feedback.assert_not_called()
 
     def test_clean_generation_in_mixin(self):
+        from unittest import mock
+        from config import story
         from workflows.workflow_generation import GenerationMixin
-        src = inspect.getsource(GenerationMixin.generate_clean_with_retry)
-        self.assertIn("audit_originality", src)
-        self.assertIn("CLEAN_MAX_GEN_ATTEMPTS", src)
-
+        wf = GenerationMixin()
+        wf.generate_clean_story = mock.Mock(return_value="手里那只碗落在地上。")
+        rejected = {"passed": False, "verdict": "洗稿", "reasons": ["重合"]}
+        with mock.patch.object(story, "CLEAN_AUDIT_ENABLE", True), \
+                mock.patch.object(story, "CLEAN_MAX_GEN_ATTEMPTS", 3), \
+                mock.patch("core.originality.audit_originality", return_value=rejected) as audit:
+            text, result = wf.generate_clean_with_retry("题", "范文")
+        self.assertEqual(result, rejected)
+        self.assertEqual(wf.generate_clean_story.call_count, 3)
+        self.assertEqual(audit.call_args_list, [mock.call("题", text, "范文")] * 3)
+        self.assertIn("连续两版", wf.generate_clean_story.call_args.kwargs["feedback"])
 
 
 class TestStaleProcessCleanup(unittest.TestCase):
@@ -534,7 +560,7 @@ class TestCleanMultiRound(unittest.TestCase):
                 run_round = getattr(workflow, f"run_{mode}")
                 run_round.return_value = True
                 with patch("workflows.zhihu.ZhihuWorkflow", return_value=workflow), \
-                        patch("webui.run_manager.time.sleep") as wait:
+                        patch("workflows.runner.time.sleep") as wait:
                     self.assertTrue(TaskRunner()._dispatch(_RunSpec(mode=mode, rounds=3)))
                 self.assertEqual(run_round.call_count, 3)
                 self.assertEqual(wait.call_count, 2)

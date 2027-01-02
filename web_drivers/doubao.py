@@ -36,8 +36,10 @@ import logging
 import re
 import time
 
-from web_drivers.base import MARKDOWN_REBUILD_JS, WebLLMDriver
-from web_drivers.browser_pool import WebLoginRequired, WebLoginCheckError, WorkflowCancelled
+from web_drivers.account_status import account_entrypoints, require_ready
+from web_drivers.base import MARKDOWN_REBUILD_JS
+from web_drivers.session_ui import SidebarChatDriver
+from web_drivers.browser_pool import WebInteractionError, WorkflowCancelled
 
 log = logging.getLogger(__name__)
 
@@ -67,9 +69,6 @@ _NEW_CHAT_SELECTORS = (
     "button[class*='new-chat']",
     "[title*='新对话']",
 )
-
-# 稳定判定后的重读验证窗口（毫秒）：LLM 流式输出可能中途停顿
-_READBACK_MS = 3000
 
 # ---- 卡片式交付检测（2026-09-08 真实会话 DOM 实测）----
 # 豆包对长写作请求会走「写作/文档/工作任务交付」：正文进独立交付界面，
@@ -219,13 +218,14 @@ _INLINE_ASK_PROMPT = (
 )
 
 
-class DoubaoDriver(WebLLMDriver):
-    provider_name = "Doubao"
-    """豆包网页版（www.doubao.com/chat/）DOM 驱动。
+class DoubaoDriver(SidebarChatDriver):
+    """豆包网页版。未配置模型时保留网站当前选择。"""
 
-    与 DeepSeek 同构生命周期；setup() 负责把模型选择到「豆包快速」。
-    selectors 目前是候选值，务必先跑 --probe 实测后校准。
-    """
+    provider_name = "Doubao"
+    display_name = "豆包"
+    input_selectors = _INPUT_SELECTORS
+    _NEW_CHAT_SELECTORS = _NEW_CHAT_SELECTORS
+    new_chat_candidates = "button,div,a,[role=button],[role=tab],[role=menuitem]"
 
     def __init__(self, config):
         super().__init__(config)
@@ -237,57 +237,17 @@ class DoubaoDriver(WebLLMDriver):
         if self._page is None:
             return
         from web_drivers.account_status import inspect_account
-        from web_drivers.browser_pool import WebAccountRestricted, WebLoginRequired, WebLoginCheckError
         state = inspect_account("Doubao", self._page.context, self._page)
-        if state["status"] == "restricted":
-            raise WebAccountRestricted(state["message"])
-        if state["status"] == "logged_out":
-            raise WebLoginRequired("豆包网页登录已失效，请在设置中登录豆包后继续")
-        if state["status"] == "challenge":
-            raise WebLoginCheckError(state["message"])
+        if state["status"] != "busy":
+            require_ready(None, state, allow_loading=True,
+                          logout_message="豆包网页登录已失效，请在设置中登录豆包后继续")
 
     def new_chat(self):
-        """重置为全新对话：导航 + 显式点「新对话」+ 等待输入框。"""
-        self._prepare_new_session()
-        self.open_session()
-        if self._click_new_chat_button():
-            log.info("web_drivers[doubao]: 已点击「新对话」")
-            self._page_instance().wait_for_timeout(1200)
-        for _ in range(12):
-            if self._probe_selectors(_INPUT_SELECTORS, attr="tagName")[0]:
-                if self._detect_session_id():
-                    raise RuntimeError("豆包未进入空白新对话，停止发送以保护已有历史")
-                return self
-            self._page_instance().wait_for_timeout(500)
-        log.warning("web_drivers[doubao]: new_chat 后未等到输入框渲染，"
-                    "交给 input 兜底")
-        return self
+        return self._open_blank_chat(1200, 12)
 
     def _click_new_chat_button(self):
-        """尽力点「新对话」：选区器 → 文本匹配 → 快捷键 Ctrl+Shift+K。"""
-        js = (
-            "async function() {"
-            "  const sels = arguments[0];"
-            "  for (const s of sels) {"
-            "    const el = document.querySelector(s);"
-            "    if (el && el.offsetParent !== null) { el.click(); return true; }"
-            "  }"
-            "  const all = Array.from(document.querySelectorAll("
-            "      'button,div,a,[role=button],[role=tab],[role=menuitem]'));"
-            "  const leaf = all.find(el =>"
-            "      /新对话|新建聊天|New Chat/.test(el.textContent || '') &&"
-            "      !Array.from(el.children).some(c =>"
-            "          /新对话|新建聊天|New Chat/.test(c.textContent || '')) &&"
-            "      el.offsetParent !== null);"
-            "  if (leaf) { leaf.click(); return true; }"
-            "  return false;"
-            "}"
-        )
-        try:
-            if self._safe_evaluate(js, list(_NEW_CHAT_SELECTORS)):
-                return True
-        except Exception:
-            pass
+        if super()._click_new_chat_button():
+            return True
         # 实测页面「新对话 ⏎ Ctrl Shift K」：快捷键兜底
         try:
             self._page_instance().keyboard.press("Control+Shift+K")
@@ -301,83 +261,10 @@ class DoubaoDriver(WebLLMDriver):
         self.apply_preferences()
         return self
 
-    def _model_selected(self, label):
-        """读当前模型选中状态：True=已选中 / False=未选中 / None=未探测。"""
-        js = (
-            "async function() {"
-            "  const all = Array.from(document.querySelectorAll("
-            "      'div,button,span,li,[role=tab],[role=radio]'));"
-            "  const leaf = all.find(el =>"
-            "      (el.textContent || '').includes(arguments[0]) &&"
-            "      !Array.from(el.children).some(c =>"
-            "          (c.textContent || '').includes(arguments[0])) &&"
-            "      el.offsetParent !== null);"
-            "  if (!leaf) return null;"
-            "  let p = leaf;"
-            "  while (p) {"
-            "    const cls = p.className ? String(p.className) : '';"
-            "    if (cls.includes('selected') || cls.includes('active')"
-            "        || (p.getAttribute && (p.getAttribute('aria-selected') === 'true'"
-            "        || p.getAttribute('aria-checked') === 'true'))) {"
-            "      return true;"
-            "    }"
-            "    p = p.parentElement;"
-            "  }"
-            "  return false;"
-            "}"
-        )
-        try:
-            r = self._safe_evaluate(js, label)
-            return bool(r) if r is not None else None
-        except Exception:
-            return None
-
-    def _click_text(self, label):
-        """点击页面中包含指定文本的最像控件的元素（豆包 selectors 校准用）。"""
-        js = (
-            "async function() {"
-            "  const all = Array.from(document.querySelectorAll("
-            "      'div,button,span,li,label,a,[role=tab],[role=button]'));"
-            "  const leaf = all.find(el =>"
-            "      (el.textContent || '').includes(arguments[0]) &&"
-            "      !Array.from(el.children).some(c =>"
-            "          (c.textContent || '').includes(arguments[0])) &&"
-            "      el.offsetParent !== null);"
-            "  if (!leaf) return false;"
-            "  let target = leaf;"
-            "  let p = leaf.parentElement;"
-            "  while (p) {"
-            "    const t = p.tagName.toLowerCase();"
-            "    if (t === 'button' || p.getAttribute('role') === 'tab'"
-            "        || p.getAttribute('role') === 'radio'"
-            "        || p.getAttribute('role') === 'switch'"
-            "        || /toggle|select|model/.test(String(p.className))) {"
-            "      target = p; break;"
-            "    }"
-            "    p = p.parentElement;"
-            "  }"
-            "  target.click();"
-            "  return true;"
-            "}"
-        )
-        try:
-            return bool(self._safe_evaluate(js, label))
-        except Exception:
-            return False
-
     def input(self, prompt):
-        """向输入框写入 prompt（fill 纯文本）。"""
         self._raise_if_unavailable()
-        sel, _ = self._probe_selectors(_INPUT_SELECTORS, attr="tagName")
-        if not sel:
-            self._dump_page_state("找不到豆包输入框（未登录或前端改版）")
-        page = self._page_instance()
-        try:
-            page.locator(sel).fill(prompt, timeout=120000)
-        except Exception:
-            self._dump_page_state("豆包输入框写入失败")
-        log.info("web_drivers[doubao]: prompt 已写入（%d 字符）", len(prompt))
-        return self
+        return self._fill_prompt(self._page_instance(), prompt,
+                                 "找不到豆包输入框（未登录或前端改版）", "豆包输入框写入失败")
 
     def send(self, accept_timeout=None):
         """发送：先等 UI 空闲 → Enter → 确认接收（兜底点精确发送按钮）。
@@ -458,16 +345,15 @@ class DoubaoDriver(WebLLMDriver):
 
 
     def _generation_probe(self):
-        text = self._extract_reply_text() or ""
-        card = self._delivery_card_present()
+        # 正文、卡片和发送按钮必须来自同一帧，避免跨次读取把旧正文与新的空闲状态混在一起。
+        state = self._msg_state()
+        card = bool(state.get("card"))
         return {
-            "text": text,
+            "text": self._extract_reply_text(state),
             "thinking_chars": 0,
-            "generating": self._generating(),
-            # A card is an explicit handoff to _after_wait_before_read; it is
-            # complete for the observer even though inline text is empty.
-            "done": bool(card),
-            "card": bool(card),
+            "generating": bool(state.get("generating")),
+            "done": card,
+            "card": card,
         }
 
     def _generation_completed(self, facts, tracker):
@@ -482,9 +368,6 @@ class DoubaoDriver(WebLLMDriver):
             return False
         return tracker["stable"] >= int(self.config.get("stable_count", 2))
 
-    def wait_complete(self, max_wait=None):
-        return super().wait_complete(max_wait=max_wait)
-
     def _msg_state(self):
         """页面消息状态：{user_count, answer_count, text, card}。
 
@@ -492,10 +375,7 @@ class DoubaoDriver(WebLLMDriver):
         探测失败返回 {}（调用方按空值兜底，不阻塞流程）。
         """
         self._raise_if_unavailable()
-        try:
-            r = self._safe_evaluate(_MSG_STATE_JS, list(_CARD_SELECTORS))
-        except Exception:
-            r = None
+        r = self._safe_evaluate(_MSG_STATE_JS, list(_CARD_SELECTORS))
         return r if isinstance(r, dict) else {}
 
     def _delivery_card_present(self):
@@ -566,7 +446,7 @@ class DoubaoDriver(WebLLMDriver):
             if len(final) < _INLINE_MIN_CHARS:
                 log.warning("web_drivers[doubao]: 卡片兜底后对话仍只有 %d 字"
                             "（正文可能仍在交付界面）", len(final))
-        except (WebLoginRequired, WebLoginCheckError, WorkflowCancelled):
+        except (WebInteractionError, WorkflowCancelled):
             raise
         except Exception as exc:
             log.warning("web_drivers[doubao]: 卡片兜底补问失败：%s", exc)
@@ -590,7 +470,7 @@ class DoubaoDriver(WebLLMDriver):
         try:
             self.send(accept_timeout=timeout)
             return True
-        except (WebLoginRequired, WebLoginCheckError, WorkflowCancelled):
+        except (WebInteractionError, WorkflowCancelled):
             raise
         except Exception as exc:
             log.warning("web_drivers[doubao]: 补问发送失败：%s", exc)
@@ -613,71 +493,12 @@ class DoubaoDriver(WebLLMDriver):
             self._dump_page_state("找不到豆包回复内容（未登录/生成失败/改版）")
         return text
 
-    def _extract_reply_text(self):
-        """取「最后一条用户消息之后的第一条助手消息」正文。
-
-        实测 2026-09-08（真实会话 DOM）：每条消息正文放在 [class*=md-box-root]
-        里，用户消息与助手消息同结构；用户消息的祖先链带 send-msg（右对齐
-        发送气泡），助手消息没有。
-        ★ 不能取「最后一个 md-box-root」：豆包回复结束后还会追加一条建议追问
-        条（同样是 md-box，如「需要我帮你微调每章字数吗？」），取最后一个会
-        把建议条当成正文；发送后助手未开始输出时，最后一个 md-box 还是用户
-        自己刚发的 prompt（曾被读成「已生成 10058 字」）。
-
-        正文取 innerText 而非 textContent：豆包每段是一个 block 元素，
-        textContent 会把整篇故事压成一行（段落/章节行全丢，2026-09-08
-        E2E 实测 6305 字挤成一行），innerText 保留换行。
-        """
-        text = str(self._msg_state().get("text", "") or "").strip()
+    def _extract_reply_text(self, state=None):
+        """只取本次提问后的第一条助手消息，防止把用户输入或后续建议当作正文。"""
+        if state is None:
+            state = self._msg_state()
+        text = str(state.get("text") or "").strip()
         return _strip_trailing_suggestion(text)
-
-    def _detect_session_id(self):
-        """豆包会话 ID：URL 路径 /chat/{id}（实测格式）。"""
-        import re
-        try:
-            page = self._page_instance()
-            url = page.url or ""
-            m = re.search(r"/chat/(\d{6,})", url)
-            if m:
-                return m.group(1)
-            # 新建会话的初始 URL 是 /chat/local_<id>（服务端 ID 还没分配）：
-            # 本地 ID 在侧栏里匹配不到（侧栏 href 用服务端 ID），
-            # 返回 None，等发送后的服务器 ID 出现再登记；不猜测侧栏目标。
-            if re.search(r"/chat/local_", url):
-                return None
-            m = re.search(r"[?&](?:id|session_id|conversation_id)=([0-9a-zA-Z_-]{6,})", url)
-            if m:
-                return m.group(1)
-            m = re.search(r"/chat/?([0-9a-zA-Z_-]{16,})", url)
-            if m:
-                return m.group(1)
-        except Exception:
-            pass
-        return None
-
-    # 豆包删除：内部接口实测全是 401（网关拦截），真正的删除入口在侧栏
-    # 会话项的 hover 菜单里（2026-09-12 实测）：
-    #   侧栏 a[class*=conversation-item] 悬停 → ⋯ 按钮（无 aria-label，
-    #   同排另一个带 aria-label="归档对话"）→ 菜单 [role=menuitem]「删除」
-    #   → 弹窗「确定删除对话?」→ 按钮「删除」
-    # ★ 操作按钮是 hover 才显示的（tailwind hidden group-hover:block），
-    #   必须用 Playwright 真 hover——JS dispatchEvent('mouseover') 不触发。
-    def _delete_current_session_impl(self):
-        """仅在显式要求删除时走侧栏 DOM；默认禁用未公开删除接口。"""
-        sid = self._session_id
-        if (not sid or str(sid).startswith("local_")) and not self._deleting_pending:
-            sid = self._detect_session_id()
-            self._session_id = sid
-        if not sid or str(sid).startswith("local_"):
-            return False
-        try:
-            from config.story import WEB_PRIVATE_API_ENABLED
-            allow_private_api = bool(WEB_PRIVATE_API_ENABLED)
-        except Exception:
-            allow_private_api = False
-        if allow_private_api and sid and self._delete_session_via_api():
-            return True
-        return self._delete_session_via_dom()
 
     def _click_js(self, js):
         """执行一段返回 bool 的页面 JS（异常按 False 处理）。"""
@@ -768,7 +589,7 @@ class DoubaoDriver(WebLLMDriver):
         "/api/chat/conversation/delete",
     )
 
-    def _delete_session_via_api(self):
+    def _delete_session_via_api(self, sid):
         """用当前页面同源登录态尝试删除会话接口（候选端点，日志降 DEBUG）。"""
         from urllib.parse import urlsplit
         site_url = self.config["url"]
@@ -780,8 +601,7 @@ class DoubaoDriver(WebLLMDriver):
         for path in self._DELETE_API_ENDPOINTS:
             import json as _json
             body = _json.dumps(
-                {"conversation_id": self._session_id,
-                 "chat_session_id": self._session_id},
+                {"conversation_id": sid, "chat_session_id": sid},
                 ensure_ascii=False)
             try:
                 resp = page.request.post(
@@ -799,46 +619,8 @@ class DoubaoDriver(WebLLMDriver):
                           path, exc)
         return False
 
-# ---------------- 豆包登录判定 / 登录引导 ----------------
-# 与 DeepSeek 同构：独立实例 + 锁内独占 profile；cookie 域 doubao.com
 
-_DOUBAO_COOKIE_DOMAINS = ("doubao.com",)
-
-# 字节跳动 passport 登录态 cookie 名（登录后才会出现；匿名/跟踪 cookie
-# 如 ttwid/s_v_web_id/passport_csrf_token 不能作为登录判定——2026-09 实测
-# 未登录访问 /chat/ 就会种下这些，误判导致登录引导秒过不弹窗）
-_DOUBAO_AUTH_COOKIE_NAMES = (
-    "sessionid",
-    "sessionid_ss",
-    "sid_guard",
-    "sid_token",
-    "passport_auth",
-)
-
-
-def _has_doubao_cookies(context):
-    """是否具备豆包真实登录态（仅认 passport 登录 cookie）。"""
-    try:
-        cookies = context.cookies()
-    except Exception:
-        return False
-    names = {c.get("name") for c in cookies
-             if c.get("domain") and c.get("value")
-             and any(d in (c["domain"] or "") for d in _DOUBAO_COOKIE_DOMAINS)}
-    return bool(names & set(_DOUBAO_AUTH_COOKIE_NAMES))
-
-
-def web_llm_logged_in(use_shared_browser=False):
-    """Validate the Doubao account without confusing browser errors with logout."""
-    from web_drivers.account_status import logged_in, logged_in_shared
-    if use_shared_browser:
-        return logged_in_shared("Doubao")
-    return logged_in("Doubao")
-
-
-def login_web_flow(timeout=300):
-    from web_drivers.account_status import login_account
-    return login_account("Doubao", timeout=timeout)
+web_llm_logged_in, login_web_flow = account_entrypoints("Doubao")
 
 
 # ---------------- --probe CLI ----------------

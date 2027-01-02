@@ -134,7 +134,7 @@ class CraftAndPrivacy(unittest.TestCase):
             with patch.object(settings, "STORY_DIVERSITY_LEDGER_ENABLE", False):
                 ledger.record_published("题", "秘密")
                 self.assertEqual(ledger.recent_avoid_prompt(), "")
-            with patch("core.story_studio.os.replace", side_effect=OSError), self.assertRaises(OSError):
+            with patch("core.atomic_file.os.replace", side_effect=OSError), self.assertRaises(OSError):
                 ledger.record_published("题", "秘密")
             self.assertEqual(path.read_text(encoding="utf-8"), text)
             self.assertEqual(list(path.parent.iterdir()), [path])

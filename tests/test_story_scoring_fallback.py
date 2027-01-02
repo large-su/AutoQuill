@@ -8,13 +8,10 @@ import config
 
 class ScoringFallbackTest(unittest.TestCase):
     def setUp(self):
-        self._old_mode = config.LLM_MODE
-
-    def tearDown(self):
-        # 避免污染其他用例
-        story_scoring.resolve_kb_llm_config = None  # noqa
-        story_scoring.call_llm_non_streaming = None  # noqa
-        config.LLM_MODE = self._old_mode
+        for name in ("resolve_kb_llm_config", "call_llm_non_streaming"):
+            self.addCleanup(setattr, story_scoring, name, getattr(story_scoring, name))
+        for key in ('LLM_MODE', 'KB_LLM_API_KEY', 'KB_LLM_BASE_URL', 'KB_LLM_MODEL', 'KB_LLM_EXTRA_BODY', 'LLM_API_KEY', 'LLM_API_BASE_URL', 'LLM_API_MODEL', 'LLM_API_EXTRA_BODY'):
+            self.addCleanup(setattr, config, key, getattr(config, key))
 
     def _patch(self, kb_key="sk-kb-xxxxf344", root_key="sk-root-valid",
                first_error="HTTP 401: Authentication Fails, api key invalid"):

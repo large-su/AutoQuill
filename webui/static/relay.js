@@ -1,13 +1,4 @@
-/* ============================================================
-   relay.js —— 人工接力 / Prompt 工作台前端（v6.8.0）
-
-   设计理念：
-     · AutoQuill 完成 0 大模型调用的精准选题与 Prompt 封装；
-     · 用户一键复制 Prompt 到 Gemini Pro 等网页模型创作；
-     · 粘贴回正文 → 本地瞬间排版与体检 → 一键复制修订指令或写入知乎草稿箱。
-   独立文件，不挤占 app.js（复用 app.js 中的 $ / esc / LEFT_MODES）。
-   ============================================================ */
-
+// 人工接力工作台。手改中的正文按任务卡缓存，并保留开始编辑时的版本号。
 (function () {
   "use strict";
 
@@ -38,6 +29,7 @@
   let lastLoadedRevision = -1;
   let relayBusyLocal = false;
   let relayPollInFlight = false;
+  let relayRequest = 0;
   let lastRelayQueueSig = "";
   let lastActionFeedback = { taskId: "", text: "", cls: "" };
   const draftEdits = Object.create(null);
@@ -61,39 +53,6 @@
     return s.length >= 16 ? s.slice(5, 16).replace("T", " ") : s;
   }
 
-  async function copyText(text, btn, doneLabel) {
-    const val = String(text || "");
-    if (!val) return false;
-    let ok = false;
-    try {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(val);
-        ok = true;
-      }
-    } catch (_) { /* fallback below */ }
-    if (!ok) {
-      try {
-        const ta = document.createElement("textarea");
-        ta.value = val;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        ok = document.execCommand("copy");
-        document.body.removeChild(ta);
-      } catch (_) {
-        ok = false;
-      }
-    }
-    if (btn && ok) {
-      const orig = btn.textContent;
-      btn.textContent = doneLabel || "✓ 已复制";
-      setTimeout(function () { btn.textContent = orig; }, 1800);
-    }
-    return ok;
-  }
-
   function setMsg(id, text, cls) {
     const el = $(id);
     if (!el) return;
@@ -103,38 +62,29 @@
   }
 
   function setSaveFeedback(taskId, text, cls) {
+    if (taskId !== selectedTaskId) return;
     lastActionFeedback = { taskId: taskId || "", text: text || "", cls: cls || "" };
     setMsg("relaySaveMsg", text, cls);
   }
 
-  function isPendingStatus(st) {
-    return st === "prepared" || st === "checked" || st === "saving" || st === "needs_review";
-  }
+  const taskPath = id => "/api/relay/tasks/" + encodeURIComponent(id);
+  const tasks = () => Array.isArray(relayData?.tasks) ? relayData.tasks : [];
+  const findTask = id => tasks().find(task => task.id === id);
+  const isSavingTask = task => task.status === "saving" || relayData?.save_job?.status === "running";
 
   function filteredTasks() {
-    const tasks = (relayData && Array.isArray(relayData.tasks)) ? relayData.tasks : [];
+    const all = tasks();
     if (relayFilter === "pending") {
-      return tasks.filter(function (t) { return isPendingStatus(t.status); });
+      return all.filter(task => ["prepared", "checked", "saving", "needs_review"].includes(task.status));
     }
-    if (relayFilter === "saved") {
-      return tasks.filter(function (t) { return t.status === "saved"; });
-    }
-    return tasks;
-  }
-
-  function findTask(id) {
-    const tasks = (relayData && Array.isArray(relayData.tasks)) ? relayData.tasks : [];
-    return tasks.find(function (t) { return t.id === id; }) || null;
+    return relayFilter === "saved" ? all.filter(task => task.status === "saved") : all;
   }
 
   function applyLocalCardPatch(card) {
-    if (!card || !card.id || !relayData || !Array.isArray(relayData.tasks)) return;
-    const idx = relayData.tasks.findIndex(function (t) { return t.id === card.id; });
-    if (idx >= 0) {
-      relayData.tasks[idx] = card;
-    } else {
-      relayData.tasks.unshift(card);
-    }
+    if (!card?.id || !relayData) return;
+    const index = tasks().findIndex(task => task.id === card.id);
+    if (index >= 0) relayData.tasks[index] = card;
+    else relayData.tasks = [card, ...tasks()];
   }
 
   function renderJobBanners() {
@@ -236,88 +186,30 @@
         + "</div></div>";
     });
     box.innerHTML = html;
-    box.querySelectorAll(".relay-qitem").forEach(function (el) {
-      el.addEventListener("click", function () {
-        if (el.dataset.id !== selectedTaskId) {
-          // 切卡前暂存当前卡未提交草稿，切回时不丢字
-          const ta = $("relayStoryInput");
-          if (selectedTaskId && ta && storyDirty) {
-            draftEdits[selectedTaskId] = {
-              text: ta.value,
-              baseRevision: lastLoadedRevision,
-            };
-          }
-          selectedTaskId = el.dataset.id;
-          lastActionFeedback = { taskId: "", text: "", cls: "" };
-          renderQueue();
-          renderDetail();
-        }
-      });
-    });
   }
 
   function updateSaveButtonsForEditor(task) {
-    const ta = $("relayStoryInput");
-    const btnSave = $("btnRelaySaveDraft");
-    const btnForce = $("btnRelayForceSave");
-    const badge = $("relayCheckBadge");
     if (!task) return;
+    const save = $("btnRelaySaveDraft");
+    const force = $("btnRelayForceSave");
+    const badge = $("relayCheckBadge");
+    const checked = task.check_result;
+    const saved = task.status === "saved";
+    const saving = isSavingTask(task);
+    const empty = !$("relayStoryInput").value.trim();
+    const changed = !saved && !empty && storyDirty;
+    const ready = !empty && !changed && !saved && !!checked;
 
-    const currentText = ta ? (ta.value || "").trim() : "";
-    const isSaving = task.status === "saving"
-      || ((relayData && relayData.save_job && relayData.save_job.status === "running"));
-    const isSaved = task.status === "saved";
-    const chk = task.check_result || null;
-    const contentIssues = (chk && chk.content_issues) || [];
+    save.disabled = !ready || !checked.ok || saving || relayBusyLocal;
+    if (saved) save.textContent = "✓ 已写入知乎草稿箱";
+    else if (changed) save.textContent = "请先点「本地排版与体检」";
+    else save.textContent = ready && saving ? "正在写入知乎草稿…" : "📤 写入知乎草稿箱";
 
-    if (!currentText) {
-      if (btnSave) {
-        btnSave.disabled = true;
-        btnSave.textContent = isSaved ? "✓ 已写入知乎草稿箱" : "📤 写入知乎草稿箱";
-      }
-      if (btnForce) btnForce.hidden = true;
-      if (badge && !isSaved) {
-        badge.textContent = "正文为空，请先粘贴并体检";
-        badge.className = "relay-check-badge";
-      }
-      return;
-    }
-
-    if (storyDirty && !isSaved) {
-      if (btnSave) {
-        btnSave.disabled = true;
-        btnSave.textContent = "请先点「本地排版与体检」";
-      }
-      if (btnForce) btnForce.hidden = true;
-      if (badge) {
-        badge.textContent = "正文已修改，需重新体检";
-        badge.className = "relay-check-badge warn";
-      }
-      return;
-    }
-
-    if (!chk) {
-      if (btnSave) {
-        btnSave.disabled = true;
-        btnSave.textContent = "📤 写入知乎草稿箱";
-      }
-      if (btnForce) btnForce.hidden = true;
-      return;
-    }
-
-    if (btnSave) {
-      if (isSaved) {
-        btnSave.disabled = true;
-        btnSave.textContent = "✓ 已写入知乎草稿箱";
-      } else {
-        btnSave.disabled = isSaving || relayBusyLocal || !chk.ok;
-        btnSave.textContent = isSaving ? "正在写入知乎草稿…" : "📤 写入知乎草稿箱";
-      }
-    }
-    if (btnForce) {
-      const showForce = !isSaved && !isSaving && !chk.ok && !!chk.can_force_save && !contentIssues.length;
-      btnForce.hidden = !showForce;
-      btnForce.disabled = isSaving || relayBusyLocal;
+    force.hidden = !ready || saving || checked.ok || !checked.can_force_save || !!checked.content_issues?.length;
+    force.disabled = saving || relayBusyLocal;
+    if (!saved && (empty || changed)) {
+      badge.textContent = empty ? "正文为空，请先粘贴并体检" : "正文已修改，需重新体检";
+      badge.className = "relay-check-badge" + (changed ? " warn" : "");
     }
   }
 
@@ -392,17 +284,10 @@
     if (ta) {
       if (taskChanged) {
         const cached = draftEdits[task.id];
-        if (cached && typeof cached.text === "string") {
-          ta.value = cached.text;
-          lastLoadedTaskId = task.id;
-          lastLoadedRevision = Number(cached.baseRevision || task.revision || 1);
-          storyDirty = true;
-        } else {
-          ta.value = task.raw_story || task.formatted_story || "";
-          lastLoadedTaskId = task.id;
-          lastLoadedRevision = Number(task.revision || 1);
-          storyDirty = false;
-        }
+        storyDirty = !!cached;
+        ta.value = cached ? cached.text : (task.raw_story || task.formatted_story || "");
+        lastLoadedTaskId = task.id;
+        lastLoadedRevision = Number(cached?.baseRevision || task.revision || 1);
       } else if (revChanged && !storyDirty && document.activeElement !== ta) {
         ta.value = task.raw_story || task.formatted_story || "";
         lastLoadedRevision = Number(task.revision || 1);
@@ -412,8 +297,7 @@
       }
     }
 
-    const isSaving = task.status === "saving"
-      || ((relayData && relayData.save_job && relayData.save_job.status === "running"));
+    const isSaving = isSavingTask(task);
     const isSaved = task.status === "saved";
 
     if ($("btnRelayDiscard")) {
@@ -515,31 +399,28 @@
   }
 
   async function loadRelay(force) {
-    if (!force && document.hidden) return;
-    if (relayPollInFlight) return;
+    if (relayBusyLocal || (!force && (document.hidden || relayPollInFlight))) return;
+    const request = ++relayRequest;
     relayPollInFlight = true;
     try {
-      const r = await fetch("/api/relay/tasks");
-      if (!r.ok) return;
-      relayData = await r.json();
+      const result = await getJson("/api/relay/tasks");
+      if (request !== relayRequest || relayBusyLocal) return;
+      relayData = result;
       renderJobBanners();
       renderQueue();
       renderDetail();
-    } catch (_) { /* ignore transient poll errors */ }
-    finally { relayPollInFlight = false; }
+    } catch (_) { /* 下次轮询重试 */ }
+    finally { if (request === relayRequest) relayPollInFlight = false; }
   }
 
   async function startPrepare() {
+    if (relayBusyLocal) return;
     const cntEl = $("relayPrepCount");
     const count = Math.max(1, Math.min(3, parseInt((cntEl && cntEl.value) || "1", 10) || 1));
     relayBusyLocal = true;
     setMsg("relayPrepMsg", "正在发起备料任务…", "");
     try {
-      const r = await fetch("/api/relay/prepare", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ count: count }),
-      });
+      const r = await sendJson("/api/relay/prepare", { count });
       const d = await r.json().catch(function () { return {}; });
       if (!r.ok) {
         setMsg("relayPrepMsg", d.detail || "备料启动失败（请确认浏览器空闲）", "err");
@@ -550,193 +431,101 @@
       setMsg("relayPrepMsg", "网络异常，无法启动备料", "err");
     } finally {
       relayBusyLocal = false;
-      await loadRelay();
+      await loadRelay(true);
     }
   }
 
-  async function toggleRefExcerpt() {
+  // 操作捕获发起时的卡片。请求期间可以继续编辑、切卡，返回时只更新匹配的内容。
+  async function changeTask(action) {
     const task = findTask(selectedTaskId);
-    const chk = $("relayIncludeRefExcerpt");
-    if (!task || !chk) return;
-    const want = !!chk.checked;
-    const reqTaskId = task.id;
-    const reqRev = Number(task.revision || 1);
+    if (!task || relayBusyLocal) return;
     relayBusyLocal = true;
-    chk.disabled = true;
     try {
-      const r = await fetch("/api/relay/tasks/" + encodeURIComponent(reqTaskId) + "/prompt", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ include_ref_excerpt: want, revision: reqRev }),
-      });
-      const d = await r.json().catch(function () { return {}; });
-      if (!r.ok) {
-        chk.checked = !want;
-        setSaveFeedback(reqTaskId, d.detail || "切换参考切片失败，请刷新重试", "err");
-      } else {
-        if (d.task && d.task.revision) lastLoadedRevision = Number(d.task.revision);
-        setSaveFeedback(
-          reqTaskId,
-          want ? "✓ 已在 Prompt 中附带前 200 字高赞开篇语感切片（严禁借情节）"
-               : "✓ 已切回纯净无原文 Prompt 模式",
-          "ok"
-        );
-      }
-    } catch (_) {
-      chk.checked = !want;
-      setSaveFeedback(reqTaskId, "网络异常，无法切换参考切片", "err");
+      await action(task);
+    } catch (error) {
+      setSaveFeedback(task.id, error.message || "请求失败，请重试", "err");
     } finally {
       relayBusyLocal = false;
-      await loadRelay();
+      await loadRelay(true);
     }
   }
 
-  async function runCheck() {
-    const task = findTask(selectedTaskId);
-    const ta = $("relayStoryInput");
-    if (!task || !ta) return;
-    const reqTaskId = task.id;
-    const reqRev = lastLoadedRevision > 0 ? lastLoadedRevision : Number(task.revision || 1);
-    const submittedText = ta.value || "";
-    const raw = submittedText.trim();
-    if (!raw) {
-      setSaveFeedback(reqTaskId, "请先粘贴模型生成的故事正文", "warn");
+  async function toggleRefExcerpt(task) {
+    const checkbox = $("relayIncludeRefExcerpt");
+    const want = checkbox.checked;
+    checkbox.disabled = true;
+    const r = await sendJson(taskPath(task.id) + "/prompt", {
+      include_ref_excerpt: want, revision: Number(task.revision || 1),
+    });
+    const result = await r.json().catch(() => ({}));
+    if (selectedTaskId !== task.id) return;
+    if (!r.ok) {
+      checkbox.checked = !want;
+      throw new Error(result.detail || "切换参考切片失败，请刷新重试");
+    }
+    if (result.task?.revision) lastLoadedRevision = Number(result.task.revision);
+    setSaveFeedback(task.id, want
+      ? "✓ 已在 Prompt 中附带前 200 字高赞开篇语感切片（严禁借情节）"
+      : "✓ 已切回纯净无原文 Prompt 模式", "ok");
+  }
+
+  function submitStory(action, force = false) {
+    const id = selectedTaskId;
+    const input = $("relayStoryInput");
+    const submitted = input.value;
+    const story = submitted.trim();
+    const check = action === "check";
+    if (!story) {
+      setSaveFeedback(id, check ? "请先粘贴模型生成的故事正文" : "编辑框正文为空，禁止写入旧稿，请先粘贴正文并体检", "warn");
       return;
     }
-    relayBusyLocal = true;
-    setSaveFeedback(reqTaskId, "正在执行本地知乎体排版与体检…", "");
-    try {
-      const r = await fetch("/api/relay/tasks/" + encodeURIComponent(reqTaskId) + "/check", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ story: raw, revision: reqRev }),
-      });
-      const d = await r.json().catch(function () { return {}; });
-      if (!r.ok) {
-        setSaveFeedback(reqTaskId, d.detail || "本地体检失败（如卡片在其他标签页已更新请刷新）", "err");
-      } else {
-        if (d.task) applyLocalCardPatch(d.task);
-        const stillSame = (selectedTaskId === reqTaskId && ta && ta.value === submittedText);
-        if (stillSame) {
-          storyDirty = false;
-          delete draftEdits[reqTaskId];
-          if (d.task && d.task.revision) {
-            lastLoadedRevision = Number(d.task.revision);
-          }
-        }
-        setSaveFeedback(reqTaskId, "本地排版与体检已完成", "ok");
-      }
-    } catch (_) {
-      setSaveFeedback(reqTaskId, "请求失败，请重试", "err");
-    } finally {
-      relayBusyLocal = false;
-      await loadRelay();
-    }
-  }
-
-  async function runSaveDraft(force) {
-    const task = findTask(selectedTaskId);
-    const ta = $("relayStoryInput");
-    if (!task || !ta) return;
-    const reqTaskId = task.id;
-    const reqRev = lastLoadedRevision > 0 ? lastLoadedRevision : Number(task.revision || 1);
-    const submittedText = ta.value || "";
-    const raw = submittedText.trim();
-    if (!raw) {
-      setSaveFeedback(reqTaskId, "编辑框正文为空，禁止写入旧稿，请先粘贴正文并体检", "warn");
+    if (!check && storyDirty) {
+      setSaveFeedback(id, "正文已改动，请先点击「✨ 本地排版与体检」确认后再写入草稿", "warn");
       return;
     }
-    if (storyDirty) {
-      setSaveFeedback(reqTaskId, "正文已改动，请先点击「✨ 本地排版与体检」确认后再写入草稿", "warn");
-      return;
-    }
-    relayBusyLocal = true;
-    setSaveFeedback(reqTaskId, "正在启动写入知乎草稿箱…", "");
-    try {
-      const payload = { force: !!force, revision: reqRev };
-      const r = await fetch("/api/relay/tasks/" + encodeURIComponent(reqTaskId) + "/save-draft", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const d = await r.json().catch(function () { return {}; });
-      if (!r.ok) {
-        if (d.task) {
-          applyLocalCardPatch(d.task);
-          if (selectedTaskId === reqTaskId && ta && ta.value === submittedText && d.task.revision) {
-            lastLoadedRevision = Number(d.task.revision);
-            storyDirty = false;
-          }
+    return changeTask(async task => {
+      const revision = lastLoadedRevision > 0 ? lastLoadedRevision : Number(task.revision || 1);
+      setSaveFeedback(id, check ? "正在执行本地知乎体排版与体检…" : "正在启动写入知乎草稿箱…", "");
+      const payload = check ? { story, revision } : { force, revision };
+      const r = await sendJson(taskPath(id) + "/" + action, payload);
+      const result = await r.json().catch(() => ({}));
+      if ((check && r.ok) || (!check && (!r.ok || result.already_saved))) {
+        applyLocalCardPatch(result.task);
+        if (selectedTaskId === id && input.value === submitted && (check || result.task?.revision)) {
+          storyDirty = false;
+          delete draftEdits[id];
+          if (result.task?.revision) lastLoadedRevision = Number(result.task.revision);
         }
-        setSaveFeedback(reqTaskId, d.detail || "写入草稿启动失败", "err");
-      } else if (d.already_saved) {
-        if (d.task) applyLocalCardPatch(d.task);
-        setSaveFeedback(reqTaskId, "✓ 该任务卡已写入知乎草稿箱（无需重复写入）", "ok");
-      } else {
-        setSaveFeedback(reqTaskId, "正在后台写入知乎草稿箱并校验服务端指纹…", "ok");
       }
-    } catch (_) {
-      setSaveFeedback(reqTaskId, "请求失败，请重试", "err");
-    } finally {
-      relayBusyLocal = false;
-      await loadRelay();
-    }
+      if (!r.ok) throw new Error(result.detail || (check
+        ? "本地体检失败（如卡片在其他标签页已更新请刷新）" : "写入草稿启动失败"));
+      const message = result.already_saved
+        ? "✓ 该任务卡已写入知乎草稿箱（无需重复写入）" : "正在后台写入知乎草稿箱并校验服务端指纹…";
+      setSaveFeedback(id, check ? "本地排版与体检已完成" : message, "ok");
+    });
   }
 
-  async function discardSelected() {
-    const task = findTask(selectedTaskId);
-    if (!task) return;
-    const reqTaskId = task.id;
-    try {
-      const r = await fetch("/api/relay/tasks/" + encodeURIComponent(reqTaskId) + "/discard", { method: "POST" });
-      const d = await r.json().catch(function () { return {}; });
+  function removeSelected(permanent) {
+    if (permanent && !window.confirm("确定删除这张人工接力任务卡吗？（已写入知乎草稿箱的草稿不受影响）")) return;
+    return changeTask(async ({ id }) => {
+      const path = taskPath(id);
+      const r = await (permanent
+        ? fetch(path, { method: "DELETE" }) : fetch(path + "/discard", { method: "POST" }));
       if (!r.ok) {
-        if (selectedTaskId === reqTaskId) {
-          setSaveFeedback(reqTaskId, d.detail || "归档失败", "err");
-        }
+        const result = await r.json().catch(() => ({}));
+        throw new Error(result.detail || (permanent ? "删除失败" : "归档失败"));
+      }
+      delete draftEdits[id];
+      if (selectedTaskId !== id) return;
+      storyDirty = false;
+      if (permanent) {
+        selectedTaskId = lastLoadedTaskId = "";
+        lastLoadedRevision = -1;
+        lastActionFeedback = {};
       } else {
-        delete draftEdits[reqTaskId];
-        if (selectedTaskId === reqTaskId) {
-          storyDirty = false;
-          setSaveFeedback(reqTaskId, "任务卡已归档", "ok");
-        }
-        await loadRelay();
+        setSaveFeedback(id, "任务卡已归档", "ok");
       }
-    } catch (_) {
-      if (selectedTaskId === reqTaskId) {
-        setSaveFeedback(reqTaskId, "网络异常，归档失败", "err");
-      }
-    }
-  }
-
-  async function deleteSelected() {
-    const task = findTask(selectedTaskId);
-    if (!task) return;
-    const reqTaskId = task.id;
-    if (!window.confirm("确定删除这张人工接力任务卡吗？（已写入知乎草稿箱的草稿不受影响）")) return;
-    try {
-      const r = await fetch("/api/relay/tasks/" + encodeURIComponent(reqTaskId), { method: "DELETE" });
-      const d = await r.json().catch(function () { return {}; });
-      if (!r.ok) {
-        if (selectedTaskId === reqTaskId) {
-          setSaveFeedback(reqTaskId, d.detail || "删除失败", "err");
-        }
-      } else {
-        delete draftEdits[reqTaskId];
-        if (selectedTaskId === reqTaskId) {
-          selectedTaskId = "";
-          lastLoadedTaskId = "";
-          lastLoadedRevision = -1;
-          storyDirty = false;
-          lastActionFeedback = { taskId: "", text: "", cls: "" };
-        }
-        await loadRelay();
-      }
-    } catch (_) {
-      if (selectedTaskId === reqTaskId) {
-        setSaveFeedback(reqTaskId, "网络异常，删除失败", "err");
-      }
-    }
+    });
   }
 
   function startRelayPoll() {
@@ -753,113 +542,53 @@
     }
   }
 
-  function initRelayPanel() {
-    if ($("btnRelayPrepare")) {
-      $("btnRelayPrepare").addEventListener("click", startPrepare);
-    }
-    if ($("btnRelayRefresh")) {
-      $("btnRelayRefresh").addEventListener("click", loadRelay);
-    }
-    if ($("relayFilterTabs")) {
-      $("relayFilterTabs").querySelectorAll(".chip-btn").forEach(function (btn) {
-        btn.addEventListener("click", function () {
-          relayFilter = btn.dataset.filter || "pending";
-          $("relayFilterTabs").querySelectorAll(".chip-btn").forEach(function (b) {
-            b.classList.toggle("sel", b === btn);
-          });
-          renderQueue();
-          renderDetail();
-        });
-      });
-    }
-    if ($("btnRelayCopyPrompt")) {
-      $("btnRelayCopyPrompt").addEventListener("click", function () {
-        const task = findTask(selectedTaskId);
-        if (task && task.prompt) {
-          copyText(task.prompt, $("btnRelayCopyPrompt"), "✓ 已复制 Prompt（" + task.prompt.length + "字）");
-        }
-      });
-    }
-    if ($("relayIncludeRefExcerpt")) {
-      $("relayIncludeRefExcerpt").addEventListener("change", toggleRefExcerpt);
-    }
-    if ($("btnRelayCopyRev")) {
-      $("btnRelayCopyRev").addEventListener("click", function () {
-        const task = findTask(selectedTaskId);
-        if (task && task.revision_prompt) {
-          copyText(task.revision_prompt, $("btnRelayCopyRev"), "✓ 已复制修订指令");
-        }
-      });
-    }
-    if ($("relayStoryInput")) {
-      $("relayStoryInput").addEventListener("input", function (e) {
-        storyDirty = true;
-        if (selectedTaskId) {
-          draftEdits[selectedTaskId] = {
-            text: e.target.value || "",
-            baseRevision: lastLoadedRevision,
-          };
-        }
-        if ($("relayInputChars")) {
-          $("relayInputChars").textContent = (e.target.value || "").trim().length + " 字";
-        }
-        updateSaveButtonsForEditor(findTask(selectedTaskId));
-      });
-    }
-    if ($("btnRelayClearStory")) {
-      $("btnRelayClearStory").addEventListener("click", function () {
-        const ta = $("relayStoryInput");
-        if (ta) {
-          ta.value = "";
-          storyDirty = true;
-          if (selectedTaskId) {
-            draftEdits[selectedTaskId] = {
-              text: "",
-              baseRevision: lastLoadedRevision,
-            };
-          }
-          if ($("relayInputChars")) $("relayInputChars").textContent = "0 字";
-          updateSaveButtonsForEditor(findTask(selectedTaskId));
-        }
-      });
-    }
-    if ($("btnRelayCheck")) {
-      $("btnRelayCheck").addEventListener("click", runCheck);
-    }
-    if ($("btnRelaySaveDraft")) {
-      $("btnRelaySaveDraft").addEventListener("click", function () { runSaveDraft(false); });
-    }
-    if ($("btnRelayForceSave")) {
-      $("btnRelayForceSave").addEventListener("click", function () { runSaveDraft(true); });
-    }
-    if ($("btnRelayDiscard")) {
-      $("btnRelayDiscard").addEventListener("click", discardSelected);
-    }
-    if ($("btnRelayDelete")) {
-      $("btnRelayDelete").addEventListener("click", deleteSelected);
-    }
+  function storyEdited() {
+    const text = $("relayStoryInput").value;
+    storyDirty = true;
+    if (selectedTaskId) draftEdits[selectedTaskId] = { text, baseRevision: lastLoadedRevision };
+    $("relayInputChars").textContent = text.trim().length + " 字";
+    updateSaveButtonsForEditor(findTask(selectedTaskId));
   }
 
-  /* ---- 接入左侧模式切换：注册「人工接力」独立工作台 ---- */
-  (function registerRelayMode() {
-    if (typeof LEFT_MODES !== "undefined" && !LEFT_MODES.some(function (m) { return m.id === "relay"; })) {
-      LEFT_MODES.push({
-        id: "relay",
-        name: "人工接力",
-        desc: "0 大模型一键备料（精准标签选题 + Prompt）→ 复制给 Gemini 创作 → 贴回自动排版存草稿",
-      });
-    }
-    if (typeof applyLeftMode === "function") {
-      const baseApply = applyLeftMode;
-      applyLeftMode = function (id) {
-        baseApply(id);
-        document.body.classList.toggle("relay-mode", id === "relay");
-        if (id === "relay") startRelayPoll(); else stopRelayPoll();
-      };
-    }
-    initRelayPanel();
-    if (typeof renderLeftMode === "function") {
-      renderLeftMode();
-    }
-  })();
+  function initRelayPanel() {
+    onClick("btnRelayPrepare", startPrepare);
+    onClick("btnRelayRefresh", () => loadRelay(true));
+    onClick("relayFilterTabs", event => {
+      const button = event.target.closest(".chip-btn");
+      if (!button) return;
+      relayFilter = button.dataset.filter || "pending";
+      event.currentTarget.querySelectorAll(".chip-btn").forEach(b => b.classList.toggle("sel", b === button));
+      renderQueue();
+      renderDetail();
+    });
+    onClick("relayQueueList", event => {
+      const card = event.target.closest(".relay-qitem");
+      if (!card || card.dataset.id === selectedTaskId) return;
+      selectedTaskId = card.dataset.id;
+      lastActionFeedback = {};
+      renderQueue();
+      renderDetail();
+    });
+    onClick("btnRelayCopyPrompt", event => {
+      const prompt = findTask(selectedTaskId)?.prompt;
+      if (prompt) copyText(prompt, event.currentTarget, "✓ 已复制 Prompt（" + prompt.length + "字）");
+    });
+    onClick("btnRelayCopyRev", event => {
+      copyText(findTask(selectedTaskId)?.revision_prompt, event.currentTarget, "✓ 已复制修订指令");
+    });
+    $("relayIncludeRefExcerpt").addEventListener("change", () => changeTask(toggleRefExcerpt));
+    $("relayStoryInput").addEventListener("input", storyEdited);
+    onClick("btnRelayClearStory", () => {
+      $("relayStoryInput").value = "";
+      storyEdited();
+    });
+    onClick("btnRelayCheck", () => submitStory("check"));
+    onClick("btnRelaySaveDraft", () => submitStory("save-draft"));
+    onClick("btnRelayForceSave", () => submitStory("save-draft", true));
+    onClick("btnRelayDiscard", () => removeSelected(false));
+    onClick("btnRelayDelete", () => removeSelected(true));
+  }
+
+  initRelayPanel();
+  window.AutoQuillRelay = { start: startRelayPoll, stop: stopRelayPoll };
 })();

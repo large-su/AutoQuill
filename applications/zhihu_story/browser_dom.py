@@ -1,23 +1,14 @@
-# ============================================================
-# applications/zhihu_story/browser_dom.py
-# DOM 只读通道：推荐页解析/问题页导航与就绪/首答提取/可答性检测
-# P0 拆分自 browser_adapter.ZhihuBrowser；方法体逐字搬运未改动，
-# 行为由 test_browser_adapter 的源码锚点断言守护。
-# ============================================================
+"""知乎只读页面操作。导航、懒加载、回答提取和可答性核对。"""
 
-import json
 import logging
-import os
 import time
 
 log = logging.getLogger(__name__)
 
-from core.paths import data as _data_path
-from config.story import ZHIHU_RECOMMEND_URL
-
-from web_drivers.browser_pool import WorkflowCancelled, _check_cancel  # noqa: F401
+from core.task_context import check_cancel as _check_cancel
 
 from .browser_utils import (
+    INTERACTION_ABORTS,
     _NAV_TIMEOUT,
     _RECOMMEND_QUESTIONS_JS,
     _AUTHOR_LINKS_JS,
@@ -60,7 +51,7 @@ class DomReadMixin:
         try:
             self._safe_evaluate("() => window.scrollBy(0, 800)")
             time.sleep(0.8)
-        except WorkflowCancelled:
+        except INTERACTION_ABORTS:
             raise
         except Exception:
             pass
@@ -90,48 +81,35 @@ class DomReadMixin:
         一次定位到目标 URL 更可靠，也符合「发布只跳一次」的预期。"""
         target = normalize_question_url(url) or url
         current = normalize_question_url(self.page.url)
-        if not force and current and target and current == target:
-            try:
-                # 同页幂等：滚动触发懒加载等正文容器（不整页重载）。
-                # 固定 8s 干等对冷加载必失败（正文不滚动不渲染）
-                self._wait_answer_container(timeout=8)
-            except WorkflowCancelled:
-                raise
-            except Exception:
-                pass
-            return self
-        _check_cancel()
-        # ★ 导航重试：问题页脚本重，首载可能超过 20s 超时（2026-08-27
-        # 日志：选题正常、open_question 单次 goto 20s 超时直接击穿整轮
-        # 任务）。首试 _NAV_TIMEOUT，失败放宽至 2 倍再试一次。
-        last_exc = None
-        for _attempt in (1, 2):
-            _check_cancel()
-            try:
-                timeout = _NAV_TIMEOUT if _attempt == 1 else _NAV_TIMEOUT * 2
-                self.page.goto(target, wait_until="domcontentloaded",
-                               timeout=_NAV_TIMEOUT if _attempt == 1
-                               else timeout)
-                last_exc = None
-                break
-            except WorkflowCancelled:
-                raise
-            except Exception as exc:
-                last_exc = exc
-                log.warning("browser_adapter: 打开问题页 %s 失败（第 %d 次，%ds）: %s",
-                            target, _attempt,
-                            (_NAV_TIMEOUT if _attempt == 1 else _NAV_TIMEOUT * 2) // 1000, exc)
-        if last_exc:
-            raise RuntimeError(f"打开问题页失败：{target}") from last_exc
-        try:
-            if not self._wait_answer_container(timeout=8):
-                log.warning("browser_adapter: 问题页正文容器未在 8s 内出现，继续")
-        except WorkflowCancelled:
-            raise
-        except Exception:
-            pass
-        time.sleep(0.5)
+        reload_page = force or not current or current != target
+        if reload_page:
+            # 慢首屏只重试一次，第二次允许双倍导航时间。
+            for attempt, timeout in enumerate((_NAV_TIMEOUT, 2 * _NAV_TIMEOUT), 1):
+                _check_cancel()
+                try:
+                    self.page.goto(target, wait_until="domcontentloaded", timeout=timeout)
+                    break
+                except INTERACTION_ABORTS:
+                    raise
+                except Exception as exc:
+                    log.warning("browser_adapter: 打开问题页 %s 失败（第 %d 次，%ds）: %s",
+                                target, attempt, timeout // 1000, exc)
+                    if attempt == 2:
+                        raise RuntimeError(f"打开问题页失败：{target}") from exc
+        self._prime_answer_container(timeout=8)
+        if reload_page:
+            time.sleep(0.5)
         return self
+
+    def _prime_answer_container(self, timeout):
+        """导航后先触发懒加载。正式提取有自己的重试预算，不在这里判定无正文。"""
+        try:
+            if not self._wait_answer_container(timeout=timeout):
+                log.warning("browser_adapter: 正文容器未在 %ds 内出现，继续", timeout)
+        except INTERACTION_ABORTS:
+            raise
+        except Exception as exc:
+            log.debug("浏览器导航后预读失败：%s", exc)
 
     def _wait_answer_container(self, timeout=15):
         """轮询等待首答容器出现；每次轮询前向下滚动触发懒加载。
@@ -149,15 +127,13 @@ class DomReadMixin:
         更久，回位时内容还没渲染出来，检测永远落空、15s 超时。
         现在下滑后轮询等容器出现（快的页面几百 ms 即返回），
         渲染成功再回位（已渲染的 DOM 不因回位消失）。"""
-        selector = ("'.QuestionAnswer-content, .AnswerItem, "
-                    ".RichContent-inner'")
+        probe = "() => !!document.querySelector('.QuestionAnswer-content, .AnswerItem, .RichContent-inner')"
         deadline = time.time() + timeout
         start = time.time()
         last_log = 0.0
         while time.time() < deadline:
             _check_cancel()
-            if self._safe_evaluate(
-                    f"() => !!document.querySelector({selector})"):
+            if self._safe_evaluate(probe):
                 return True
             # 下滑触发懒加载：分段小步滚动 + 间隔（模拟人手滚轮）。
             # 一次性 scrollBy(0,600) 是瞬间大跳，知乎懒加载有时不
@@ -178,8 +154,7 @@ class DomReadMixin:
             rendered = False
             for _ in range(4):
                 _check_cancel()
-                if self._safe_evaluate(
-                        f"() => !!document.querySelector({selector})"):
+                if self._safe_evaluate(probe):
                     rendered = True
                     break
                 self.page.wait_for_timeout(500)
@@ -238,71 +213,50 @@ class DomReadMixin:
         return last_len
 
     def get_primary_answer(self, url=None, min_length=100, retries=2):
-        """提取问题页首答。返回 {title, answer, footer}；不合格返回 None。
-
-        容器缺失或首答过短时重试（含页面 reload 兜底）：首屏可能
-        渲染失败或加载慢，单次判定会把 DOM 主通道误判为不可用而
-        降级 OCR。"""
-        if url:
-            self.open_question(url)
-        for attempt in range(retries + 1):
-            if self._wait_answer_container(timeout=15):
-                # 就绪流程：展开首答阅读全文 → 正文稳定后再提取
-                self._settle_answer_page(timeout=15)
-                data = self._safe_evaluate(_PRIMARY_ANSWER_JS) or {}
-                answer = (data.get("answer") or "").strip()
-                if len(answer) >= min_length:
-                    return {
-                        "title": (data.get("title") or "").strip(),
-                        "topics": data.get("topics") or [],
-                        **_answer_fields(data),
-                    }
-                log.warning("browser_adapter: 首答过短（%d 字），重试",
-                            len(answer))
-            if attempt < retries:
-                self.page.reload(wait_until="domcontentloaded", timeout=_NAV_TIMEOUT)
-                self.page.wait_for_timeout(1500)
-        log.warning("browser_adapter: 重试 %d 次后仍无合格首答，放弃",
-                    retries)
-        return None
+        """提取问题页首答，容器缺失或正文过短时按预算重载。"""
+        return self._question_answers(url, min_length, retries, limit=None)
 
     def get_visible_answers(self, url=None, max_answers=3, min_length=1, retries=1):
-        """提取已打开问题页的前 max_answers 条可见回答（零额外开页，供回答实证 verify()）。
+        """同页读前 1 到 5 条可见回答，供回答实证核对，不额外开页。"""
+        limit = max(1, min(5, int(max_answers or 3)))
+        return self._question_answers(url, max(1, int(min_length or 1)), retries, limit=limit)
 
-        返回 {title, answers: [{answer, footer}, ...]}；全部不可用返回 None。
-        """
+    def _question_answers(self, url, min_length, retries, *, limit):
         if url:
             self.open_question(url)
-        limit = max(1, min(5, int(max_answers or 3)))
         for attempt in range(retries + 1):
-            if self._wait_answer_container(timeout=15):
-                # 不提前调用 _settle_answer_page（它会先展开首答并触发 DOM 重排，
-                # 导致 _VISIBLE_ANSWERS_JS 无法在展开前读取 publish_time）；
-                # 改为直接交由 _VISIBLE_ANSWERS_JS 先读时间再展开所有待查回答。
-                data = self._safe_evaluate(_VISIBLE_ANSWERS_JS, limit) or {}
-                raw_list = data.get("answers") if isinstance(data, dict) else None
-                valid = []
-                if isinstance(raw_list, list):
-                    for item in raw_list:
-                        if not isinstance(item, dict):
-                            continue
-                        ans = (item.get("answer") or "").strip()
-                        if len(ans) >= max(1, int(min_length or 1)):
-                            valid.append(_answer_fields(item))
-                if valid:
-                    return {
-                        "title": (data.get("title") or "").strip(),
-                        "topics": data.get("topics") or [],
-                        "answers": valid,
-                    }
-            if attempt < retries:
+            _check_cancel()
+            if attempt:
                 self.page.reload(wait_until="domcontentloaded", timeout=_NAV_TIMEOUT)
                 self.page.wait_for_timeout(1500)
+            if self._wait_answer_container(timeout=15):
+                result = self._read_answers(min_length, limit)
+                if result:
+                    return result
+        log.warning("browser_adapter: 重试 %d 次后仍无合格回答，放弃", retries)
         return None
 
-    # ----------------------------------------------------------
-    # 语义接口：作者页采集
-    # ----------------------------------------------------------
+    def _read_answers(self, min_length, limit=None):
+        """问题首页和作者独立回答页共用字段与长度门槛。"""
+        if limit is None:
+            self._settle_answer_page(timeout=15)
+            data = self._safe_evaluate(_PRIMARY_ANSWER_JS) or {}
+            items = [data]
+        else:
+            # 多答脚本先读取各自发布时间再展开。预先展开首答会重排 DOM，丢失时间。
+            data = self._safe_evaluate(_VISIBLE_ANSWERS_JS, limit) or {}
+            items = data.get("answers") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return None
+        answers = [_answer_fields(item) for item in items if isinstance(item, dict)
+                   and len((item.get("answer") or "").strip()) >= min_length]
+        if not answers:
+            return None
+        return {
+            "title": (data.get("title") or "").strip(),
+            "topics": data.get("topics") or [],
+            **(answers[0] if limit is None else {"answers": answers}),
+        }
 
     def get_author_answer_links(self, author_page_url):
         """作者主页 → 全部答案链接：[{title, href, likes, comments}]
@@ -335,28 +289,8 @@ class DomReadMixin:
         _check_cancel()
         self.page.goto(target, wait_until="domcontentloaded",
                        timeout=_NAV_TIMEOUT)
-        try:
-            if not self._wait_answer_container(timeout=15):
-                log.warning("browser_adapter: 回答页正文容器未出现，继续")
-        except WorkflowCancelled:
-            raise
-        except Exception:
-            pass
-        self._settle_answer_page(timeout=15)
-        data = self._safe_evaluate(_PRIMARY_ANSWER_JS) or {}
-        answer = (data.get("answer") or "").strip()
-        if len(answer) < min_length:
-            log.warning("browser_adapter: 答案过短（%d 字），跳过", len(answer))
-            return None
-        return {
-            "title": (data.get("title") or "").strip(),
-            "topics": data.get("topics") or [],
-            **_answer_fields(data),
-        }
-
-    # ----------------------------------------------------------
-    # 语义接口：可回答性检测（替代 OCR 查「撤销删除」）
-    # ----------------------------------------------------------
+        self._prime_answer_container(timeout=15)
+        return self._read_answers(min_length)
 
     def check_answerable(self):
         """DOM 检测当前问题是否可回答（替代 OCR 找「撤销删除」）。

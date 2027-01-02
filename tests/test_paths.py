@@ -119,11 +119,35 @@ class TestPathsInstallMode(unittest.TestCase):
                 self.assertTrue(
                     os.path.isfile(os.path.join(self.tmp, rel)),
                     f"未迁移：{rel}")
+            # 首启时示例中有占位密钥，验证真实旧配置内容优先，不能只查文件是否存在。
+            with open(p.data("config", "llm_providers.json"), encoding="utf-8") as saved:
+                self.assertEqual(saved.read(), "[]")
             # 二次迁移：目标已存在 → 不再复制
             result2 = p.migrate_legacy_data()
             self.assertFalse(result2["migrated"])
         finally:
             shutil.rmtree(fake_old, ignore_errors=True)
+
+    def test_migration_retries_partial_copy_without_exposing_an_incomplete_ledger(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        paths = _reload_paths()
+        with tempfile.TemporaryDirectory() as old, patch.object(paths, "PROGRAM_ROOT", old):
+            Path(old, "data").mkdir()
+            Path(old, "data", "ledger").write_bytes(b"complete")
+
+            def broken_copy(src, dst):
+                dst.mkdir()
+                (dst / "ledger").write_bytes(b"half")
+                raise OSError("磁盘空间不足")
+
+            with patch.object(shutil, "copytree", side_effect=broken_copy):
+                self.assertIn("磁盘空间不足", paths.migrate_legacy_data()["error"])
+            self.assertFalse(Path(self.tmp, "data").exists())
+            self.assertFalse(list(Path(self.tmp).glob(".migrate-*")))
+            self.assertTrue(paths.migrate_legacy_data()["migrated"])
+            self.assertEqual(Path(self.tmp, "data", "ledger").read_bytes(), b"complete")
 
     def test_migrate_does_not_clobber_existing(self):
         # 目标已有数据（二次启动/已有安装）→ 不覆盖、不迁移

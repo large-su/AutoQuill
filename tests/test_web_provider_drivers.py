@@ -130,6 +130,39 @@ class ProviderDOMTests(unittest.TestCase):
         self.account.stop()
         self.context.close()
 
+    def test_sidebar_new_chat_clicks_the_visible_button_or_uses_doubao_shortcut(self):
+        from web_drivers.deepseek import DeepSeekDriver
+        from web_drivers.doubao import DoubaoDriver
+
+        for cls in (DeepSeekDriver, DoubaoDriver):
+            with self.subTest(provider=cls.provider_name):
+                drv = cls({})
+                drv._page = self.page
+                child = "<span>开启新对话</span>" if cls is DeepSeekDriver else "新建聊天"
+                self.page.set_content(
+                    '<button hidden aria-label="新对话" onclick="window.clicked=0"></button>'
+                    '<button onclick="window.clicked=event.target.tagName">' + child + '</button>')
+                self.assertTrue(drv._click_new_chat_button())
+                self.assertEqual(self.page.evaluate("window.clicked"), "BUTTON")
+                self.page.set_content("<textarea></textarea>")
+                self.page.evaluate("""() => {
+                    window.shortcut = false;
+                    document.onkeydown = e => {
+                        if (e.ctrlKey && e.shiftKey && e.code === 'KeyK') window.shortcut = true;
+                    };
+                }""")
+                self.assertEqual(drv._click_new_chat_button(), cls is DoubaoDriver)
+                self.assertEqual(self.page.evaluate("window.shortcut"), cls is DoubaoDriver)
+
+    def test_kimi_history_matching_excludes_a_longer_id_with_the_same_prefix(self):
+        from web_drivers.session_ui import _owned_row
+        self.page.set_content("""
+            <div class="next-sidebar-history-item"><a href="/chat/abcdef-more">另一篇</a></div>
+            <div class="next-sidebar-history-item"><a href="/chat/abcdef?from=home">当前篇</a></div>""")
+        row = _owned_row(self.page, "Kimi", "abcdef")
+        self.assertEqual(row.count(), 1)
+        self.assertEqual(row.inner_text(), "当前篇")
+
     def test_input_truncation_is_detected_before_send(self):
         self.page.set_content('<textarea oninput="this.value=this.value.slice(0,5)"></textarea>')
         self.driver.input_selectors = ('textarea',)

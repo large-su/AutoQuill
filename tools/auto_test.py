@@ -4,7 +4,7 @@
 
 按检查点跑：
   1) 后端单元测试        python tests/run_all.py（324 用例）
-  2) 语法检查            关键 Python 模块 py_compile + app.js node --check
+  2) 语法检查            主体 Python 模块编译 + 自有前端脚本 node --check
   3) 前端 UI 回归         起临时服务（拦截业务 API 返回样例，离线可跑）,
                           Playwright 遍历主要功能并收集 console 错误
   4) 日志检查            服务端日志 ERROR/Traceback
@@ -17,7 +17,6 @@
 退出码：0 = 全部通过；1 = 存在失败。
 """
 import argparse
-import glob
 import io
 import json
 import logging
@@ -69,28 +68,21 @@ def test_backend():
 # ---------- 2) 语法检查 ----------
 def test_syntax():
     log.info("== 2) 语法检查 ==")
-    py_files = []
-    for pat in ["webui/*.py", "workflows/*.py", "applications/zhihu_story/*.py",
-                "web_drivers/*.py", "core/*.py", "config/*.py", "story_*.py",
-                "main.py", "llm_*.py", "kb_manager.py", "tools/*.py"]:
-        py_files += glob.glob(str(ROOT / pat))
+    py_files = list(ROOT.glob("*.py")) + list((ROOT / "tools").glob("*.py"))
+    for package in ("automation", "webui", "workflows", "applications", "web_drivers", "core", "config"):
+        py_files.extend((ROOT / package).rglob("*.py"))
     bad = []
-    for f in sorted(py_files):
-        if f.endswith("__init__.py"):
-            continue
-        r = subprocess.run([sys.executable, "-m", "py_compile", f],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            bad.append(Path(f).name)
+    for path in sorted(py_files):
+        try:
+            compile(path.read_bytes(), str(path), "exec")
+        except (SyntaxError, OSError, ValueError) as exc:
+            bad.append(f"{path.relative_to(ROOT)} ({exc})")
     check("Python 编译", not bad, ("失败: " + ", ".join(bad)) if bad else f"{len(py_files)} 文件")
 
-    node = shutil_which("node")
+    node = shutil.which("node")
     if node:
-        js_files = [
-            "webui/static/v7/shell.js", "webui/static/app.js",
-            "webui/static/dashboard.js", "webui/static/automation.js",
-            "webui/static/evolution.js", "webui/static/relay.js",
-        ]
+        js_files = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "webui/static").rglob("*.js")
+                          if not p.name.endswith(".min.js"))
         bad_js = []
         for jf in js_files:
             r = run_cmd([node, "--check", jf])
@@ -441,11 +433,6 @@ def test_frontend(port):
             os.unlink(boot.name)
         except Exception:
             pass
-
-
-def shutil_which(name):
-    import shutil
-    return shutil.which(name)
 
 
 def main():

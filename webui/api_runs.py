@@ -1,33 +1,22 @@
-# ============================================================
-# webui/api_runs.py — 运行域：启动/停止/状态/日志/SSE 事件流/故事库读取
-# P0 拆分自 server.py；处理函数逐字搬运，仅装饰器前缀 app->router。
-# 行为守护：tests/test_webui_server 全量端点断言。
-# ============================================================
+"""任务入口与日志订阅。"""
 
 import asyncio
+from collections import deque
 import json
-import logging
-import os
-import threading
-import time
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Request
 from starlette.responses import StreamingResponse
-from pathlib import Path
-from pydantic import BaseModel
 
-from .common import (_llm_configured, _require_llm_ready,
-                     _require_zhihu_url, _current_log_file)
-from .run_manager import _RunSpec, runner
-from core import paths
-from webui import log_capture
-
-log = logging.getLogger(__name__)
+from . import log_capture
+from .common import _current_log_file, _require_zhihu_url
+from workflows.runner import _RunSpec, runner
 
 router = APIRouter()
 
+
 def _sse(event, payload):
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
 
 @router.post("/api/run")
 def api_run(spec: _RunSpec):
@@ -47,18 +36,6 @@ def api_status():
     return runner.status()
 
 
-
-def _current_log_file():
-    """定位当前进程的业务日志文件（main.py basicConfig 的 FileHandler）。"""
-    for h in logging.getLogger().handlers:
-        if isinstance(h, logging.FileHandler):
-            p = Path(h.baseFilename)
-            if p.name.startswith("autoquill_"):
-                return p
-    return None
-
-
-
 @router.get("/api/logs/latest")
 def api_logs_latest(lines: int = 100):
     """当前进程日志文件路径 + 尾部最近 N 行（前端刷新后回放用）。
@@ -73,7 +50,7 @@ def api_logs_latest(lines: int = 100):
     try:
         with open(log_file, "r", encoding="utf-8",
                   errors="replace") as fh:
-            tail = fh.readlines()[-n:]
+            tail = deque(fh, maxlen=n)
         return {"path": str(log_file), "lines": [l.rstrip("\r\n")
                                                  for l in tail]}
     except OSError:

@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 from datetime import datetime
-import json
 from pathlib import Path
 import threading
 
 from core import paths
+from core.jsonl import append_row, iter_rows
 
 
 _LOCK = threading.RLock()
@@ -32,34 +32,20 @@ def _settings_value(settings, name):
 
 
 def api_chain() -> dict:
-    import config
-
-    return {
-        "channel": "api",
-        "provider": _scalar(getattr(config, "LLM_PROVIDER", None)),
-        "model": _scalar(getattr(config, "LLM_API_MODEL", None)),
-    }
+    from config import api_profile
+    profile = api_profile()
+    return {"channel": "api", "provider": _scalar(profile.provider), "model": _scalar(profile.model)}
 
 
 def web_chain(driver) -> dict:
     selection = getattr(driver, "observed_model_selection", None)
     if not isinstance(selection, dict):
         selection = {}
-    options = selection.get("options")
-    if isinstance(options, dict):
-        options = {
-            str(key): value
-            for key, value in options.items()
-            if isinstance(value, (str, int, float, bool))
-            and not any(part in str(key).lower() for part in _SENSITIVE_OPTION_PARTS)
-        }
-    else:
-        options = None
     return {
         "channel": "web",
         "provider": _scalar(getattr(driver, "provider_name", None)),
         "model": _scalar(selection.get("model")),
-        "options": options,
+        "options": _safe_options(selection.get("options")),
     }
 
 
@@ -88,49 +74,36 @@ def chain_from_settings(settings) -> dict:
     return chain
 
 
-def _clean_chain(chain):
-    source = chain if isinstance(chain, dict) else {}
-    cleaned = {}
-    for field in _CHAIN_FIELDS:
-        if field == "options":
-            value = source.get(field)
-            if isinstance(value, dict):
-                cleaned[field] = {
-                    str(key): item
-                    for key, item in value.items()
-                    if isinstance(item, (str, int, float, bool))
-                    and not any(part in str(key).lower() for part in _SENSITIVE_OPTION_PARTS)
-                }
-            elif field in source:
-                cleaned[field] = None
-        elif field in source:
-            cleaned[field] = _scalar(source[field])
-    return cleaned
+def _safe_options(options):
+    if not isinstance(options, dict):
+        return None
+    return {str(key): value for key, value in options.items()
+            if isinstance(value, (str, int, float, bool))
+            and not any(part in str(key).lower() for part in _SENSITIVE_OPTION_PARTS)}
+
+
+def clean_chain(chain):
+    if not isinstance(chain, dict):
+        return {}
+    return {key: (_safe_options if key == "options" else _scalar)(chain[key])
+            for key in _CHAIN_FIELDS if key in chain}
 
 
 def append_publication(title, url, chain) -> bool:
     """Append publication provenance, returning False for an exact duplicate."""
     title = _scalar(title)
     url = _scalar(url)
-    safe_chain = _clean_chain(chain)
+    safe_chain = clean_chain(chain)
     path = index_path()
     with _LOCK:
         last_for_url = None
-        try:
-            with path.open("r", encoding="utf-8") as handle:
-                for line in handle:
-                    try:
-                        old = json.loads(line)
-                    except (TypeError, ValueError):
-                        continue
-                    if isinstance(old, dict) and old.get("url") == url:
-                        last_for_url = old
-        except FileNotFoundError:
-            pass
+        for row in iter_rows(path):
+            if row.get("url") == url:
+                last_for_url = row
         if (
             last_for_url is not None
             and last_for_url.get("title") == title
-            and _clean_chain(last_for_url.get("chain")) == safe_chain
+            and clean_chain(last_for_url.get("chain")) == safe_chain
         ):
             return False
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -140,6 +113,5 @@ def append_publication(title, url, chain) -> bool:
             "url": url,
             "chain": safe_chain,
         }
-        with path.open("a", encoding="utf-8", newline="\n") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
+        append_row(path, record, compact=True)
     return True
