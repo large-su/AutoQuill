@@ -27,6 +27,41 @@ class UpdateLifecycleTest(unittest.TestCase):
         self.assertEqual(status["stage"], stage.STAGE_APPLYING)
         self.assertEqual(stage.load()["stage"], stage.STAGE_APPLYING)
 
+    def test_security_failure_blocks_identical_update_before_downloading(self):
+        package_hash = "c" * 64
+        plan = update_api.updater.UpdatePlan(version="8.0.0", sha256=package_hash)
+        for reason in ("无法成功完成操作，因为文件包含病毒或潜在的垃圾软件。",
+                       "The file contains a virus or potentially unwanted software."):
+            stage.update(stage="failed", phase="failed", version=plan.version,
+                         sha256=package_hash, error=reason)
+            with mock.patch.object(update_api.threading, "Thread") as worker, \
+                    mock.patch.dict(update_api._dl, running=False):
+                reply = update_api._start_download(plan, auto_install=True)
+                self.assertFalse(reply["ok"])
+                worker.assert_not_called()
+                self.assertIn("保护历史", reply["message"])
+                self.assertEqual(stage.load()["sha256"], package_hash)
+                self.assertEqual(update_api.api_update_status()["phase"], "security_blocked")
+
+    def test_distinct_release_is_not_blocked_by_an_older_security_failure(self):
+        stage.update(stage="failed", phase="security_blocked", version="8.0.0", sha256="a" * 64)
+        plan = update_api.updater.UpdatePlan(version="8.0.1", sha256="b" * 64)
+        with mock.patch.object(update_api.threading, "Thread") as worker, \
+                mock.patch.dict(update_api._dl, running=False):
+            self.assertTrue(update_api._start_download(plan, auto_install=True)["ok"])
+            worker.return_value.start.assert_called_once()
+
+    def test_matching_manifest_does_not_erase_security_failure_or_allow_same_binary(self):
+        stage.update(stage="failed", phase="security_blocked", version="8.0.0",
+                     install_dir=str(self.root), sha256="a" * 64)
+        status = stage.reconcile(stage.load(), "8.0.0", str(self.root), False)
+        self.assertEqual(status["stage"], "failed")
+        plan = update_api.updater.UpdatePlan(version="8.0.1", sha256="A" * 64)
+        with mock.patch.object(update_api.threading, "Thread") as worker, \
+                mock.patch.dict(update_api._dl, running=False):
+            self.assertFalse(update_api._start_download(plan, auto_install=False)["ok"])
+            worker.assert_not_called()
+
     def test_manual_bootstrap_reconciles_old_broken_update(self):
         from core.version import VERSION
         for old_stage in (stage.STAGE_STAGED, stage.STAGE_APPLYING, stage.STAGE_FAILED):

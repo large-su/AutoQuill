@@ -28,7 +28,7 @@ if (start < 0 || blockEnd < 0) throw new Error("update block markers missing");
 const timers = [];
 const fetches = [];
 const scenario = %s;
-let question = "", closed = false;
+let question = "", closed = false, notice = "";
 let confirms = 0, alerts = 0;
 const btn = {
   disabled: false, textContent: "检查更新", title: "", dataset: {},
@@ -51,6 +51,9 @@ const jsonResponse = (value) => ({
 });
 let status = {stage: "staged", version: "5.0.6",
               auto_install: true, running_version: "5.0.5"};
+if (scenario.startsWith("blocked-"))
+  status = {...status, stage: "failed", phase: "security_blocked", error: "请查看保护历史",
+            installer_exists: true, installer: "blocked.exe", sha256: "abc"};
 const context = {
   console,
   window: {open() {}, closeSettingsPanel() { closed = true; }},
@@ -63,7 +66,7 @@ const context = {
   setInterval: (fn) => { timers.push(fn); return timers.length; },
   clearInterval() {},
   confirm: (msg) => { confirms++; question = msg; return scenario !== "rollback-cancel"; },
-  alert: () => { alerts++; },
+  alert: (message) => { alerts++; notice = message; },
   fetch: async (url, opts) => {
     fetches.push({url, method: (opts && opts.method) || "GET",
                   body: opts && opts.body && JSON.parse(opts.body)});
@@ -98,7 +101,11 @@ vm.runInNewContext(source.slice(start, end),
     elements.rollbackVersion.change();
     await elements.btnRollback.click();
     for (const timer of timers) await timer();
-  } else if (scenario === "manual") {
+  } else if (scenario === "blocked-check") {
+    await context.restoreUpdateStatus();
+    await context.checkUpdateOnStartup();
+    await context.checkUpdate();
+  } else if (scenario === "manual" || scenario === "blocked-manual") {
     await context.checkUpdate();
     for (const timer of timers) await timer();
   } else if (scenario === "startup" || scenario === "startup-error") {
@@ -108,12 +115,12 @@ vm.runInNewContext(source.slice(start, end),
     btn.disabled = true;
     btn.textContent = "下载中";
     await context.checkUpdateOnStartup();
-  } else if (scenario === "restore") {
+  } else if (scenario === "restore" || scenario === "blocked-restore") {
     await context.restoreUpdateStatus();
     for (const timer of timers) await timer();
   }
   process.stdout.write(JSON.stringify({
-    confirms, question, closed, alerts, fetches, disabled: btn.disabled,
+    confirms, question, closed, alerts, notice, fetches, disabled: btn.disabled,
     text: btn.textContent, timers: timers.length
   }));
 })().catch((e) => { console.error(e.stack || e); process.exit(1); });
@@ -133,6 +140,24 @@ vm.runInNewContext(source.slice(start, end),
 
 @unittest.skipUnless(shutil.which("node"), "Node is required for UI regression tests")
 class UpdateUiTest(unittest.TestCase):
+    def test_do_not_advertise_or_confirm_a_known_blocked_release(self):
+        got = run_ui_case("blocked-check")
+        self.assertEqual(got["confirms"], 0)
+        self.assertNotIn("发现", got["text"])
+        self.assertIn("保护历史", got["notice"])
+        self.assertFalse(any("download" in req["url"] for req in got["fetches"]))
+        newer = run_ui_case("blocked-check", {"latest": "5.0.7", "has_update": True, "current": "5.0.5"})
+        self.assertEqual(newer["confirms"], 1)
+        self.assertIn("5.0.7", newer["question"])
+
+    def test_security_block_does_not_suggest_opening_the_blocked_installer(self):
+        for scenario in ("blocked-manual", "blocked-restore"):
+            with self.subTest(scenario=scenario):
+                info = run_ui_case(scenario)
+                self.assertIn("保护历史", info["notice"])
+                self.assertNotIn("手动运行", info["notice"])
+                self.assertNotIn("blocked.exe", info["notice"])
+
     def test_rollback_shows_both_versions_and_sends_only_selected_tag_once(self):
         got = run_ui_case("rollback")
         self.assertEqual(got["confirms"], 1)

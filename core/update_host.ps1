@@ -78,10 +78,36 @@ function Write-State([hashtable]$Changes) {
     return $false
 }
 
-function Mark-Failed([string]$Message) {
-    Write-Log ('更新失败：' + $Message)
+$oldAppExited = $false
+$launchPending = $false
+
+function Mark-Failed([Exception]$Failure) {
+    $message = $Failure.Message
+    $phase = 'failed'
+    Write-Log ('更新失败：' + $message)
+    # Start-Process may wrap ERROR_VIRUS_INFECTED / ERROR_VIRUS_DELETED.
+    for ($cause = $Failure; $null -ne $cause; $cause = $cause.InnerException) {
+        if (($cause -is [ComponentModel.Win32Exception] -and $cause.NativeErrorCode -in 225, 226) -or
+            ($cause.HResult -in 0x800700E1, 0x800700E2) -or
+            $cause.Message -match '病毒或潜在的垃圾软件|virus or potentially unwanted software') {
+            $phase = 'security_blocked'
+            $message = 'Windows 安全防护阻止了程序运行。请查看 Windows 安全中心的保护历史记录，保留隔离状态，暂勿重试此安装包。'
+            break
+        }
+    }
+    if ($phase -eq 'failed' -and $launchPending -and -not [IO.File]::Exists($relaunchExe)) {
+        $phase = 'missing_program'
+        $message = '未找到主程序。请先查看 Windows 安全中心的保护历史记录，核对是否发生隔离。'
+    }
     # The original failure must not be hidden if a concurrent process holds stage.json.
-    try { [void](Write-State @{ stage = 'failed'; phase = 'failed'; error = $Message; host_pid = $PID }) } catch { }
+    try { [void](Write-State @{ stage = 'failed'; phase = $phase; error = $message; host_pid = $PID }) } catch { }
+    # Once the old UI exits it can no longer display a failure from this host.
+    if ($oldAppExited -and $env:AQ_UPDATE_READY_FILE -and -not $dryRun) {
+        try {
+            $shell = New-Object -ComObject WScript.Shell
+            [void]$shell.Popup("$message`n`n日志：$logPath", 60, 'AutoQuill 未能完成更新或重启', 48)
+        } catch { Write-Log ('无法显示更新提示：' + $_.Exception.Message) }
+    }
 }
 
 function Write-Ready {
@@ -225,6 +251,7 @@ try {
     Test-UpdateCancelled
     if (-not (Write-State @{ stage = 'applying'; phase = 'waiting'; error = ''; host_pid = $PID })) { throw '无法保存等待状态，已取消安装' }
     Wait-For-OldProcesses
+    $oldAppExited = $true
 
     if (-not $restartOnly) {
         if (-not (Write-State @{ stage = 'applying'; phase = 'installing'; host_pid = $PID })) { throw '无法保存安装状态，已取消安装' }
@@ -243,13 +270,15 @@ try {
         }
         Write-Log ('installer exit code: ' + $process.ExitCode)
         if ($process.ExitCode -ne 0) { throw ('安装程序退出码为 ' + $process.ExitCode) }
-        Test-InstalledVersion
     }
 
+    $launchPending = $true
+    if (-not $restartOnly) { Test-InstalledVersion }
     if ([string]::IsNullOrWhiteSpace($relaunchExe) -or -not (Test-Path -LiteralPath $relaunchExe -PathType Leaf)) { throw ('未找到重启程序：' + $relaunchExe) }
     if (-not (Write-State @{ stage = 'applying'; phase = 'relaunching'; host_pid = $PID })) { throw '无法保存重启状态，已取消重启' }
     $restartProcess = Start-Process -FilePath $relaunchExe -WorkingDirectory ([IO.Path]::GetDirectoryName($relaunchExe)) -PassThru -WindowStyle Normal
     Wait-For-Runtime $restartProcess.Id
+    $launchPending = $false
 
     $done = @{ stage = 'done'; phase = 'complete'; error = ''; host_pid = $PID; restarted_pid = $restartProcess.Id }
     if (-not [string]::IsNullOrWhiteSpace($expectedVersion)) { $done['installed_version'] = $expectedVersion }
@@ -262,5 +291,5 @@ try {
     }
     Write-Log '=== update host completed ==='
 } catch {
-    Mark-Failed $_.Exception.Message
+    Mark-Failed $_.Exception
 }

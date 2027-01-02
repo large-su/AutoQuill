@@ -98,7 +98,7 @@ class UpdateHostIntegrationTests(unittest.TestCase):
 
     def _run(self, *, exit_code="0", install_ok="1", dry_run=False,
              expected_hash="", expected_version="", pid=0, wait_seconds=3,
-             runtime_url="", restart_only=False, environment=None):
+             runtime_url="", restart_only=False, environment=None, prelude=""):
         log = self.temp / "apply log 中文.log"
         env = os.environ.copy()
         env.update({"AQ_FAKE_MARKER": str(self.marker), "AQ_FAKE_TARGET": str(self.target),
@@ -112,7 +112,7 @@ class UpdateHostIntegrationTests(unittest.TestCase):
             expected_sha256=expected_hash, expected_version=expected_version,
             dry_run=dry_run, restart_only=restart_only, runtime_url=runtime_url)
         host_file = self.temp / "host.ps1"
-        host_file.write_text(script, encoding="utf-8-sig")
+        host_file.write_text(prelude + "\n" + script, encoding="utf-8-sig")
         return subprocess.run([self.powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(host_file)], env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
 
     def _events(self):
@@ -129,6 +129,53 @@ class UpdateHostIntegrationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self._wait_events(2), ["installer", "relauncher"])
         self.assertEqual(self.target.read_text(encoding="utf-8"), "upgraded")
+
+    def test_blocked_relaunch_leaves_a_visible_recovery_notice(self):
+        # Simulate Windows blocking the new process. Capture the popup without opening a window.
+        popup = self.temp / "notice.txt"
+        stub = r"""
+function Start-Process([string]$FilePath) {
+    if ($FilePath -eq $installer) {
+        [IO.File]::AppendAllText($env:AQ_FAKE_MARKER, "installer`n")
+        return [PSCustomObject]@{ExitCode = 0}
+    }
+    throw [ComponentModel.Win32Exception]::new([int]$env:AQ_TEST_BLOCK_CODE, 'OS block')
+}
+function New-Object([string]$ComObject) {
+    if ($ComObject -ne 'WScript.Shell') { throw 'unexpected COM object' }
+    $shell = [PSCustomObject]@{}
+    Add-Member -InputObject $shell -MemberType ScriptMethod -Name Popup -Value {
+        param($message)
+        [IO.File]::WriteAllText($env:AQ_TEST_NOTICE, $message)
+    }
+    return $shell
+}
+"""
+        for code in (225, 226):
+            with self.subTest(code=code):
+                popup.unlink(missing_ok=True)
+                self.marker.unlink(missing_ok=True)
+                result = self._run(prelude=stub, environment={
+                    "AQ_UPDATE_READY_FILE": str(self.temp / "ready.json"),
+                    "AQ_TEST_NOTICE": str(popup), "AQ_TEST_BLOCK_CODE": str(code),
+                })
+                self.assertEqual(result.returncode, 0, result.stderr)
+                state = update_stage.load()
+                self.assertEqual((state["stage"], state["phase"]), ("failed", "security_blocked"))
+                self.assertIn("保护历史", state["error"])
+                self.assertIn("保护历史", popup.read_text(encoding="utf-8"))
+                self.assertEqual(self._events(), ["installer"])
+                self.assertTrue(self.installer.exists())
+
+    def test_missing_program_after_install_does_not_imply_confirmed_malware(self):
+        self.relauncher = self.install_dir / "absent.exe"
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = update_stage.load()
+        self.assertEqual((state["stage"], state["phase"]), ("failed", "missing_program"))
+        self.assertIn("未找到", state["error"])
+        self.assertIn("保护历史", state["error"])
+        self.assertEqual(self._events(), ["installer"])
 
     def test_failing_installer_does_not_restart_old_version_and_persists_failed(self):
         installer_copy = self.temp / "installer-copy.exe"

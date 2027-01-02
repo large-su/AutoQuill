@@ -28,6 +28,8 @@ STAGE_STAGED = "staged"          # 已下载并校验通过，即将自动安装
 STAGE_APPLYING = "applying"
 STAGE_DONE = "done"
 STAGE_FAILED = "failed"
+SECURITY_BLOCKED = "security_blocked"
+SECURITY_NOTICE = "Windows 安全防护曾拦截此安装包或主程序。请查看 Windows 安全中心的保护历史记录，保留隔离状态，暂勿重试此安装包。"
 
 # 界面文案：状态 → 人话（UI 只渲染，不自己编）
 STAGE_TEXT = {
@@ -83,6 +85,11 @@ def load() -> dict:
             return blank()
     if out["stage"] not in STAGE_TEXT:
         out["stage"] = STAGE_IDLE
+    # 旧版宿主只保存了本地化错误文本。
+    if out["stage"] == STAGE_FAILED and out["phase"] in ("", "failed"):
+        reason = out["error"].lower()
+        if "病毒或潜在的垃圾软件" in reason or "virus or potentially unwanted software" in reason:
+            out["phase"] = SECURITY_BLOCKED
     return out
 
 
@@ -105,6 +112,8 @@ def reconcile(state, version, install_dir, host_alive):
     """只核对本机上次中断的更新。调用方先排除下载中、安装启动中和仍活跃的宿主。"""
     current = state["stage"]
     if host_alive or current not in (STAGE_DOWNLOADING, STAGE_STAGED, STAGE_APPLYING, STAGE_FAILED):
+        return state
+    if current == STAGE_FAILED and state["phase"] == SECURITY_BLOCKED:
         return state
     try:
         same = bool(install_dir and state["install_dir"]) and (

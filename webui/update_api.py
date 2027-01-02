@@ -196,6 +196,8 @@ def api_update_status():
             finally:
                 _apply_lock.release()
     info = dict(state)
+    if state["stage"] == stage.STAGE_FAILED and state["phase"] == stage.SECURITY_BLOCKED:
+        info["error"] = stage.SECURITY_NOTICE
     info.update(running_version=VERSION, running_pid=os.getpid(),
                 running_install_dir=install_dir or "")
     info["stage_text"] = stage.STAGE_TEXT.get(state.get("stage"), "")
@@ -301,8 +303,13 @@ def _start_download(plan, auto_install):
     if not _apply_lock.acquire(blocking=False):
         return {"ok": False, "message": "正在安装或重启，请等待完成"}
     try:
-        if stage.load().get("stage") == stage.STAGE_APPLYING:
+        previous = stage.load()
+        if previous.get("stage") == stage.STAGE_APPLYING:
             return {"ok": False, "message": "正在安装或重启，请等待完成"}
+        if (previous["stage"] == stage.STAGE_FAILED and previous["phase"] == stage.SECURITY_BLOCKED
+                and (previous["version"] == plan.version
+                     or (plan.sha256 and previous["sha256"].lower() == plan.sha256.lower()))):
+            return {"ok": False, "message": stage.SECURITY_NOTICE}
         with _dl_lock:
             if _dl["running"]:
                 return {"ok": False, "message": "正在下载中，请稍候"}

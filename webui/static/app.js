@@ -1744,6 +1744,8 @@ async function readApiJson(r) {
   }
 }
 
+let blockedUpdate = null;
+
 async function checkUpdate() {
   const btn = $("btnUpdate");
   if (btn.disabled) return;
@@ -1754,6 +1756,10 @@ async function checkUpdate() {
   try {
     const r = await fetch("/api/update/check");
     const d = await readApiJson(r);
+    if (blockedUpdate && (d.error || d.latest === blockedUpdate.version)) {
+      alert([d.error, blockedUpdate.error].filter(Boolean).join("\n"));
+      return;
+    }
     if (d.error) {
       btn.textContent = orig;
       // 失败也要给出路：说清原因 + 上次已知结果 + 一键打开发布页
@@ -1801,6 +1807,7 @@ async function checkUpdateOnStartup() {
   _startupUpdateChecked = true;
   try {
     const info = await readApiJson(await fetch("/api/update/check"));
+    if (blockedUpdate && info.latest === blockedUpdate.version) return;
     const btn = $("btnUpdate");
     if (info.has_update && !info.error && !btn.disabled && !btn.dataset.staged && !_updTimer) {
       showAvailableUpdate(info);
@@ -1886,6 +1893,17 @@ function completedUpdateText(st) {
   return label + " v" + st.running_version;
 }
 
+function canSuggestInstaller(st) {
+  return st.installer_exists && st.sha256 && !["security_blocked", "missing_program"].includes(st.phase);
+}
+
+function rememberSecurityBlock(st) {
+  if (st.phase === "security_blocked") {
+    blockedUpdate = {version: st.version, error: st.error};
+    $("btnUpdate").classList.remove("update-available");
+  }
+}
+
 function fmtMB(n) {
   return (Number(n || 0) / 1048576).toFixed(1) + " MB";
 }
@@ -1943,8 +1961,9 @@ function pollUpdateStatus(version) {
       btn.disabled = false;
       delete btn.dataset.staged;
       btn.textContent = action + "失败";
+      rememberSecurityBlock(st);
       let msg = action + "失败：" + (st.error || "未知原因");
-      if (st.installer_exists && st.sha256) {
+      if (canSuggestInstaller(st)) {
         msg += "\n\n安装包已保留，可手动运行：\n" + st.installer;
       }
       if (st.log_tail) msg += "\n\n日志尾部：\n" + st.log_tail;
@@ -2030,12 +2049,13 @@ async function restoreUpdateStatus() {
     } else if (st.stage === "done") {
       btn.textContent = completedUpdateText(st);
     } else if (st.stage === "failed") {
+      rememberSecurityBlock(st);
       const key = "aq-update-result-" + (st.attempt_id || st.updated_at);
       if (!localStorage.getItem(key)) {
         localStorage.setItem(key, "1");
         const action = st.operation === "rollback" ? "回退" : "更新";
         alert("上次" + action + "未完成：" + st.error + "\n\n当前运行版本：v" + st.running_version
-          + (st.installer_exists && st.sha256 ? "\n安装包已保留：\n" + st.installer : ""));
+          + (canSuggestInstaller(st) ? "\n安装包已保留：\n" + st.installer : ""));
       }
     }
   } catch (e) { /* Service may still be starting; normal actions remain available. */ }
