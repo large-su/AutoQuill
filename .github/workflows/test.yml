@@ -37,12 +37,17 @@ jobs:
           python -m pip install --upgrade pip --quiet
           python -m pip install --quiet -r requirements.txt fastapi uvicorn pydantic requests httpx
 
+      - name: Install Chromium for offline DOM tests
+        if: runner.os == 'Linux'
+        # OfflineAnswerDomTest 在 Windows 使用系统 Edge，在 Linux 使用 Playwright 的无头浏览器。
+        run: python -m playwright install --with-deps --only-shell chromium
+
       - name: Prepare local-only config for tests
         # config/llm_providers.json 含用户密钥、不入库（.gitignore）；
         # CI 用占位示例文件生成，保证 config 模块可导入（单测只读不调 API）。
         run: cp config/llm_providers.example.json config/llm_providers.json
 
-      - name: Run unit tests (skip browser-dependent suites)
+      - name: Run unit tests and offline DOM tests
         shell: bash
         run: |
           set -o pipefail

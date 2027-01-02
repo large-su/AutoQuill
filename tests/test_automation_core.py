@@ -473,9 +473,8 @@ class PlannerTest(unittest.TestCase):
 
 class SchedulerTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="aq_auto_s_"))
-        self._p = mock.patch.object(paths, "DATA_ROOT", str(self.tmp))
-        self._p.start()
+        root = self.enterContext(tempfile.TemporaryDirectory(prefix="aq_auto_s_"))
+        self.enterContext(mock.patch.object(paths, "DATA_ROOT", root))
         store.save_plan(_only("full_chain", daily_cap=2))
         self.now = datetime(2026, 9, 20, 9, 0, 0)
         self.calls = []
@@ -488,11 +487,18 @@ class SchedulerTest(unittest.TestCase):
                 raise self.result
             return dict(self.result)
 
-        self.sched = AutomationScheduler(executor=fake_exec,
-                                         now_fn=lambda: self.now)
+        self.sched = AutomationScheduler(
+            executor=fake_exec, now_fn=lambda: self.now,
+            sleep_fn=lambda seconds: self.sched._stop_event.wait(seconds),
+        )
 
     def tearDown(self):
-        self._p.stop()
+        # 在切回下一例的数据目录前，确认模拟调度器已停止写入。
+        thread = self.sched._thread
+        if thread is not None:
+            self.sched.stop(cancel_running=False)
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive(), "模拟排班线程未退出")
 
     def _planned_times(self):
         """当前排班里的待执行时间点（用真实排班驱动，避免把「错过顺延」混进来）。

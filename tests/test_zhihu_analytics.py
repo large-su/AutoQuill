@@ -346,7 +346,8 @@ class OfficialAnalyticsTest(unittest.TestCase):
         sub.mkdir(parents=True)
         (static / "outside.js").write_text("secret", encoding="utf8")
         client = TestClient(server.app)
-        with mock.patch.object(server, "_STATIC_DIR", static):
+        # 与服务启动时相同，先展开 Windows 临时目录的 8.3 短路径。
+        with mock.patch.object(server, "_STATIC_DIR", static.resolve()):
             for ext, media in (("js", "application/javascript"), ("css", "text/css"),
                                ("svg", "image/svg+xml"), ("png", "image/png")):
                 (sub / f"test.{ext}").write_bytes(b"fixture")

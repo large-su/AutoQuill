@@ -34,7 +34,7 @@ class SnapshotResilienceTest(unittest.TestCase):
                         with mock.patch("workflows.creator._snapshot.data_dir", return_value=self.root):
                             result = module.load()
                         self.assertEqual(result["total"], 1)
-                        self.assertEqual(result["source_file"], str(good))
+                        self.assertEqual(Path(result["source_file"]).resolve(), good.resolve())
 
     def test_incomplete_flat_rows_do_not_break_quality_fallback(self):
         for module, prefix, valid, bad in (
@@ -47,7 +47,7 @@ class SnapshotResilienceTest(unittest.TestCase):
                 good = self.seed(prefix + "_old.json", valid, 1)
                 self.seed(prefix + "_new.json", bad, 2)
                 with mock.patch("workflows.creator._snapshot.data_dir", return_value=self.root):
-                    self.assertEqual(module.load()["source_file"], str(good))
+                    self.assertEqual(Path(module.load()["source_file"]).resolve(), good.resolve())
                 good.unlink()
                 with mock.patch("workflows.creator._snapshot.data_dir", return_value=self.root):
                     self.assertEqual(module.load()["total"], 0)
