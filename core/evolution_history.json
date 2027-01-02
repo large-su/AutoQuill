@@ -3294,7 +3294,7 @@
       ],
       "writing_code_id": "6db987b66ac15d1daa68732305aea46ccc76f59d0a1eabbf936b8fc050d28f1e",
       "provenance": "git-tag",
-      "interval_end": "2027-01-02T01:44:37+00:00"
+      "interval_end": "2027-01-02T02:17:34+00:00"
     },
     {
       "version": "8.0.0",
@@ -3303,7 +3303,7 @@
       "source_commit": null,
       "parent": "45d6d9f925521172a13fff5340f6e649e17819dd",
       "date": "2027-01-02",
-      "released_at": "2027-01-02T01:44:37+00:00",
+      "released_at": "2027-01-02T02:17:34+00:00",
       "release_time_source": "build-time-estimate",
       "summary": "v8.0.0: 统一创作和排班执行，保护草稿、设置与效果回看",
       "summaries": [
