@@ -267,6 +267,32 @@ class SecondInstanceTest(unittest.TestCase):
         self.assertEqual(calls["n"], 3)
 
 
+class InstallProbeTest(unittest.TestCase):
+    def test_offline_probe_checks_actual_bundle_without_launching_or_writing_data(self):
+        from core.version import VERSION
+        with tempfile.TemporaryDirectory() as temp, \
+             mock.patch.object(launcher, "project_root", return_value=Path(temp)), \
+             mock.patch.object(launcher, "_redirect_frozen_stdio", side_effect=AssertionError("user data access")), \
+             mock.patch.object(launcher, "acquire_single_instance", side_effect=AssertionError("instance lock")), \
+             mock.patch.object(sys, "argv", ["AutoQuill.exe", "--verify-install", VERSION]):
+            root = Path(temp) / "_internal"
+            for name in ("webui/static/index.html", "webui/static/app.js", "core/update_host.ps1"):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("ok", encoding="utf-8")
+            info = root / "build_info.json"
+            for raw in ("{", "null", "{}", '{"version":"wrong"}'):
+                info.write_text(raw, encoding="utf-8")
+                self.assertNotEqual(launcher.main(), 0)
+            info.write_text(json.dumps({"version": VERSION}), encoding="utf-8")
+            self.assertEqual(launcher.main(), 0)
+            for args in (["--verify-install"], ["--verify-install", "wrong"]):
+                with mock.patch.object(sys, "argv", ["AutoQuill.exe", *args]):
+                    self.assertNotEqual(launcher.main(), 0)
+            (root / "webui/static/app.js").unlink()
+            self.assertNotEqual(launcher.main(), 0)
+
+
 class MainGuardTest(unittest.TestCase):
     """守卫必须早于建窗口/起服务；--service 子进程不受影响。"""
 

@@ -1,11 +1,11 @@
-﻿# AutoQuill v8.0.0
+﻿# AutoQuill v8.0.1
 
 本地的**知乎故事创作助手**：自动选题 → 阅读范文并创作新故事 → 检查后写入知乎草稿。
 一键安装，无需 Python、无需命令行。
 
 | 项目 | 内容 |
 |---|---|
-| **当前版本** | v8.0.0 |
+| **当前版本** | v8.0.1 |
 | **平台** | Windows 10 / 11（x64） |
 | **发布页** | [Releases](https://github.com/large-su/AutoQuill/releases) |
 | **变更记录** | [CHANGELOG.md](CHANGELOG.md) |
@@ -87,7 +87,7 @@ AutoQuill 在本机完成四个步骤。
 **校验安装包**（可选）：同目录的 `.sha256` 文件为安装包的 SHA256 值。
 
 ```powershell
-certutil -hashfile AutoQuill-Setup-8.0.0.exe SHA256
+certutil -hashfile AutoQuill-Setup-8.0.1.exe SHA256
 ```
 
 ---
@@ -206,8 +206,9 @@ certutil -hashfile AutoQuill-Setup-8.0.0.exe SHA256
 控制台日志框实时显示；完整日志在 `%APPDATA%\AutoQuill\logs\`。
 
 **应用内更新失败怎么办？**
-安装包会保留，可在 `%APPDATA%\AutoQuill\data\update\` 找到并手动安装；
-换装过程日志写入同目录的 `apply.log`。
+先看 `%APPDATA%\AutoQuill\data\update\apply.log` 和同目录的 `apply.log.installer.log`。
+从 8.0.1 的安装包开始，安装器会在覆盖旧版之前检查新版能否启动。若检查未通过，仍可打开原版本。
+遇到 Windows 安全拦截时，请保留隔离状态，查看保护历史记录，暂勿重试同一安装包。
 
 ---
 

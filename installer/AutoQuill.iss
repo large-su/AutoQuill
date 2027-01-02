@@ -13,7 +13,7 @@
 ; ============================================================
 
 #define MyAppName "AutoQuill"
-#define MyAppVersion "8.0.0"
+#define MyAppVersion "8.0.1"
 #define MyAppPublisher "AutoQuill"
 #define MyAppExeName "AutoQuill.exe"
 
@@ -70,3 +70,5 @@ Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 {#MyAppName}"; Fla
 ; 用户数据在 %APPDATA%\AutoQuill（DATA_ROOT），与安装目录分离：
 ; 卸载（删除 {app}）不会触碰用户数据。数据目录的清理说明见 README
 ; 的「卸载」一节——本安装器刻意不做任何 [UninstallDelete] 操作。
+
+#include "install_check.iss"

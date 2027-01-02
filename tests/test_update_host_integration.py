@@ -189,7 +189,17 @@ function New-Object([string]$ComObject) {
         stage_file = Path(update_stage.stage_file())
         self.assertTrue(stage_file.exists())
         self.assertEqual(json.loads(stage_file.read_text(encoding="utf-8"))["stage"], update_stage.STAGE_FAILED)
+        self.assertEqual(update_stage.load()["phase"], "preflight_failed")
+        self.assertIn("未覆盖旧版", update_stage.load()["error"])
         self.assertTrue(self.installer.exists())
+
+    def test_blocked_preflight_does_not_retry_or_relaunch(self):
+        log = self.temp / "apply log 中文.log.installer.log"
+        log.write_text("AutoQuill preflight failed: Windows 225: blocked\n", encoding="utf-8")
+        result = self._run(exit_code="7", install_ok="0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self._events(), ["installer"])
+        self.assertEqual(update_stage.load()["phase"], "security_blocked")
 
     def test_paths_with_spaces_chinese_and_apostrophes_survive(self):
         self.data_root = self.temp / "data root 中文 'quoted'"

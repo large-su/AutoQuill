@@ -1894,7 +1894,7 @@ function completedUpdateText(st) {
 }
 
 function canSuggestInstaller(st) {
-  return st.installer_exists && st.sha256 && !["security_blocked", "missing_program"].includes(st.phase);
+  return st.installer_exists && st.sha256 && !["security_blocked", "missing_program", "preflight_failed"].includes(st.phase);
 }
 
 function rememberSecurityBlock(st) {

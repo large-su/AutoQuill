@@ -153,7 +153,11 @@ class LauncherApiTest(unittest.TestCase):
     """/api/launcher/settings：设置页读写（自启走替身，不碰真实注册表）。"""
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="aq_launcher_api_"))
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="aq_launcher_api_")))
+        # 单独运行本组时，服务会在临时数据根下首次导入配置。
+        (self.tmp / "config").mkdir()
+        sample = Path(__file__).resolve().parents[1] / "config/llm_providers.example.json"
+        (self.tmp / "config/llm_providers.json").write_bytes(sample.read_bytes())
         self._p = mock.patch.object(paths, "DATA_ROOT", str(self.tmp))
         self._p.start()
         self.reg = _FakeRegistry()

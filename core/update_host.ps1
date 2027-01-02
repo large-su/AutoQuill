@@ -80,10 +80,11 @@ function Write-State([hashtable]$Changes) {
 
 $oldAppExited = $false
 $launchPending = $false
+$prepareFailed = $false
 
 function Mark-Failed([Exception]$Failure) {
     $message = $Failure.Message
-    $phase = 'failed'
+    $phase = if ($prepareFailed) { 'preflight_failed' } else { 'failed' }
     Write-Log ('更新失败：' + $message)
     # Start-Process may wrap ERROR_VIRUS_INFECTED / ERROR_VIRUS_DELETED.
     for ($cause = $Failure; $null -ne $cause; $cause = $cause.InnerException) {
@@ -269,6 +270,13 @@ try {
             [Environment]::SetEnvironmentVariable('TMP', $originalTmp, 'Process')
         }
         Write-Log ('installer exit code: ' + $process.ExitCode)
+        if ($process.ExitCode -eq 7) {
+            $prepareFailed = $true
+            $detail = Get-Content -LiteralPath $installerLog -Tail 40 -ErrorAction SilentlyContinue |
+                Select-String -Pattern 'AutoQuill preflight failed: Windows (225|226):' | Select-Object -Last 1
+            if ($detail) { throw [ComponentModel.Win32Exception]::new([int]$detail.Matches[0].Groups[1].Value) }
+            throw ('安装准备阶段未通过，未覆盖旧版。请查看 Windows 安全中心的保护历史记录和安装日志：' + $installerLog)
+        }
         if ($process.ExitCode -ne 0) { throw ('安装程序退出码为 ' + $process.ExitCode) }
     }
 

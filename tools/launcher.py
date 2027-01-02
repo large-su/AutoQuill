@@ -1262,7 +1262,28 @@ def _message_box(title, text):
     print(f"{title}\n{text}")
 
 
+def _verify_install(expected):
+    """安装器覆盖旧版前的离线自检。只读包内资源，不启动服务或接触用户数据。"""
+    from core.version import VERSION
+    if expected != VERSION:
+        return 2
+    root = project_root() / "_internal"
+    try:
+        info = json.loads((root / "build_info.json").read_text(encoding="utf-8-sig"))
+        if not isinstance(info, dict) or info.get("version") != VERSION:
+            return 3
+        for name in ("webui/static/index.html", "webui/static/app.js", "core/update_host.ps1"):
+            if not (root / name).is_file() or not (root / name).stat().st_size:
+                return 4
+    except (OSError, ValueError):
+        return 5
+    return 0
+
+
 def main():
+    if sys.argv[1:2] == ["--verify-install"]:
+        return _verify_install(sys.argv[2]) if len(sys.argv) == 3 else 2
+
     # ★ 一键更新的换装进程：**必须在最前面分流**。本文件才是冻结态的真正入口
     #   （下面 --service 才是 main.py），只在 main.py 里判断是不够的。
     #   用环境变量而不是命令行参数：真机踩到过「参数没传到 Python 层」的情况，

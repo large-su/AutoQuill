@@ -128,7 +128,9 @@ def compile_private_installer(target_dist: Path, output: Path, target_version: s
     require(iscc.is_file(), "Inno Setup 6 ISCC.exe was not found at %s" % iscc)
     language = ROOT / "installer" / "languages" / "ChineseSimplified.isl"
     icon = ROOT / "assets" / "AutoQuill.ico"
-    require(language.is_file() and icon.is_file(), "production Inno language/icon assets are missing")
+    preflight = ROOT / "installer" / "install_check.iss"
+    require(language.is_file() and icon.is_file() and preflight.is_file(),
+            "production Inno language/icon assets or install preflight are missing")
     output.mkdir(parents=True, exist_ok=True)
     app_id = "{{%s}" % str(uuid.uuid4()).upper()
     iss = output / "private-update.iss"
@@ -156,8 +158,10 @@ RestartApplications=no
 Name: \"chinesesimplified\"; MessagesFile: \"%s\"
 [Files]
 Source: \"%s\\*\"; DestDir: \"{app}\"; Flags: recursesubdirs ignoreversion
+#include \"%s\"
 """ % (target_version, app_id, inno_escape(output), inno_escape(output),
-         inno_escape(icon), inno_escape(language), inno_escape(target_dist)), encoding="utf-8")
+         inno_escape(icon), inno_escape(language), inno_escape(target_dist),
+         inno_escape(preflight)), encoding="utf-8")
     say("compiling private Inno installer")
     subprocess.run([str(iscc), str(iss)], cwd=output, check=True)
     installer = output / "private-update.exe"
@@ -171,6 +175,24 @@ def sha256(path: Path) -> str:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def verify_rejection(target: Path, root: Path, installed: Path, env: dict) -> None:
+    """Reject a mismatched package before any file in the previous installation changes."""
+    bad = compile_private_installer(target, root / "mismatch", "0.0.0")
+    log = root / "mismatch.log"
+    def snapshot():
+        return {p.relative_to(installed): sha256(p) for p in installed.rglob("*") if p.is_file()}
+    original = snapshot()
+    attempt = subprocess.run(
+        [str(bad), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCANCEL",
+         f"/LOG={log}", f"/DIR={installed}"],
+        env=env, cwd=root, timeout=90, creationflags=subprocess.CREATE_NO_WINDOW)
+    require(attempt.returncode == 7, f"expected preflight rejection, got {attempt.returncode}")
+    require(b"AutoQuill preflight failed: Self-check exit code 2" in log.read_bytes(),
+            "expected a version mismatch from the new launcher")
+    require(original == snapshot(), "rejected installer changed the previous installation")
+    say("PASS: mismatched release rejected before modifying any installed file")
 
 
 def status_url(port: int) -> str:
@@ -270,12 +292,27 @@ def run(target_dist: Path, report: Path | None, old_dist: Path | None = None,
             data_dir.mkdir()
             sentinel = data_dir / "must-survive.txt"
             sentinel.write_text("private user data", encoding="utf-8")
-            environment = os.environ.copy()
-            environment.update({"AQ_DATA_DIR": str(data_dir), "AQ_WEB_PORT": str(port)})
+            environment = {k: v for k, v in os.environ.items()
+                           if not k.startswith(("AQ_", "AUTOQUILL_", "GH_", "GITHUB_"))}
+            for name in ("APPDATA", "LOCALAPPDATA", "TEMP", "TMP"):
+                (root / name).mkdir()
+                environment[name] = str(root / name)
+            environment.update(AQ_DATA_DIR=str(data_dir), AQ_WEB_PORT=str(port), AQ_DISABLE_WARMUP="1",
+                               NO_PROXY="localhost,127.0.0.1")
+            plan = data_dir / "data/state/automation/plan.json"
+            plan.parent.mkdir(parents=True)
+            plan.write_text('{"enabled":false,"schedule_mode":"independent","tasks":{}}', encoding="utf-8")
+            (data_dir / "config").mkdir()
+            shutil.copyfile(old_dist_for_install / "_internal/config/llm_providers.example.json",
+                            data_dir / "config/llm_providers.json")
+            verify_rejection(target_dist, root, install_dir, environment)
+            require(sentinel.read_text(encoding="utf-8") == "private user data", "probe changed data")
+            results["rejected_mismatch"] = True
             say("starting private old application")
             base = subprocess.Popen([str(install_dir / "AutoQuill.exe"), "--tray"], cwd=install_dir, env=environment)
             owned.add(base.pid)
             old_status = wait_status(port, old_version, install_dir)
+            require(Path(old_status["log"]).resolve().is_relative_to(data_dir.resolve()), "wrong data root")
             old_service = int(old_status["running_pid"])
             owned.add(old_service)
             stage = data_dir / "data" / "update" / "stage.json"
@@ -299,6 +336,11 @@ def run(target_dist: Path, report: Path | None, old_dist: Path | None = None,
             require(new_launcher > 0, "completed update has no restarted launcher PID")
             owned.add(new_launcher)
             require(not staged_installer.exists(), "installer was not removed after successful update")
+            setup_log = stage.parent / "apply.log.installer.log"
+            require(b"AutoQuill preflight OK" in setup_log.read_bytes(), "no successful startup probe")
+            require(sha256(install_dir / "AutoQuill.exe") == sha256(target_dist / "AutoQuill.exe"),
+                    "installed executable does not match the release build")
+            results["preflight_passed"] = True
             require(sentinel.read_text(encoding="utf-8") == "private user data", "private user-data sentinel changed")
             installed = json.loads((install_dir / "_internal" / "build_info.json").read_text(encoding="utf-8"))
             require(installed.get("version") == target_version, "installed manifest is not target version")
