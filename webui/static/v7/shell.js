@@ -19,6 +19,7 @@
     drafts:     { nav: "studio",     sub: "drafts" },
     workspace:  { nav: "studio",     sub: "workspace" },
     distill:    { nav: "studio",     sub: "distill" },
+    yanxuan:    { nav: "studio",     sub: "yanxuan" },
   };
 
   const NAV_META = {
@@ -44,6 +45,7 @@
         { id: "drafts",    label: "草稿箱" },
         { id: "workspace", label: "手动运行" },
         { id: "distill",   label: "文风蒸馏" },
+        { id: "yanxuan",   label: "盐选蓄水" },
       ],
     },
   };
@@ -84,6 +86,8 @@
       if (activeNav === "datacenter") {
         if (lastDcSub === "evolution" && window.AutoQuillEvolution) window.AutoQuillEvolution.resize();
         else if (window.AutoQuillDashboard) window.AutoQuillDashboard.resize();
+      } else if (activeNav === "studio" && lastStudioSub === "yanxuan" && window.AutoQuillYanxuanPool) {
+        window.AutoQuillYanxuanPool.resize();
       }
     }, 170);
   }
@@ -149,7 +153,7 @@
 
     // Inside Studio: show active studio sub-pane
     if (activeNav === "studio") {
-      ["relay", "drafts", "workspace", "distill"].forEach((s) => {
+      ["relay", "drafts", "workspace", "distill", "yanxuan"].forEach((s) => {
         const el = $("studio-pane-" + s);
         if (el) el.hidden = (s !== sub);
       });

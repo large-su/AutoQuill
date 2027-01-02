@@ -5,6 +5,20 @@
 较大更新递增次版本，日常小更新递增修订版本。
 版本号以 `core/version.py` 为唯一事实来源（发布 tag 为 `v<VERSION>`）。
 
+## v8.1.0 — 2027-01-02
+
+### Added
+
+- **创作工坊新增「盐选蓄水」看板与后台轻扫引擎（`core/yanxuan_pool.py`、`workflows/creator/yanxuan_scanner.py`、`webui/yanxuan_pool_api.py`、`webui/static/v7/yanxuan_pool.js`、`webui/static/v7/yanxuan_pool.css`）**：
+  - 将「扫盘蓄水」与「择优收录」正式拆为两步：后台低频拟人轮扫仅采集知乎盐选列表元数据并落盘至 `%APPDATA%/AutoQuill/data/reference_corpus/yanxuan_pool.json`（不抓取正文、不改动本地参考库 SQLite），在线择优收录与字形核验继续由 Agent 配合完成，支持一键复制带当前筛选参数的收录指令。
+  - 提供「日常轻扫（榜单 + 今日必读 + 3 轮动态推荐池轮扫）」与「深度补扫（6 轮动态推荐池 + 可选最多 5 个关键词检索）」两种模式；支持分轮增量检查点保存、HTTP/业务码 429 与风控提示即刻熔断保护、浏览器席位短租及自动化排班窗口提前让路避让。
+  - 新增可视化蓄水统计界面：5 张核心 KPI 卡片（累计已扫、本地库已录入与重合率、待收高赞/新锐存货、待收万赞爆款、最近一次新扫增量）、按年份已录入 vs 待收热度堆叠柱图、历次扫盘增量明细表与趋势图，以及与本地 SQLite 实时对账去重的多维度可筛选分页清单（状态/年份含 2027 与未知/最低赞数/综合排序/关键词检索）。
+- **新增 30 项专项离线回归测试（`tests/test_yanxuan_pool.py`）**，覆盖池模型与去重对账、雷区精确过滤、429 熔断、排班缓存让路、增量检查点恢复、FastAPI 路由、PyInstaller 打包资产与前端状态机异步竞态保护。
+
+### Changed
+
+- `webui/static/v7/shell.js`、`webui/static/app.js` 与 `webui/static/index.html` 在「创作工坊」顶部二级标签接入「盐选蓄水」，并同步登记 PyInstaller 隐藏导入（`installer/AutoQuill.spec`）。
+
 ## v8.0.4 — 2027-01-02
 
 ### Fixed

@@ -124,10 +124,11 @@ def _register_apis(app):
     """每个领域声明自己的路由，主服务统一装配。保留旧 server.api_* 调用。"""
     from . import (api_feedback, api_library, api_runs, api_settings, api_setup,
                    automation_api, dashboard_api, drafts_api, evolution_api,
-                   launcher_api, relay_api, update_api)
+                   launcher_api, relay_api, update_api, yanxuan_pool_api)
 
     for module in (api_settings, api_setup, api_library, api_runs, api_feedback, evolution_api,
-                   automation_api, launcher_api, relay_api, update_api, dashboard_api, drafts_api):
+                   automation_api, launcher_api, relay_api, update_api, dashboard_api, drafts_api,
+                   yanxuan_pool_api):
         app.include_router(module.router)
     for module in (api_library, api_runs, api_settings, api_setup):
         for name, handler in vars(module).items():

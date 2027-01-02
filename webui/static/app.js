@@ -1097,6 +1097,9 @@ const views = {
   drafts: { desc: "预览/筛选/批量删除知乎草稿（不含发布）", css: "drafts-mode", enter: loadDrafts },
   workspace: { desc: "故事生成主流程：选题、提取、生成、批量运行", init() { loadConfig(); loadStories(); } },
   distill: { desc: "扩展模块：采集作者样本 → 提炼文风签名", init: loadProfileSources },
+  yanxuan: { desc: "盐选元数据扫盘蓄水、与本地参考库实时对账及统计看板",
+    enter: () => window.AutoQuillYanxuanPool && window.AutoQuillYanxuanPool.enter(),
+    leave: () => window.AutoQuillYanxuanPool && window.AutoQuillYanxuanPool.leave() },
 };
 window.currentLeftMode = "automation";
 

@@ -1,11 +1,11 @@
-﻿# AutoQuill v8.0.4
+﻿# AutoQuill v8.1.0
 
 本地的**知乎故事创作助手**：自动选题 → 阅读范文并创作新故事 → 检查后写入知乎草稿。
 一键安装，无需 Python、无需命令行。
 
 | 项目 | 内容 |
 |---|---|
-| **当前版本** | v8.0.4 |
+| **当前版本** | v8.1.0 |
 | **平台** | Windows 10 / 11（x64） |
 | **发布页** | [Releases](https://github.com/large-su/AutoQuill/releases) |
 | **变更记录** | [CHANGELOG.md](CHANGELOG.md) |
@@ -87,7 +87,7 @@ AutoQuill 在本机完成四个步骤。
 **校验安装包**（可选）：同目录的 `.sha256` 文件为安装包的 SHA256 值。
 
 ```powershell
-certutil -hashfile AutoQuill-Setup-8.0.4.exe SHA256
+certutil -hashfile AutoQuill-Setup-8.1.0.exe SHA256
 ```
 
 ---

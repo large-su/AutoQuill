@@ -27,6 +27,8 @@ _RELAY_SAVE = {"status": "idle", "progress": "", "count": 0, "target": 1,
 _ADMISSION_LOCK = threading.RLock()
 _LOGIN = {"status": "idle"}
 _ACCOUNT_CHECK = {"status": "idle"}
+# 仅获取 Cookie 和关键词搜索期间占位，HTTP 扫盘不占用浏览器。
+_YANXUAN_SCAN = {"status": "idle"}
 
 # 知乎登录态失效标记：抓取/删除链路发现页面跳登录页时置位，任一操作成功后清除。
 # api_setup 的 /api/setup/status 会把它带给前端（首启引导据此提示重新登录）。
@@ -52,6 +54,7 @@ def zhihu_login_stale():
 _TASK_LABELS = (
     (_LOGIN, "登录引导"),
     (_ACCOUNT_CHECK, "账号检查"),
+    (_YANXUAN_SCAN, "盐选扫盘"),
     (_DASH_REFRESH, "看板刷新"),
     (_DASH_OFFICIAL, "官方数据同步"),
     (_DASH_DEL, "看板删除"),

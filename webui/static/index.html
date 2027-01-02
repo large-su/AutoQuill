@@ -10,6 +10,7 @@
 <link rel="stylesheet" href="v7/automation.css">
 <link rel="stylesheet" href="dashboard.css">
 <link rel="stylesheet" href="v7/studio.css">
+<link rel="stylesheet" href="v7/yanxuan_pool.css">
 </head>
 <body>
 <script src="echarts.min.js"></script>
@@ -42,7 +43,7 @@
 
     <div class="v7-nav-group">
       <div class="v7-nav-sec">创作工具</div>
-      <button type="button" class="v7-nav-item" data-nav="studio" title="创作工坊（人工接力 / 草稿箱 / 手动运行 / 文风蒸馏）">
+      <button type="button" class="v7-nav-item" data-nav="studio" title="创作工坊（人工接力 / 草稿箱 / 手动运行 / 文风蒸馏 / 盐选蓄水）">
         <span class="v7-nav-ico">✍</span>
         <span class="v7-nav-label">创作工坊</span>
         <span class="v7-nav-badge" id="navRelayBadge" hidden></span>
@@ -58,6 +59,7 @@
       <option value="drafts">草稿箱素材</option>
       <option value="workspace">工作台</option>
       <option value="distill">作者蒸馏</option>
+      <option value="yanxuan">盐选蓄水</option>
     </select>
     <div id="leftModeDesc" hidden aria-hidden="true"></div>
 
@@ -842,6 +844,187 @@
             </div>
           </div>
         </div>
+
+        <!-- 3E · 盐选蓄水（只扫元数据蓄水 + 本地参考库实时对账统计） -->
+        <div class="studio-yx-wrap" id="studio-pane-yanxuan" hidden>
+          <!-- 1. 顶部控制 Hero -->
+          <div class="yx-hero">
+            <div class="yx-hero-top">
+              <div class="yx-hero-left">
+                <div class="yx-title-row">
+                  <span class="yx-title"><span>🌊</span><span>盐选蓄水池</span></span>
+                  <span class="yx-guard-pill" id="yxGuardPill"><span class="dot"></span><span>读取排班状态…</span></span>
+                </div>
+                <div class="yx-subtitle">仅后台轻扫盐选元数据蓄水并与本地参考库实时对账去重（不抓正文）；择优收录与字形校验由 Agent 在线配合完成。</div>
+              </div>
+              <div class="yx-hero-actions">
+                <div class="yx-mode-switch" id="yxModeSwitch" role="group" aria-label="扫盘模式">
+                  <button type="button" class="yx-mode-btn sel" data-mode="light" title="榜单 + 今日必读 + 3 轮大家在看动态轮扫（约 3–4 分钟）">日常轻扫</button>
+                  <button type="button" class="yx-mode-btn" data-mode="deep" title="榜单 + 6 轮动态轮扫 + 可选题材关键词检索（约 6–8 分钟）">深度补扫</button>
+                </div>
+                <button type="button" class="btn primary sm" id="btnYxScanStart">🌊 开始扫盘蓄水</button>
+                <button type="button" class="btn danger-outline sm" id="btnYxScanStop" hidden>■ 安全停止</button>
+                <button type="button" class="btn ghost sm" id="btnYxCopyPrompt" title="复制给 Agent 的择优收录提示词">📋 复制收录指令</button>
+                <button type="button" class="btn ghost sm" id="btnYxRefresh" title="与本地参考库重新对账">↻</button>
+              </div>
+            </div>
+
+            <div class="yx-deep-row" id="yxDeepRow" hidden>
+              <label for="yxKeywords">关键词补扫（可选）</label>
+              <input type="text" id="yxKeywords" placeholder="逗号分隔，最多 5 个，例如：宫斗, 弹幕, 真假千金">
+              <span class="yx-deep-tip">留空则只做 6 轮动态推荐池轮扫，不打开浏览器搜索。</span>
+            </div>
+
+            <div class="yx-scan-banner" id="yxScanBanner" hidden>
+              <div class="yx-scan-head">
+                <span class="yx-scan-msg" id="yxScanMsg">准备扫盘…</span>
+                <div class="yx-scan-metrics" id="yxScanMetrics"></div>
+              </div>
+              <div class="yx-bar-track"><div class="yx-bar-fill" id="yxScanFill"></div></div>
+            </div>
+          </div>
+
+          <!-- 2. 5 张核心 KPI 卡 -->
+          <div class="yx-kpi-grid">
+            <div class="yx-kpi k-total">
+              <div class="yx-kpi-label"><span>蓄水池累计已扫</span><span class="yx-kpi-tag">唯一卡</span></div>
+              <div class="yx-kpi-val" id="yxKpiTotal">—</div>
+              <div class="yx-kpi-sub" id="yxKpiTotalSub">加载中…</div>
+            </div>
+            <div class="yx-kpi k-archived">
+              <div class="yx-kpi-label"><span>本地库已录入</span><span class="yx-kpi-tag" id="yxKpiArchivedTag">实时对账</span></div>
+              <div class="yx-kpi-val" id="yxKpiArchived">—</div>
+              <div class="yx-kpi-sub" id="yxKpiArchivedSub">加载中…</div>
+            </div>
+            <div class="yx-kpi k-pending">
+              <div class="yx-kpi-label"><span>待收高赞存货</span><span class="yx-kpi-tag" title="≥1,000赞，或发表18天内≥500赞">高赞/新锐</span></div>
+              <div class="yx-kpi-val" id="yxKpiPending">—</div>
+              <div class="yx-kpi-sub" id="yxKpiPendingSub">加载中…</div>
+            </div>
+            <div class="yx-kpi k-hot">
+              <div class="yx-kpi-label"><span>待收万赞爆款</span><span class="yx-kpi-tag">头部精品</span></div>
+              <div class="yx-kpi-val" id="yxKpiHot">—</div>
+              <div class="yx-kpi-sub" id="yxKpiHotSub">加载中…</div>
+            </div>
+            <div class="yx-kpi k-delta">
+              <div class="yx-kpi-label"><span>最近一次新扫出</span><span class="yx-kpi-tag" id="yxKpiDeltaTag">—</span></div>
+              <div class="yx-kpi-val" id="yxKpiDelta">—</div>
+              <div class="yx-kpi-sub" id="yxKpiDeltaSub">加载中…</div>
+            </div>
+          </div>
+
+          <!-- 3. 双图可视化行：年份分布 + 历次扫盘增量 -->
+          <div class="yx-analytics-grid">
+            <div class="yx-card">
+              <div class="yx-card-head">
+                <div class="yx-card-title"><span>📊</span><span>按年份 · 已录入 vs 待收热度分布</span></div>
+                <span class="yx-card-sub">点击柱子或下方年份胶囊可直筛明细</span>
+              </div>
+              <div class="yx-chart-box" id="yxChartYear"></div>
+              <div class="yx-year-strip" id="yxYearStrip"></div>
+            </div>
+
+            <div class="yx-card">
+              <div class="yx-card-head">
+                <div class="yx-card-title"><span>📈</span><span>每次扫盘新增记录</span></div>
+                <div class="yx-mode-switch" id="yxRunsSwitch" role="group" aria-label="记录视图">
+                  <button type="button" class="yx-mode-btn sel" data-rv="table">记录明细</button>
+                  <button type="button" class="yx-mode-btn" data-rv="chart">增量趋势</button>
+                </div>
+              </div>
+              <div class="yx-runs-wrap" id="yxRunsTableWrap">
+                <table class="yx-runs-tbl">
+                  <thead>
+                    <tr>
+                      <th>时间</th>
+                      <th>模式</th>
+                      <th class="num">新扫卡</th>
+                      <th class="num">新达标</th>
+                      <th class="num">新万赞</th>
+                      <th>状态</th>
+                    </tr>
+                  </thead>
+                  <tbody id="yxRunsTbody">
+                    <tr><td colspan="6" class="yx-empty">加载中…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="yx-chart-box" id="yxChartRuns" hidden></div>
+            </div>
+          </div>
+
+          <!-- 4. 可筛选蓄水池故事明细 -->
+          <div class="yx-card">
+            <div class="yx-card-head">
+              <div class="yx-card-title"><span>🗂</span><span>蓄水池明细清单（与本地 SQLite 实时对账）</span></div>
+              <div class="yx-controls">
+                <select id="yxMinLikes" aria-label="最低赞数筛选">
+                  <option value="0" selected>赞数不限</option>
+                  <option value="500">≥ 500 赞</option>
+                  <option value="1000">≥ 1,000 赞</option>
+                  <option value="5000">≥ 5,000 赞</option>
+                  <option value="10000">≥ 10,000 赞</option>
+                </select>
+                <select id="yxSort" aria-label="排序方式">
+                  <option value="composite" selected>年份 + 热度综合</option>
+                  <option value="likes">赞同数最高</option>
+                  <option value="newest">发表日期最新</option>
+                  <option value="recent_seen">最近扫到</option>
+                </select>
+                <input type="text" id="yxSearch" placeholder="搜索书名 / 标签 / 简介…">
+              </div>
+            </div>
+
+            <div class="yx-filter-row">
+              <div class="yx-pills" id="yxStatusPills">
+                <button type="button" class="yx-pill sel" data-st="qualifying">待收高赞 <span class="cnt">0</span></button>
+                <button type="button" class="yx-pill" data-st="latest_new">本次新扫 <span class="cnt">0</span></button>
+                <button type="button" class="yx-pill" data-st="archived">已入库 <span class="cnt">0</span></button>
+                <button type="button" class="yx-pill" data-st="candidate_all">全部未收 <span class="cnt">0</span></button>
+                <button type="button" class="yx-pill" data-st="low_likes">低赞 <span class="cnt">0</span></button>
+                <button type="button" class="yx-pill" data-st="blocked">雷区排除 <span class="cnt">0</span></button>
+                <button type="button" class="yx-pill" data-st="all">全部 <span class="cnt">0</span></button>
+              </div>
+              <div class="yx-pills" id="yxYearPills">
+                <button type="button" class="yx-pill sel" data-yr="all">全部年份</button>
+                <button type="button" class="yx-pill" data-yr="2027">2027</button>
+                <button type="button" class="yx-pill" data-yr="2026">2026</button>
+                <button type="button" class="yx-pill" data-yr="2025">2025</button>
+                <button type="button" class="yx-pill" data-yr="2024">2024</button>
+                <button type="button" class="yx-pill" data-yr="2023">2023</button>
+                <button type="button" class="yx-pill" data-yr="2022">2022</button>
+                <button type="button" class="yx-pill" data-yr="older">更早</button>
+                <button type="button" class="yx-pill" data-yr="unknown">未知</button>
+              </div>
+            </div>
+
+            <div class="yx-tbl-wrap">
+              <table class="yx-tbl">
+                <thead>
+                  <tr>
+                    <th>书名 / 开篇简介</th>
+                    <th>状态</th>
+                    <th>预估发表</th>
+                    <th class="num">赞同 / 日涨</th>
+                    <th>题材标签</th>
+                    <th>来源</th>
+                  </tr>
+                </thead>
+                <tbody id="yxCardsTbody">
+                  <tr><td colspan="6" class="yx-empty">正在读取蓄水池…</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="yx-pager">
+              <span id="yxPagerInfo">第 1 / 1 页 · 共 0 篇</span>
+              <div class="yx-pager-btns">
+                <button type="button" class="btn ghost xs" id="btnYxPrev" disabled>← 上一页</button>
+                <button type="button" class="btn ghost xs" id="btnYxNext" disabled>下一页 →</button>
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
     </main>
 
@@ -1262,5 +1445,6 @@
 <script src="automation.js"></script>
 <script src="evolution.js"></script>
 <script src="relay.js"></script>
+<script src="v7/yanxuan_pool.js"></script>
 </body>
 </html>
