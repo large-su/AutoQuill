@@ -138,6 +138,35 @@ process.stdout.write(JSON.stringify(context.roundTrip));
         self.assertEqual([w["start"] for w in publish["windows"]], ["12:00", "18:00"])
         self.assertTrue(plan["tasks"]["full_chain"]["enabled"])
 
+    def test_progress_card_explains_inventory_and_waiting_slots(self):
+        runner = r"""
+const fs = require('fs'), vm = require('vm');
+const elements = {autoProgress: {innerHTML: ''}};
+const context = {
+  console, $: id => elements[id] || null,
+  esc: value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+  formatWindows: windows => (windows || []).map(w => w.start + '–' + w.end).join('、'),
+  document: {activeElement: null},
+};
+vm.createContext(context);
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8') + `
+autoData = {now: '2027-01-02T12:00:00', plan: {schedule_mode: 'independent'},
+  schedule: [{type: 'publish_drafts', status: 'planned', planned_at: ''}],
+  summary: {in_window: true, done_total: 0, plan_total: 3, rescheduled: 0,
+    per_type: {publish_drafts: {implemented: true, enabled: true, lane: 1,
+      label: '发布草稿', unit: '篇', done: 0, cap: 3, min_gap_minutes: 60,
+      windows: [{start: '18:00', end: '23:00'}], available: 0, scheduled: 2, waiting: 1}}}};
+renderAutoProgress();`, context, {timeout: 1000});
+process.stdout.write(elements.autoProgress.innerHTML);
+"""
+        proc = subprocess.run([self.node, "-e", runner, self.script], capture_output=True,
+                              text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("可发库存 0 篇", proc.stdout)
+        self.assertIn("已安排 2 篇", proc.stdout)
+        self.assertIn("等待 1 篇", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

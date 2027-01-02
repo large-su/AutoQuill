@@ -247,6 +247,37 @@ def pending_publications(account):
     return pending
 
 
+def draft_inventory(day, day_data):
+    """返回可自动发布篇数和占用的总库位。草稿箱总数不能直接当作可发稿数。"""
+    from core import evolution, progress
+
+    missing = day_data.get("missing_drafts") or {}
+    drafts = [(qid, digest, saved) for qid, digest, saved in evolution.pending_writing_inventory()
+              if missing.get(qid) != digest]
+    try:
+        pending = pending_publications("") if drafts else {}
+    except RuntimeError:
+        # 台账暂时不可读时先保留名额。实际发布还会按站点当前账号再次核对。
+        return 0, len(drafts)
+    eligible = sum(digest not in pending.get(qid, ()) for qid, digest, _ in drafts)
+    snap = progress.load(day)
+    at, total = "", len(drafts)
+    if snap and snap.extra.get("draft_count_known", snap.drafts_pending > 0):
+        at, total = snap.at, snap.drafts_pending
+    full = day_data.get("stock_full") or {}
+    if full.get("at", "") > at:
+        at, total = full["at"], full["count"]
+    if at:
+        # 校核是在发布前完成的，只更新此后新增和实际发出的篇数。新稿可能由用户手动启动创作。
+        completed = [j for j in day_data.get("schedule", ()) if j.get("status") == "done"
+                     and not j.get("dry_run") and (j.get("finished_at") or "") > at]
+        added = {qid for qid, _, saved in drafts if saved[:19] > at}
+        added.update(j["produced_qid"] for j in completed if j.get("produced_qid"))
+        total += len(added) - sum(j.get("type") == "publish_drafts" for j in completed)
+        total = max(0, total)
+    return min(eligible, total), total
+
+
 def done_counts(day: str) -> dict:
     """当天各任务类型「已完成数量」——重启后续跑的依据（用户明确要求）。
 

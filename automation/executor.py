@@ -183,7 +183,7 @@ def _full_chain(job, should_stop=None, progress=None):
             pass
     context = st.get("context") if isinstance(st.get("context"), dict) else {}
     if context.get("skipped"):
-        return job_result(STATUS_SKIPPED, context["skipped"])
+        return job_result(STATUS_SKIPPED, context["skipped"], stock_full=bool(context.get("stock_full")))
     qid = ""
     url = context.get("url") or ""
     if url:
@@ -301,7 +301,10 @@ def _publish_drafts(job, should_stop=None, progress=None):
             status = STATUS_SKIPPED if r.get("rehearsed") else STATUS_FAILED
             return job_result(status, r.get("detail") or "演练完成（未发布）")
         if not ok and r.get("reason") in ("empty", "edited", "pending_review"):
-            return job_result(STATUS_SKIPPED, r.get("detail") or "草稿箱里没有待发布的草稿")
+            details = {}
+            if r.get("reason") == "empty" and params.get("independent") and not job.get("dry_run"):
+                details["empty_drafts"] = options["eligible"]
+            return job_result(STATUS_SKIPPED, r.get("detail") or "草稿箱里没有待发布的草稿", **details)
         message = "已发布《%s》" % r.get("title") if ok else r.get("detail") or "发布未确认"
         if r.get("pending_review_qids"):
             message += "；另有未确认的发布，请在知乎核对问题 " + "、".join(r["pending_review_qids"])

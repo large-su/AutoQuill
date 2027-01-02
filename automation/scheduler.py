@@ -203,6 +203,15 @@ class AutomationScheduler:
         if selected:
             self._run_job(*selected)
 
+    @staticmethod
+    def _plan_day(now, plan, day_data):
+        day = now.date().isoformat()
+        if not independent.active(plan):
+            return planner.materialize_day(now, plan, day_data, store.done_counts(day))
+        stock, total = store.draft_inventory(day, day_data)
+        return planner.materialize_day(now, plan, day_data, store.done_counts(day),
+                                       stock=stock, total=total)
+
     def _prepare_tick(self):
         """关闭自动化时仍执行排好的手动作业，不补排、不恢复、不做时段收尾。"""
         with self._lock:
@@ -218,7 +227,7 @@ class AutomationScheduler:
         if enabled:
             # 先恢复同一条中断的快照任务，再按当日台账补排，避免生成第二条。
             self._recover_interrupted_feedback_refresh(now, plan, day, day_data)
-            day_data = planner.materialize_day(now, plan, day_data, store.done_counts(day))
+            day_data = self._plan_day(now, plan, day_data)
             for job in day_data["schedule"]:
                 if job.get("status") == STATUS_PLANNED:
                     self._pair_guard(now, job, day_data["schedule"])
@@ -365,7 +374,7 @@ class AutomationScheduler:
             schedule.append(current_job)
         elif finished:
             for key in ("status", "started_at", "finished_at", "note",
-                        "planned_at", "produced_qid", "paired_write_key"):
+                        "planned_at", "produced_qid", "paired_write_key", "not_before"):
                 if key in job:
                     current_job[key] = job[key]
         return current, current_job
@@ -490,6 +499,8 @@ class AutomationScheduler:
             else:
                 status = STATUS_PLANNED
                 job["planned_at"] = candidate.replace(microsecond=0).isoformat()
+                if separate:
+                    job["not_before"] = job["planned_at"]
                 reason = (f"距上次实际{label}不足 {gap:g} 分钟" if earliest > now
                           else f"当前不在{label}时段")
                 note = f"{reason}，顺延至 {candidate:%H:%M:%S}"
@@ -542,6 +553,8 @@ class AutomationScheduler:
         """被选中后可能已经被领取、改期、重排或停用，以落盘的最新状态为准。"""
         if job.get("status") != STATUS_PLANNED:
             return job_result(job.get("status"), "任务已结束或已被领取，未重复执行", ok=False)
+        if job.get("stock_wait") and not job.get("manual"):
+            return job_result(STATUS_PLANNED, "库存已变化，等待重新安排")
         if (not job.get("manual") and job.get("planned_at")
                 and datetime.fromisoformat(job["planned_at"]) > now):
             return job_result(STATUS_PLANNED, "任务已重新排班，尚未到执行时间")
@@ -554,6 +567,14 @@ class AutomationScheduler:
             job["params"] = params
         blocked = (self._pair_guard(now, job, day_data["schedule"])
                    or self._publication_guard(now, job, day, day_data, current_plan))
+        if (not blocked and job["type"] == "publish_drafts" and independent.active(current_plan)
+                and not job.get("manual") and not job.get("dry_run")):
+            # 选中到领取之间，稿件可能刚被修改、发布或转入待核实。
+            available, _ = store.draft_inventory(day, day_data)
+            if not available:
+                job.update(stock_wait=True, planned_at="", note="等待合格稿，保留当日发布名额")
+                day_data["draft_stock"] = None
+                blocked = job_result(STATUS_PLANNED, job["note"])
         if blocked:
             self._ledger_skips(now, day, day_data)
             self._save_day_if_changed(day, day_data)
@@ -588,6 +609,8 @@ class AutomationScheduler:
             if nxt.date().isoformat() != day and model.TASK_TYPES[job["type"]].get("job_mode") == "fixed_daily":
                 return job_result(STATUS_SKIPPED, "浏览器被占用，当日未采集")
             job["planned_at"] = nxt.replace(microsecond=0).isoformat()
+            if independent.active(plan, job["type"]):
+                job["not_before"] = job["planned_at"]
             job["note"] = (job.get("note") or "") + "（浏览器被占用，顺延）"
             return job_result(STATUS_PLANNED, str(exc))
         except NeedHuman as exc:
@@ -605,6 +628,18 @@ class AutomationScheduler:
         task = job["type"]
         status = result.get("status") or (STATUS_DONE if result.get("ok") else STATUS_FAILED)
         message = result.get("message") or ""
+        if (status == STATUS_SKIPPED and independent.active(plan, task)
+                and not (job.get("manual") or job.get("dry_run") or result.get("no_retry"))):
+            # 站点确认没有可发稿或库位。原班次退回等待，不生成失败重试，不重复探测同一批空稿。
+            if task == "publish_drafts" and "empty_drafts" in result:
+                day_data.setdefault("missing_drafts", {}).update(result["empty_drafts"])
+                status = STATUS_PLANNED
+            elif task == "full_chain" and result.get("stock_full"):
+                day_data["stock_full"] = {"at": now.isoformat(timespec="seconds"), "count": plan["stock_limit"]}
+                status = STATUS_PLANNED
+            if status == STATUS_PLANNED:
+                job.update(stock_wait=True, planned_at="", note="")
+                day_data["draft_stock"] = None
         previous = job.get("note") or ""
         note = previous + " " + message if status == STATUS_PLANNED else message or previous
         job.update(status=status, finished_at=now.replace(microsecond=0).isoformat(), note=note[:200])
@@ -704,7 +739,10 @@ class AutomationScheduler:
         if task_type and not dry_run:
             self._clear_circuit_breakers(day, task_type)
         plan = store.load_plan()
-        day_data = planner.materialize_day(now, plan, store.load_day(day), store.done_counts(day))
+        day_data = store.load_day(day)
+        # 已有今天的有效排班时，演练只追加自己的任务，不借机刷新或挪动正式班次。
+        if not dry_run or not day_data["schedule"] or day_data.get("plan_hash") != planner.plan_fingerprint(plan):
+            day_data = self._plan_day(now, plan, day_data)
         schedule = day_data["schedule"]
         when = now + timedelta(seconds=3)
         if dry_run:
@@ -715,12 +753,14 @@ class AutomationScheduler:
             schedule.append(target)
         else:
             candidates = (job for job in schedule if job.get("status") == STATUS_PLANNED
-                          and job.get("planned_at") and not job.get("dry_run")
+                          and (job.get("planned_at") or (task_type and job.get("stock_wait")))
+                          and not job.get("dry_run")
                           and (not task_type or job.get("type") == task_type))
-            target = min(candidates, key=lambda job: job["planned_at"], default=None)
+            target = min(candidates, key=lambda job: job["planned_at"] or "9999", default=None)
             if target is None:
                 return {"ok": False, "message": "没有可提前执行的作业（配额已用完或该任务未启用）"}
             target["planned_at"] = when.replace(microsecond=0).isoformat()
+            target.pop("stock_wait", None)
             target["note"] = (target.get("note") or "") + "（手动立即执行）"
         target["manual"] = True
         if not self._save_day_if_changed(day, day_data):
@@ -746,8 +786,7 @@ class AutomationScheduler:
         day = now.strftime("%Y-%m-%d")
         plan = store.load_plan()
         day_data = store.load_day(day)
-        day_data = planner.materialize_day(now, plan, day_data,
-                                           store.done_counts(day))
+        day_data = self._plan_day(now, plan, day_data)
         summary = planner.summarize(now, plan, day_data)
         with self._lock:
             running = dict(self._running_job) if self._running_job else None

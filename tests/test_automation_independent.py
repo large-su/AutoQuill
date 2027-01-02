@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from automation import independent, model, planner, store
 from automation.scheduler import AutomationScheduler
-from core import paths
+from core import evolution, paths, progress
 
 
 WRITE = "full_chain"
@@ -29,6 +29,107 @@ def slots(data, task):
 
 
 class IndependentPlanningTest(unittest.TestCase):
+    def test_three_from_empty_stock_every_publication_has_a_draft(self):
+        plan = plan_for(write={"time_mode": "random"},
+                        publish={"time_mode": "random", "daily_cap": 3})
+        for n in range(30):
+            now = TODAY + timedelta(days=n)
+            data = planner.materialize_day(now, plan, {})
+            jobs = sorted(data["schedule"], key=lambda j: j["planned_at"])
+            self.assertEqual(len(jobs), 6)
+            balance = 0
+            for job in jobs:
+                self.assertTrue(job["planned_at"])
+                balance += 1 if job["type"] == WRITE else -1
+                self.assertGreaterEqual(balance, 0, (now, jobs))
+            self.assertEqual(balance, 0)
+
+    def test_reserve_the_last_publication_and_make_room_at_stock_limit(self):
+        cfg = {"daily_cap": 3, "min_gap_minutes": 60,
+               "windows": [{"start": "14:00", "end": "16:15"}]}
+        plan = plan_for(write=cfg, publish=cfg, stock_limit=1)
+        for stock, pair in [(0, [WRITE, PUBLISH]), (1, [PUBLISH, WRITE])]:
+            data = planner.materialize_day(TODAY, plan, {}, stock=stock)
+            jobs = sorted(data["schedule"], key=lambda j: j["planned_at"])
+            self.assertEqual([j["type"] for j in jobs], pair * 3)
+            self.assertEqual([j["planned_at"][11:16] for j in jobs],
+                             ["14:00", "14:15", "15:00", "15:15", "16:00", "16:15"])
+            before = [j["planned_at"] for j in jobs]
+            planner.materialize_day(TODAY.replace(hour=12), plan, data, stock=stock)
+            self.assertEqual([j["planned_at"] for j in jobs], before)
+
+    def test_only_existing_stock_can_be_published_before_writing_opens(self):
+        plan = plan_for(write={"windows": [{"start": "18:00", "end": "22:00"}]},
+                        publish={"windows": [{"start": "12:00", "end": "14:00"}]})
+        data = planner.materialize_day(TODAY, plan, {}, stock=1)
+        self.assertEqual(sum(bool(j["planned_at"]) for j in slots(data, PUBLISH)), 1)
+        self.assertEqual(len(slots(data, WRITE)), 3)
+        summary = planner.summarize(TODAY, plan, data)["per_type"][PUBLISH]
+        self.assertEqual((summary["available"], summary["scheduled"], summary["waiting"]), (1, 1, 1))
+        planner.materialize_day(TODAY.replace(hour=11), plan, data, stock=2)
+        self.assertTrue(all(j["planned_at"] for j in slots(data, PUBLISH)))
+        self.assertEqual(len(slots(data, PUBLISH)), 2)
+
+    def test_existing_day_loses_stock_without_losing_a_slot_or_changing_quota(self):
+        plan = plan_for(write={"daily_cap": 1, "windows": [{"start": "14:00", "end": "17:00"}]},
+                        publish={"daily_cap": 1})
+        data = planner.materialize_day(TODAY, plan, {}, stock=1)
+        pub, = slots(data, PUBLISH)
+        pub["planned_at"] = DAY + "T12:00:00"
+        keys = [j["key"] for j in data["schedule"]]
+        planner.materialize_day(TODAY.replace(hour=12), plan, data, stock=0)
+        self.assertGreaterEqual(pub["planned_at"][11:13], "18")
+        self.assertEqual([j["key"] for j in data["schedule"]], keys)
+        self.assertFalse(planner.due_jobs(TODAY.replace(hour=12), data, plan))
+
+    def test_upgrade_recovers_only_confirmed_empty_attempts_from_today(self):
+        plan = plan_for(write={"daily_cap": 1, "time_mode": "random"},
+                        publish={"daily_cap": 2, "time_mode": "random"})
+        data = planner.materialize_day(TODAY, plan, {})
+        data.pop("draft_stock", None)
+        empty, review = slots(data, PUBLISH)
+        empty.update(status="skipped", note="草稿箱里没有可发布的草稿", planned_at=DAY + "T00:01:00")
+        review.update(status="skipped", note="上次发布待核对", planned_at=DAY + "T00:05:00")
+        now = TODAY.replace(minute=10)
+        for _ in range(2):
+            planner.materialize_day(now, plan, data, stock=0)
+        recovered, = slots(data, PUBLISH)
+        self.assertNotIn(recovered["key"], (empty["key"], review["key"]))
+        self.assertEqual(empty["status"], "skipped")
+        self.assertGreater(recovered["planned_at"], slots(data, WRITE)[0]["planned_at"])
+
+    def test_ledger_partial_completion_and_no_double_deduction_of_current_stock(self):
+        plan = plan_for(write={"enabled": False}, publish={"daily_cap": 3})
+        data = planner.materialize_day(TODAY, plan, {}, stock=3)
+        planner.materialize_day(TODAY, plan, data, {PUBLISH: 1}, stock=2)
+        self.assertEqual(len(slots(data, PUBLISH)), 2)
+        self.assertTrue(all(j["planned_at"] for j in slots(data, PUBLISH)))
+
+    def test_no_catchup_does_not_resurrect_a_missed_writing(self):
+        plan = plan_for(write={"daily_cap": 1, "windows": [{"start": "08:00", "end": "08:30"}]},
+                        publish={"daily_cap": 1}, catch_up="none")
+        data = planner.materialize_day(TODAY, plan, {}, stock=0)
+        now = TODAY.replace(hour=10)
+        planner.materialize_day(now, plan, data, stock=0)
+        planner.apply_catch_up(now, plan, data)
+        self.assertFalse(slots(data, WRITE))
+        self.assertTrue(slots(data, PUBLISH)[0]["stock_wait"])
+        self.assertFalse(planner.next_job(now, data))
+
+    def test_actual_completion_repositions_the_next_write_and_publication_together(self):
+        cfg = {"time_mode": "random", "daily_cap": 2, "min_gap_minutes": 60}
+        plan = plan_for(write=cfg, publish=cfg)
+        data = planner.materialize_day(TODAY, plan, {}, stock=0)
+        first, second = slots(data, WRITE)
+        sent, pending = slots(data, PUBLISH)
+        first.update(status="done", finished_at=DAY + "T10:40:00")
+        sent.update(status="done", finished_at=DAY + "T10:45:00")
+        second["planned_at"] = DAY + "T11:00:00"
+        pending["planned_at"] = DAY + "T11:15:00"
+        planner.materialize_day(TODAY.replace(hour=10, minute=46), plan, data, stock=0)
+        self.assertGreaterEqual(second["planned_at"], DAY + "T11:40:00")
+        self.assertGreaterEqual(pending["planned_at"], DAY + "T11:55:00")
+
     def test_next_window_reschedules_a_missed_lunch_without_publishing_in_the_gap(self):
         plan = plan_for(write={"enabled": False}, publish={"time_mode": "peak", "daily_cap": 1},
                         catch_up="next_window")
@@ -148,10 +249,142 @@ class IndependentDispatchTest(unittest.TestCase):
         self.addCleanup(override.stop)
         self.now = TODAY
         self.calls = []
-        def execute(job, **kwargs):
-            self.calls.append(job.copy())
-            return {"ok": True, "status": "done", "units": 1, "qid": "1000"}
-        self.scheduler = AutomationScheduler(executor=execute, now_fn=lambda: self.now)
+        self.scheduler = AutomationScheduler(executor=self.execute, now_fn=lambda: self.now)
+
+    def save_draft(self, qid):
+        name = f"test-{qid}.md"
+        text = f"第{qid}号稿件。"
+        with patch.object(evolution, "_code_id", return_value="fixture"), \
+                patch.object(evolution, "_now", return_value=self.now.isoformat()):
+            evolution.record_generation(name, text, settings={}, studio_meta={"strategy": "v730"})
+            evolution.record_draft(f"https://www.zhihu.com/question/{qid}", name,
+                                   story_text=text, rendered_html=f"<p>{text}</p>")
+
+    def execute(self, job, **kwargs):
+        self.calls.append(job.copy())
+        if job["type"] == WRITE:
+            qid = str(1000 + len(self.calls))
+            self.save_draft(qid)
+        else:
+            qid, digest = next(iter(evolution.pending_writing_drafts().items()))
+            evolution.record_publication({"ok": True, "qid": qid, "draft_content_fingerprint": digest})
+        return model.job_result("done", "完成", units=1, qid=qid)
+
+    def advance(self):
+        self.scheduler._tick()
+        job = planner.next_job(self.now, store.load_day(DAY))
+        if job:
+            self.now = max(self.now, datetime.fromisoformat(job["planned_at"]))
+        return job
+
+    def test_real_ticks_three_writes_three_publications_through_restart(self):
+        store.save_plan(plan_for(write={"time_mode": "random"},
+                                 publish={"time_mode": "random", "daily_cap": 3}))
+        for _ in range(3):
+            self.assertTrue(self.advance())
+        self.scheduler = AutomationScheduler(executor=self.execute, now_fn=lambda: self.now)
+        for _ in range(4):
+            self.advance()
+        self.assertEqual(store.done_counts(DAY), {WRITE: 3, PUBLISH: 3})
+        self.assertEqual(len(self.calls), 6)
+        self.assertFalse(evolution.pending_writing_drafts())
+
+    def test_online_empty_then_new_draft_preserves_slot_without_repeated_attempts(self):
+        self.save_draft("101")
+        store.save_plan(plan_for(write={"daily_cap": 1, "windows": [{"start": "15:00", "end": "17:00"}]},
+                                 publish={"daily_cap": 1}))
+        self.scheduler._tick()
+        data = store.load_day(DAY)
+        pub, = slots(data, PUBLISH)
+        pub["planned_at"] = DAY + "T12:00:00"
+        store.save_day(DAY, data)
+        self.now = TODAY.replace(hour=12)
+        empty = model.job_result("skipped", "已被移除", empty_drafts=evolution.pending_writing_drafts())
+        with patch.object(self.scheduler, "_execute", return_value=empty) as execute:
+            for _ in range(3):
+                self.scheduler._tick()
+            execute.assert_called_once()
+        self.assertFalse(store.done_counts(DAY))
+        self.assertEqual(self.advance()["type"], WRITE)
+        self.assertEqual(self.advance()["key"], pub["key"])
+        self.assertGreaterEqual(self.now.hour, 18)
+        self.assertIsNone(self.advance())
+        self.assertEqual(store.done_counts(DAY), {WRITE: 1, PUBLISH: 1})
+
+    def test_manual_stock_and_pending_submissions_do_not_fill_publication_slots(self):
+        self.save_draft("101")
+        self.save_draft("102")
+        digest = evolution.pending_writing_drafts()["101"]
+        store.append_ledger({"day": DAY, "type": PUBLISH, "key": "prior", "status": "running",
+                             "publication_pending": {"qid": "101", "fingerprint": digest}})
+        progress.save(progress.build_snapshot(day=DAY, at=DAY + "T00:01:00", draft_payload={"count": 4}))
+        self.assertEqual(store.draft_inventory(DAY, {}), (1, 4))
+        progress.save(progress.build_snapshot(day=DAY, at=DAY + "T00:02:00", draft_payload={"count": 0}))
+        self.assertEqual(store.draft_inventory(DAY, {}), (0, 0))
+        self.now = TODAY.replace(hour=1)
+        self.save_draft("103")
+        self.assertEqual(store.draft_inventory(DAY, {}), (1, 1))
+
+    def test_publish_only_empty_does_not_poll_website_and_releases_when_saved(self):
+        store.save_plan(plan_for(write={"enabled": False}, publish={"daily_cap": 1}))
+        self.now = TODAY.replace(hour=12)
+        self.assertIsNone(self.advance())
+        self.assertEqual(self.scheduler.status()["summary"]["per_type"][PUBLISH]["waiting"], 1)
+        self.save_draft("100")
+        self.assertTrue(self.advance() or self.calls)
+        self.advance()
+        self.assertEqual(store.done_counts(DAY), {PUBLISH: 1})
+
+    def test_draft_edited_between_selection_and_claim_keeps_the_publication(self):
+        self.save_draft("101")
+        store.save_plan(plan_for(write={"enabled": False}, publish={"daily_cap": 1}))
+        self.advance()
+        selected = self.scheduler._prepare_tick()
+        self.assertIsNotNone(selected)
+        evolution.mark_changed_draft("101", evolution.pending_writing_drafts()["101"])
+        self.scheduler._run_job(*selected)
+        self.assertFalse(self.calls)
+        remaining, = slots(store.load_day(DAY), PUBLISH)
+        self.assertTrue(remaining["stock_wait"])
+        self.assertFalse(remaining["planned_at"])
+
+    def test_stock_full_at_execution_gives_the_publication_priority_then_writes(self):
+        self.save_draft("101")
+        store.save_plan(plan_for(write={"daily_cap": 1, "time_mode": "random"},
+                                 publish={"daily_cap": 1, "time_mode": "random"}, stock_limit=2))
+        self.scheduler._tick()
+        data = store.load_day(DAY)
+        slots(data, WRITE)[0]["planned_at"] = DAY + "T10:00:00"
+        slots(data, PUBLISH)[0]["planned_at"] = DAY + "T12:00:00"
+        store.save_day(DAY, data)
+        self.now = TODAY.replace(hour=10)
+        full = model.job_result("skipped", "库存满", stock_full=True)
+        with patch.object(self.scheduler, "_execute", return_value=full):
+            self.scheduler._tick()
+        self.assertEqual(self.advance()["type"], PUBLISH)
+        self.assertEqual(self.advance()["type"], WRITE)
+        self.assertIsNone(self.advance())
+        self.assertEqual(store.done_counts(DAY), {WRITE: 1, PUBLISH: 1})
+
+    def test_late_writing_and_retry_do_not_use_up_the_publication(self):
+        store.save_plan(plan_for(write={"daily_cap": 1, "time_mode": "random"},
+                                 publish={"daily_cap": 1, "time_mode": "random"}, catch_up="same_day"))
+        self.scheduler._tick()
+        data = store.load_day(DAY)
+        slots(data, WRITE)[0]["planned_at"] = DAY + "T10:00:00"
+        slots(data, PUBLISH)[0]["planned_at"] = DAY + "T10:15:00"
+        store.save_day(DAY, data)
+        self.now = TODAY.replace(hour=10)
+        with patch.object(self.scheduler, "_execute", return_value=model.job_result("failed", "写作超时")):
+            self.scheduler._tick()
+        self.assertEqual(self.advance()["type"], WRITE)
+        self.assertGreaterEqual(self.now, TODAY.replace(hour=10, minute=20))
+        self.scheduler._tick()
+        self.now += timedelta(minutes=45)
+        self.assertFalse(store.done_counts(DAY).get(PUBLISH))
+        self.assertEqual(self.advance()["type"], PUBLISH)
+        self.assertIsNone(self.advance())
+        self.assertEqual(store.done_counts(DAY), {WRITE: 1, PUBLISH: 1})
 
     def test_new_install_starts_disabled_legacy_plan_preserves_existing_schedule(self):
         fresh = store.load_plan()

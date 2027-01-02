@@ -345,19 +345,29 @@ def record_draft(question_url, story_file, title='', *, story_text=None, rendere
 
 def pending_writing_drafts():
     """Oldest saved first. An empty mapping never permits a fallback to an arbitrary draft."""
+    return {qid: digest for qid, digest, _ in pending_writing_inventory()}
+
+
+def pending_writing_inventory():
+    """调度和实际发布使用同一份合格稿清单。状态轮询只读精简的不可变结果。"""
     with _LOCK:
-        data, _ = _load()
-        if not data:
-            return {}
-        created = {g['id'] for g in data['generations'] if (g.get('studio_meta') or {}).get('strategy')}
-        pending = {}
-        for draft in data['drafts']:
-            qid = draft.get('qid')
-            pending.pop(qid, None)
-            if (qid and draft.get('generation_id') in created and draft.get('content_fingerprint')
-                    and not any(draft.get(k) for k in ('public', 'publication_receipt_at', 'changed_at'))):
-                pending[qid] = draft['content_fingerprint']
-        return pending
+        return _cached_inventory(_stat(_path()), _revision)
+
+
+@lru_cache(maxsize=1)
+def _cached_inventory(fingerprint, revision):
+    data, _ = _load()
+    if not data:
+        return ()
+    created = {g['id'] for g in data['generations'] if (g.get('studio_meta') or {}).get('strategy')}
+    pending = {}
+    for draft in data['drafts']:
+        qid = draft.get('qid')
+        pending.pop(qid, None)
+        if (qid and draft.get('generation_id') in created and draft.get('content_fingerprint')
+                and not any(draft.get(k) for k in ('public', 'publication_receipt_at', 'changed_at'))):
+            pending[qid] = (qid, draft['content_fingerprint'], draft.get('observed_at') or '')
+    return tuple(pending.values())
 
 
 def mark_changed_draft(qid, expected):

@@ -198,7 +198,7 @@ def build_snapshot(*, day, published_payload=None, draft_payload=None,
         at=at or datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
         published=tuple(items),
         source=source,
-        extra=dict(extra or {}),
+        extra={"draft_count_known": drafts is not None, **(extra or {})},
     )
 
 

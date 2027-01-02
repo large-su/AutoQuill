@@ -241,13 +241,18 @@ function renderAutoProgress() {
     const jobs = (st.schedule || []).filter(function (j) { return j.type === t; });
     const jstatus = jobs.length ? (AUTO_STATUS_TEXT[jobs[0].status] || jobs[0].status) : "未排班";
     const when = (jobs.length && jobs[0].planned_at) ? autoClock(jobs[0].planned_at) : "-";
+    const coordination = [];
+    if (Number.isFinite(m.available)) coordination.push("可发库存 " + m.available + " 篇");
+    if (Number.isFinite(m.scheduled)) coordination.push("已安排 " + m.scheduled + " 篇");
+    if (m.waiting > 0) coordination.push("等待 " + m.waiting + " 篇");
     const desc = fixedDaily
       ? ("每天 " + esc(m.at || "23:00") + " 到点串行刷新 · "+ jstatus)
       : single
       ? ("窗口 " + esc((m.window || {}).start || "-") + "–" + esc((m.window || {}).end || "-")
          + " · " + jstatus + " " + when)
       : ("窗口 " + esc(formatWindows(m.windows || [m.window || {}]))
-         + " · 间隔 ≥ " + m.min_gap_minutes + " 分钟");
+         + " · 间隔 ≥ " + m.min_gap_minutes + " 分钟"
+         + (coordination.length ? "<br>" + esc(coordination.join(" · ")) : ""));
     html += "<div class=\"auto-pcard\">"
       + "<div class=\"l\">" + esc(m.label) + "</div>"
       + "<div class=\"v\">" + value + "</div>"
@@ -767,7 +772,7 @@ function renderLanes(plan, per) {
     const mode = cfg.time_mode || (plan.schedule_mode === "offpeak_peak" ? (index ? "peak" : "offpeak") : "custom");
     const spans = cfg.windows?.length ? cfg.windows : [cfg.window || plan.window || {start:"08:00",end:"23:30"}];
     const title = index ? "发布时间" : "创作时间";
-    const desc = index ? "最早保存的合格稿先公开。没有稿件就等下一班。" : "选题并写入知乎草稿箱，暂不公开。";
+    const desc = index ? "最早保存的合格稿先公开。缺稿时保留发布名额，等创作完成后再发。" : "选题并写入知乎草稿箱，暂不公开。";
     const badge = legacy ? "预览" : cfg.enabled ? "今日 " + (autoData.today_caps?.[t] ?? m.cap ?? cap) + " 篇" : "已关闭";
     const options = {offpeak:"API 低峰时段",peak:"午间与晚间",random:"全天随机",custom:"自定义时段"};
     const note = !legacy && cfg.enabled && cap > m.max_per_day ? `<p class="auto-task-note warn">当前时段和间隔最多容纳 ${m.max_per_day} 篇。</p>` : "";

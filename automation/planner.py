@@ -547,7 +547,7 @@ def _avoid_peak_jobs(when, start, end, jobs):
                key=lambda t: abs(t - when), default=None)
 
 
-def _build_schedule(day, plan, schedule=None, counters=None, not_before=None):
+def _build_schedule(day, plan, schedule=None, counters=None, not_before=None, *, stock=None, total=None):
     """生成当天作业列表（含去碰撞）。
 
     「今天已经做了多少」有两个来源，取较大者（避免重复计）：
@@ -565,7 +565,7 @@ def _build_schedule(day, plan, schedule=None, counters=None, not_before=None):
     pair_jobs = {}
     if independent.active(plan):
         pair_jobs = independent.build_jobs(day, plan, schedule, counters, not_before,
-                                           plan_fingerprint(plan))
+                                           plan_fingerprint(plan), stock, total)
     elif plan.get("schedule_mode") == "offpeak_peak":
         pair_jobs = _build_peak_jobs(day, plan, schedule, counters, not_before)
     elif _pair_write_enabled(plan):
@@ -696,7 +696,7 @@ def _fit_independent(jobs, pending, plan):
     return jobs
 
 
-def materialize_day(now, plan, day_data, done_counts=None):
+def materialize_day(now, plan, day_data, done_counts=None, *, stock=None, total=None):
     """确保当日排班存在且与当前计划一致；返回更新后的 day_data。
 
     三种情况：
@@ -709,16 +709,24 @@ def materialize_day(now, plan, day_data, done_counts=None):
     if (not day_data) or day_data.get("date") != day:
         day_data = day_state(day, plan_hash=fingerprint, counters=done_counts)
     changed = day_data.get("plan_hash") != fingerprint
+    inventory_changed = (stock, total) != (day_data.get("draft_stock"), day_data.get("draft_total"))
     if independent.active(plan):
         day_data["today_caps"] = {t: independent.daily_cap(day, plan, t)
                                   for t in INDEPENDENT_TASKS}
+        if (not changed and day_data.get("schedule") and "draft_stock" not in day_data
+                and plan["tasks"]["publish_drafts"]["enabled"]):
+            independent.recover_empty_slots(day, plan, day_data)
+        day_data.update(draft_stock=stock, draft_total=total)
     else:
         day_data.pop("today_caps", None)
+        day_data.pop("draft_stock", None)
+        day_data.pop("draft_total", None)
     # 台账/线上计数随执行推进，不只在首次建日状态时读取。
     counters = day_data.setdefault("counters", {})
     for task_type, count in (done_counts or {}).items():
         counters[task_type] = max(int(counters.get(task_type) or 0), int(count))
-    if changed or not day_data.get("schedule"):
+    rebuild = changed or not day_data.get("schedule")
+    if rebuild:
         keep = [j for j in day_data.get("schedule", [])
                 if j.get("status") in _CONSUMED or j.get("type") not in TASK_TYPES
                 # 固定任务失败需要保留责任；待执行项会按新的 at 重排。
@@ -726,7 +734,7 @@ def materialize_day(now, plan, day_data, done_counts=None):
                     and j.get("status") != STATUS_PLANNED)]
         day_data["schedule"] = keep + _build_schedule(day, plan, keep,
                                                        day_data.get("counters") or {},
-                                                       not_before=now)
+                                                       not_before=now, stock=stock, total=total)
         day_data["plan_hash"] = fingerprint
         day_data.setdefault("notes", []).append(
             "%s 按最新计划重排（保留已完成 %d 项）" % (now.strftime("%H:%M"), len(keep)))
@@ -734,18 +742,23 @@ def materialize_day(now, plan, day_data, done_counts=None):
     # 否则界面还挂着 3 个永远不会执行的「待执行」（2026-09-28 用户反馈的
     # 「后面还规划着 3 篇，甚至排到时间轴之外」）。不影响已完成/执行中/手动作业。
     day_data["schedule"] = _trim_over_quota(now, plan, day_data, done_counts)
+    if not rebuild and independent.active(plan):
+        # 先让补做策略处理过期班次，尤其不能把「不补做」的任务重新排回今天。
+        cutoff = (now - timedelta(minutes=CATCH_UP_GRACE_MINUTES)).isoformat()
+        if not any(j.get("status") == STATUS_PLANNED and j.get("type") in INDEPENDENT_TASKS
+                   and j.get("planned_at") and j["planned_at"] <= cutoff
+                   and not j.get("manual") and not j.get("dry_run") for j in day_data["schedule"]):
+            independent.coordinate(now, plan, day_data["schedule"], stock, total,
+                                   refresh=inventory_changed)
     day_data["schedule"] = _deconflict(day_data["schedule"], plan=plan)
     return day_data
 
 
 def _trim_over_quota(now, plan, day_data, done_counts):
-    """配额已满时，把还没执行的「待执行」作业标成跳过（带原因）。
+    """仅清理超过配额的自动待执行项。
 
-    ★ 判据是 `已完成 >= 配额`（不是 >）：配额的语义是「今天最多做 N 件」，
-      做满之后剩下的待执行作业永远不会被执行，留在时间轴上只会误导用户
-      （2026-09-28 用户反馈：「后面还规划着 3 篇」——那天线上已 10 篇 = 配额 10）。
-    ★ 只动 status=planned 且非手动/非演练的作业；done / running / skipped /
-      needs_human 一律不碰。
+    独立排班每班一篇，站点校核到新增发布时便可扣除多余班次，优先保留有时间的班次。
+    其它模式沿用达到上限后才清理的规则。
     """
     if not done_counts:
         return day_data.get("schedule", [])
@@ -757,19 +770,20 @@ def _trim_over_quota(now, plan, day_data, done_counts):
         if cap <= 0:
             continue
         done = int(counters.get(task_type, 0))
-        if done < cap:
+        if done < cap and not independent.active(plan, task_type):
             continue                    # 配额没满：这些待执行作业是合法排班
-        # 配额的语义是「今天最多做 N 件」：做满即止，剩下的待执行一律退场。
-        # （计数可能已超发——线上校核把误报的失败补了回来——那更该止住。）
         rows = sorted(
             [j for j in schedule
              if j.get("type") == task_type and j.get("status") == STATUS_PLANNED
              and not j.get("manual") and not j.get("dry_run")],
-            key=lambda j: str(j.get("planned_at") or ""))
-        for job in rows:
+            key=lambda j: str(j.get("planned_at") or "9999"))
+        available = max(0, cap - done)
+        for job in rows[available:]:
             job["status"] = STATUS_SKIPPED
+            job.pop("stock_wait", None)
             job["finished_at"] = now.strftime("%Y-%m-%dT%H:%M:%S")
-            job["note"] = label % (task_type, done, cap)
+            job["note"] = (label % (task_type, done, cap) if not available
+                           else f"今天已完成 {done}/{cap}，剩余 {available} 篇已安排")
             day_data.setdefault("notes", []).append(
                 "%s %s：%s" % (now.strftime("%H:%M"), task_type, job["note"]))
     return schedule
@@ -872,10 +886,14 @@ def apply_catch_up(now, plan, day_data):
                 if later is not None:
                     job.update(planned_at=later.replace(microsecond=0).isoformat(),
                                caught_up=True, note="错过原时间点，已顺延到下一时段")
+                    job["not_before"] = job["planned_at"]
                     continue
             job["status"] = STATUS_SKIPPED
             job["note"] = ("错过时间点（策略：不补做）" if policy == "none"
                            else "错过时间点，今天已无后续时段")
+    if independent.active(plan):
+        independent.coordinate(now, plan, day_data["schedule"], day_data.get("draft_stock"),
+                               day_data.get("draft_total"))
     day_data["schedule"] = _deconflict(day_data["schedule"], plan=plan)
     return day_data
 
@@ -957,6 +975,8 @@ def plan_retry(now, plan, day_data, failed_job, delay_minutes=20, *, probe=False
     key = next(slot_keys(day_data["date"], task_type, sched, len(same), kind="retry"))
     job = scheduled_job(task_type, key, when, failed_job.get("params"),
                         note="失败补位（当日配额未完成）")
+    if independent.active(plan, task_type):
+        job["not_before"] = job["planned_at"]
     sched.append(job)
     if task_type == "full_chain":
         # 先写后发：撰写失败补位后，原本等待它产出的发布槽位改指向补位作业，
@@ -1177,8 +1197,12 @@ def summarize(now, plan, day_data):
         }
         if independent.active(plan, task_type):
             minutes, limit = independent.capacity(now.date().isoformat(), cfg, min_gap)
+            waiting = sum(1 for j in schedule if j.get("type") == task_type
+                          and j.get("status") == STATUS_PLANNED and j.get("stock_wait"))
             per_type[task_type].update(windows=cfg["windows"], window_minutes=minutes,
-                                       max_per_day=limit)
+                                       max_per_day=limit, scheduled=pending - waiting, waiting=waiting)
+            if task_type == "publish_drafts":
+                per_type[task_type]["available"] = day_data.get("draft_stock")
     # 倒计时/进度只算主时间轴上的任务（单次任务有自己的轴，混在一起会误导）
     nxt = next_job(now, day_data, main_only=True)
     active_types = [v for v in per_type.values()

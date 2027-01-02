@@ -3425,20 +3425,21 @@
       "writing_files_changed": [],
       "writing_code_id": "ac926840751e201415e27c0100727153729764fc1e0314d5234c73999f9b8c68",
       "provenance": "git-tag",
-      "interval_end": "2027-01-02T06:37:40+00:00"
+      "interval_end": "2027-01-02T14:37:51+08:00"
     },
     {
       "version": "8.0.3",
       "tag": "v8.0.3",
-      "commit": null,
-      "source_commit": null,
+      "commit": "105a29b26b8273fb26a75e967a61c276b55500d2",
+      "source_commit": "105a29b26b8273fb26a75e967a61c276b55500d2",
       "parent": "18425d721983c11fc6545254ebeb08e2fde77049",
       "date": "2027-01-02",
-      "released_at": "2027-01-02T06:37:40+00:00",
-      "release_time_source": "build-time-estimate",
-      "summary": "v8.0.3: 修复元宝登录误判和思考后空回复，分开写作目标与收稿下限",
+      "released_at": "2027-01-02T14:37:51+08:00",
+      "release_time_source": "git-commit",
+      "summary": "v8.0.3: 修复元宝登录误判和思考后空回复，分开写作目标与收稿下限；v8.0.2: 修复常规创作次数失效和元宝长时间空稿停滞",
       "summaries": [
-        "v8.0.3: 修复元宝登录误判和思考后空回复，分开写作目标与收稿下限"
+        "v8.0.3: 修复元宝登录误判和思考后空回复，分开写作目标与收稿下限",
+        "v8.0.2: 修复常规创作次数失效和元宝长时间空稿停滞"
       ],
       "changed_file_count": 36,
       "changed_files": [
@@ -3486,6 +3487,47 @@
         "core/story_studio.py",
         "workflows/workflow_generation.py"
       ],
+      "writing_code_id": "9d5dd9d2d83573af19098aee6e63392114c63dfbfb2a345f780c27bb4325ed43",
+      "provenance": "git-tag",
+      "interval_end": "2027-01-02T07:24:18+00:00"
+    },
+    {
+      "version": "8.0.4",
+      "tag": "v8.0.4",
+      "commit": null,
+      "source_commit": null,
+      "parent": "105a29b26b8273fb26a75e967a61c276b55500d2",
+      "date": "2027-01-02",
+      "released_at": "2027-01-02T07:24:18+00:00",
+      "release_time_source": "build-time-estimate",
+      "summary": "v8.0.4: 按可发布库存协调创作与发布时间，保留当日缺稿名额",
+      "summaries": [
+        "v8.0.4: 按可发布库存协调创作与发布时间，保留当日缺稿名额"
+      ],
+      "changed_file_count": 19,
+      "changed_files": [
+        "CHANGELOG.md",
+        "README.md",
+        "automation/executor.py",
+        "automation/independent.py",
+        "automation/planner.py",
+        "automation/scheduler.py",
+        "automation/store.py",
+        "core/evolution.py",
+        "core/evolution_history.json",
+        "core/progress.py",
+        "core/version.py",
+        "docs/DEVELOPER.md",
+        "installer/AutoQuill.iss",
+        "tests/test_automation_independent.py",
+        "tests/test_automation_ui.py",
+        "tests/test_independent_stock.py",
+        "webui/static/automation.js",
+        "webui/static/index.html",
+        "workflows/runner.py"
+      ],
+      "change_kind": "engineering",
+      "writing_files_changed": [],
       "writing_code_id": "9d5dd9d2d83573af19098aee6e63392114c63dfbfb2a345f780c27bb4325ed43",
       "provenance": "working-tree",
       "pending": true,

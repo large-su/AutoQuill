@@ -22,6 +22,7 @@ OVERALL_LIMIT = 900.0
 # 批量模式（Web 通道）单篇需 3-5 分钟，10 篇两两并行约 20-25 分钟；
 # 若沿用 900s 一刀切总时长会被误杀（正常推进也会超时中断）。
 OVERALL_LIMIT_BATCH = 3600.0
+_UNKNOWN_STOCK = "未能核实草稿数量，本次暂缓创作"
 
 log = logging.getLogger(__name__)
 
@@ -225,7 +226,7 @@ class TaskRunner:
         raw = read_raw(browser)
         count = parse_draft_count((raw or {}).get("drafts"))
         if count is None:
-            return "未能核实草稿数量，本次暂缓创作"
+            return _UNKNOWN_STOCK
         if count >= limit:
             return f"草稿箱已有 {count} 篇，达到库存上限 {limit} 篇，本次暂停创作"
         return ""
@@ -287,7 +288,7 @@ class TaskRunner:
             if spec.mode == "single" and spec.stock_limit > 0:
                 reason = self._inventory_skip(spec.stock_limit)
                 if reason:
-                    self.last_context = {"skipped": reason}
+                    self.last_context = {"skipped": reason, "stock_full": reason != _UNKNOWN_STOCK}
                     return reason
             if requires_model and not mixed:
                 self._preflight(active_route)
