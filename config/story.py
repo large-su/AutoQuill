@@ -144,9 +144,10 @@ STORY_STUDIO_ENABLE = True
 # 双路由严格隔离（v6.6）：网页模式与 API 模式完全分立，禁止隐式混用或静默降级。
 ROUTE_ISOLATION_STRICT = True
 STORY_STUDIO_HYBRID_API_AUX = False
-STORY_STUDIO_MAX_POLISH_ROUNDS = 1
+# 兼容旧配置的显式修订上限。通常只用「常规创作尝试」控制首稿和修订。
+STORY_STUDIO_MAX_POLISH_ROUNDS = None
 STORY_STUDIO_DEADLINE_SECONDS = 480
-# 统一直接起草，至多一次定向修订。网页和 API 各自使用用户选择的通道。
+# 网页发送总额独立计算，包含构思、首稿和修订。
 WEB_STORY_MAX_SENDS = 3
 STORY_STUDIO_MAX_WEB_SENDS = WEB_STORY_MAX_SENDS
 WEB_MAX_ACTIVE_PAGES = 1

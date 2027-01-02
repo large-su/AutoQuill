@@ -25,6 +25,7 @@ from core.originality import (local_signals, mandated_opening_issue,
 from core.recent_names import recent_character_names
 from core.story_length import (budget_instruction, explicit_range_issue,
                                resolve_studio_length_policy)
+from core.task_context import WebReplyStalled, WebResponseInterrupted
 from core.story_text import (_quoted_mask, count_chapter_headings,
                              is_chapter_heading_line, story_content_issues)
 from core.writing_strategies import PLANNED, m3_sample, planning_prompt, references_for
@@ -1369,6 +1370,8 @@ class _Candidate:
             else:
                 reason = "；".join(self.soft + self.low_scores) or "全文复核仍有已核实的问题"
         if structural:
+            if reason and reason != "；".join(structure):
+                reason = "；".join([reason, *structure])
             log.warning("Studio 结构与篇幅门暂缓发布：%s", "；".join(structure))
         if strict and not hold:
             log.info("Studio 影子检查记录了严格模式下会暂缓的稿件")
@@ -1470,12 +1473,16 @@ def local_prompt_context(author=None, author_profile=None):
     )
 
 
-def run_story_studio(title, ref_answer="", author=None, *, author_profile=None, topic_tags=()):
+def run_story_studio(title, ref_answer="", author=None, *, author_profile=None, topic_tags=(),
+                     attempts_used=0):
     """Select once, write once, then check and optionally revise that same story."""
     from core.reference_corpus import record_exemplar_used
     from core.writing_choice import current_strategy
 
     calls = _StudioCalls()
+    attempt_limit = max(1, settings.STORY_GENERATE_MAX_ATTEMPTS)
+    if settings.STORY_STUDIO_MAX_POLISH_ROUNDS is not None:
+        attempt_limit = min(attempt_limit, 1 + max(0, settings.STORY_STUDIO_MAX_POLISH_ROUNDS))
     strategy = current_strategy()
     references = references_for(strategy, title, topic_tags, ref_answer)
     texts = tuple(item["full_content"] for item in references)
@@ -1488,7 +1495,16 @@ def run_story_studio(title, ref_answer="", author=None, *, author_profile=None, 
     elif strategy == "v720" and texts:
         attribution["execution_mode"] = f"{channel}_m3"
     log.info("Studio %s %s，参考 %d 篇", channel, strategy, len(texts))
-    raw = _write_draft(calls, strategy, title, texts, local_prompt_context(author, author_profile))
+    try:
+        raw = _write_draft(calls, strategy, title, texts, local_prompt_context(author, author_profile))
+    except WebReplyStalled as exc:
+        # Only a confirmed, empty draft can release a random slot for a fresh attempt.
+        # Preflight, login, rate limits, revisions and publishing never enter this path.
+        if not calls.web:
+            raise
+        raw = None
+        calls.last_error, calls.last_error_no_retry = str(exc), True
+        attribution["empty_stall"] = attempt_limit > 1
     if not raw:
         result = _generation_failed_result(
             calls, local_only=calls.web, exemplar_source=source, reference_count=len(texts),
@@ -1504,18 +1520,34 @@ def run_story_studio(title, ref_answer="", author=None, *, author_profile=None, 
 
     best = evaluate(raw)
     polished = False
-    if (settings.STORY_STUDIO_MAX_POLISH_ROUNDS > 0 and best.needs_polish()
-            and calls.available("polish")):
+    latest = best
+    attempts = attempts_used + 1
+    while attempts < attempt_limit and best.needs_polish() and calls.available("polish"):
+        # 首次可润色。额外机会只修影响交稿的问题，不为一般建议反复改写。
+        if attempts > attempts_used + 1 and not (best.hard or best.structural or best.below_floor):
+            break
         issues = best.hard + best.soft + best.low_scores
-        same_session = calls.web and calls.can_reuse_writer_session()
+        same_session = calls.web and latest is best and calls.can_reuse_writer_session()
         prompt = build_polish_prompt(title, "" if same_session else best.story, issues, best.review)
-        revision = calls.send("polish", prompt)
-        if revision and revision != best.story:
-            candidate = evaluate(revision, best)
-            if candidate.rank() > best.rank():
-                best, polished = candidate, True
+        attempts += 1
+        log.info("本篇第 %d/%d 次创作，定向修订原稿", attempts, attempt_limit)
+        try:
+            revision = calls.send("polish", prompt)
+        except (WebReplyStalled, WebResponseInterrupted) as exc:
+            if not calls.web:
+                raise
+            calls.last_error, calls.last_error_no_retry = str(exc), True
+            log.warning("网页修订中断，保留上一次完整返回的稿件，按原检查结果处理")
+            break
+        if not revision or revision == best.story:
+            break
+        latest = evaluate(revision, best)
+        if latest.copied:
+            break
+        if latest.rank() > best.rank():
+            best, polished = latest, True
     result = best.result(calls, polished, exemplar_source=source)
-    result["studio_meta"].update(attribution)
+    result["studio_meta"].update(attribution, attempts=attempts)
     if not calls.web:
         result["studio_meta"]["api_action"] = (
             "polish" if polished else "pass_first_try" if result["ok"] else "held"

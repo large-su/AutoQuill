@@ -319,7 +319,7 @@ const TUNABLE_HINTS = {
   MAX_TOPIC_RETRY: "首答不合格时最多重试次数（默认 5）",
   MIN_ANSWER_LENGTH: "首答最短字数，低于则重试（默认 500）",
   MATERIAL_MIN_LIKES: "素材最低点赞门槛（默认 200；纯净模式同样生效）",
-  STORY_GENERATE_MAX_ATTEMPTS: "含首稿在内的尝试上限；默认 2，即首稿加一次必要修复",
+  STORY_GENERATE_MAX_ATTEMPTS: "含首稿，默认 2 次。后续按需要修订同一篇，网页还受发送上限约束。",
   CLEAN_MAX_GEN_ATTEMPTS: "含首稿在内的纯净创作上限；默认 2，即首稿加一次必要修复",
   STORY_EDITOR_ENABLE: "默认关闭。开启后每稿会额外请求全文精审；复核失败或不可用会留稿并停止发布",
 };

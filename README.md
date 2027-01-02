@@ -1,11 +1,11 @@
-﻿# AutoQuill v8.0.1
+﻿# AutoQuill v8.0.2
 
 本地的**知乎故事创作助手**：自动选题 → 阅读范文并创作新故事 → 检查后写入知乎草稿。
 一键安装，无需 Python、无需命令行。
 
 | 项目 | 内容 |
 |---|---|
-| **当前版本** | v8.0.1 |
+| **当前版本** | v8.0.2 |
 | **平台** | Windows 10 / 11（x64） |
 | **发布页** | [Releases](https://github.com/large-su/AutoQuill/releases) |
 | **变更记录** | [CHANGELOG.md](CHANGELOG.md) |
@@ -87,7 +87,7 @@ AutoQuill 在本机完成四个步骤。
 **校验安装包**（可选）：同目录的 `.sha256` 文件为安装包的 SHA256 值。
 
 ```powershell
-certutil -hashfile AutoQuill-Setup-8.0.1.exe SHA256
+certutil -hashfile AutoQuill-Setup-8.0.2.exe SHA256
 ```
 
 ---
@@ -159,7 +159,7 @@ certutil -hashfile AutoQuill-Setup-8.0.1.exe SHA256
 |---|---|---|
 | API 直调 | 速度快、稳定，可精确控制参数 | 需要 API Key |
 | Web 网页版 | 按网站提供的免费额度或账号权益使用 | 豆包 / DeepSeek / Kimi / 千问 / 腾讯元宝 / 智谱清言，需分别登录 |
-| 随机轮换 | 常规创作每篇抽取一次，审稿和修订保持本篇通道 | 两种通道均需就绪，抽到 API 时按实际用量付费 |
+| 随机轮换 | 每篇抽取一次，审稿和修订保持成稿通道。单篇任务遇元宝思考停滞且一直没有正文时，可用剩余次数在原题下改由 API 起稿 | 两种通道均需就绪，使用 API 时按实际用量付费 |
 
 ---
 

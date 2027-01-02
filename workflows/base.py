@@ -218,7 +218,11 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
             "title": title or "", "text": answer or "",
             "url": (footer or {}).get("answer_url") or url or ""})
 
-        candidate = write_candidate(self, title, answer, clean=clean)
+        return self.write_prepared(title, answer, url, on_story, clean=clean)
+
+    def write_prepared(self, title, answer, url, on_story, *, clean=False, attempts_used=0):
+        """用已选题目创作和存稿，不重复选题、打开页面或打卡。"""
+        candidate = write_candidate(self, title, answer, clean=clean, attempts_used=attempts_used)
         story, md_path = candidate.text, candidate.path
         if not story:
             self.last_failure_reason = candidate.failure_reason or "故事生成失败（模型无输出）"
@@ -240,7 +244,7 @@ class WorkflowBase(GenerationMixin, BatchGenerationMixin):
             return False
         if not clean:
             self._record_diversity(title, story, candidate.studio_meta)
-        self._record_feedback(url, title, story, md_path, mode)
+        self._record_feedback(url, title, story, md_path, "clean" if clean else "classic")
         log.info("本轮完成！")
         return True
 

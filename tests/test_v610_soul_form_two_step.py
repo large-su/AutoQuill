@@ -70,6 +70,16 @@ class WebDirectStudioTest(unittest.TestCase):
         self.assertEqual(res["disposition"], "GENERATION_FAILED")
         self.assertEqual(len(calls), 1)
 
+    def test_interruption_while_revising_keeps_the_previous_candidate(self):
+        from core.task_context import WebReplyStalled, WebResponseInterrupted
+        for exc in (WebReplyStalled("无正文"), WebResponseInterrupted("未输出完")):
+            with self.subTest(error=type(exc).__name__):
+                res, calls, _ = self.run_web(["我在桥上等他。", exc])
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["story"], "我在桥上等他。")
+                self.assertNotIn("empty_stall", res["studio_meta"])
+                self.assertEqual(len(calls), 2)
+
 
 class TropeLedgerAndDetectorRefinementsV610Test(unittest.TestCase):
     def test_trope_ledger_is_private_bounded_and_isolated_from_diversity_ledger(self):

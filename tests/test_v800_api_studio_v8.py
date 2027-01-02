@@ -224,6 +224,66 @@ class V8FiveVetoGateAndSmartRoutingTest(unittest.TestCase):
         self.assertEqual(self.api.call_count, 1)
 
 
+class ConfiguredStudioAttemptsTest(unittest.TestCase):
+    """Replay the real planned-writer sequence without documents, network or credentials."""
+
+    def run_planned(self, attempts, *replies):
+        with ExitStack() as stack:
+            enter = stack.enter_context
+            enter(patch.object(config, "LLM_MODE", "api"))
+            enter(patch.multiple(settings, STORY_GENERATE_MAX_ATTEMPTS=attempts,
+                                 STORY_QUALITY_GATE_ENABLE=True, STORY_QUALITY_V8_ENABLE=True))
+            enter(patch("core.writing_choice.current_strategy", return_value="v701"))
+            enter(patch.object(studio, "references_for", return_value=[]))
+            enter(patch.object(studio, "local_prompt_context", return_value={}))
+            enter(patch.object(studio, "_resolve_atomic_provider_pair", return_value=(None, None)))
+            self.send = enter(patch.object(studio._StudioCalls, "_api",
+                                           side_effect=["已选定开篇", *replies]))
+            result = studio.run_story_studio("有没有男主是病娇并且非常粘人的文？")
+        self.stages = [c.args[0] for c in self.send.call_args_list]
+        return result
+
+    def test_third_attempt_repairs_same_short_draft_and_gets_new_review(self):
+        short = "我把行车单推回去，她却把车钥匙攥在了手里。\n\n" * 195
+        r = self.run_planned(3, short[:3100], v8_gate(tp=6), short, v8_gate(8, 7, 8, 9, 9),
+                             GOOD_STORY, v8_gate())
+        self.assertTrue(r["ok"], r["failure_reason"])
+        self.assertEqual(r["story"], GOOD_STORY)
+        self.assertEqual(self.stages, ["plan", "draft", "review", "polish", "review", "polish", "review"])
+        prompt = self.send.call_args_list[5].args[1]
+        self.assertIn("题意兑现 7 分", prompt)
+        self.assertIn("章节不足", prompt)
+        self.assertIn(short.strip(), prompt)
+        self.assertEqual(r["studio_meta"]["attempts"], 3)
+
+    def test_one_attempt_means_no_rewrite_and_all_blockers_are_visible(self):
+        r = self.run_planned(1, "我看着他把车开出了停车场。\n\n" * 300, v8_gate(tp=7))
+        self.assertEqual(self.stages, ["plan", "draft", "review"])
+        self.assertFalse(r["ok"])
+        self.assertIn("题意兑现", r["failure_reason"])
+        self.assertIn("篇幅", r["failure_reason"])
+
+    def test_weaker_revision_does_not_consume_the_remaining_chance(self):
+        first = GOOD_STORY[:5300]
+        weaker = REVISED_STORY[:5320]
+        r = self.run_planned(3, first, v8_gate(8, 7, 7, 8, 9),
+                             weaker, v8_gate(7, 6, 7, 7, 8), GOOD_STORY, v8_gate())
+        self.assertTrue(r["ok"], r["failure_reason"])
+        self.assertEqual(self.stages.count("polish"), 2)
+        self.assertIn("旧铜钥匙", self.send.call_args_list[5].args[1])
+        self.assertNotIn("黄铜算盘", self.send.call_args_list[5].args[1])
+
+    def test_extra_attempts_stop_on_acceptance_and_respect_budget_stop(self):
+        r = self.run_planned(5, GOOD_STORY, v8_gate(tp=7), REVISED_STORY, v8_gate())
+        self.assertTrue(r["ok"])
+        self.assertEqual(self.stages.count("polish"), 1)
+        r = self.run_planned(5, GOOD_STORY, v8_gate(tp=7),
+                             llm_client.ApiBudgetExceededError("今日 API 预算上限"))
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["no_retry"])
+        self.assertEqual(self.stages.count("polish"), 1)
+
+
 class StockAiNamesAndStageCooldownTest(unittest.TestCase):
     def test_stock_ai_given_names_caught_and_solar_term_exempted(self):
         story_xiaoman = "我叫季小满。\n\n" + GOOD_STORY.replace("掌柜", "季小满")

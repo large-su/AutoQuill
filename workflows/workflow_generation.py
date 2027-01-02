@@ -20,7 +20,8 @@ class Candidate:
     audit: dict | None = None
 
 
-def write_candidate(workflow, title, answer, *, index=None, topic_tags=None, clean=False):
+def write_candidate(workflow, title, answer, *, index=None, topic_tags=None, clean=False,
+                    attempts_used=0):
     """单篇、仅生成和质量批次共享。即使未通过审核也保存候选稿，绝不在这里发布。"""
     check_cancel()
     workflow.last_studio_meta = None
@@ -37,7 +38,9 @@ def write_candidate(workflow, title, answer, *, index=None, topic_tags=None, cle
             workflow.last_failure_reason = workflow._clean_failure_reason(audit)
     elif use_studio and use_studio():
         generate = workflow.generate_story_studio
-        if topic_tags is None:
+        if attempts_used:
+            story, ok = generate(title, answer, topic_tags=topic_tags, attempts_used=attempts_used)
+        elif topic_tags is None:
             story, ok = generate(title, answer)
         else:
             story, ok = call_compatible(generate, title, answer, topic_tags=topic_tags)
@@ -176,13 +179,15 @@ class GenerationMixin:
                 is GenerationMixin.generate_story_with_retry
                 and getattr(self.generate_story, '__func__', None) is GenerationMixin.generate_story)
 
-    def generate_story_studio(self, title, answer, *, topic_tags=None):
+    def generate_story_studio(self, title, answer, *, topic_tags=None, attempts_used=0):
         from core.story_studio import run_story_studio
         if topic_tags is None:
             meta = getattr(self, 'last_topic_meta', None)
             topic_tags = meta.get("q_topics") if isinstance(meta, dict) else ()
         topic_tags = tuple(t for t in topic_tags or () if t)
         kw = {'author': getattr(self, 'author', None)}
+        if attempts_used:
+            kw['attempts_used'] = attempts_used
         if topic_tags:
             kw['topic_tags'] = topic_tags
         result = run_story_studio(title, answer, **kw)

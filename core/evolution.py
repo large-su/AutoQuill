@@ -44,6 +44,7 @@ _KEYS = (
     'MICRO_STORY_AUTO_SKIP',
     'PUBLISH_DRAFT_ORDER',
     'STORY_STUDIO_ENABLE',
+    'STORY_GENERATE_MAX_ATTEMPTS',
     'STORY_STUDIO_HYBRID_API_AUX',
     'STORY_STUDIO_MAX_POLISH_ROUNDS',
     'STORY_STUDIO_DEADLINE_SECONDS',
@@ -238,7 +239,7 @@ def _compact_studio_meta(meta):
     for key in ("polished", "review_available", "would_hold_strict"):
         if isinstance(meta.get(key), bool):
             out[key] = meta[key]
-    for key in ("web_sends", "reference_count"):
+    for key in ("web_sends", "reference_count", "attempts"):
         value = meta.get(key)
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             out[key] = value

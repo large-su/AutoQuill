@@ -109,6 +109,9 @@ class WebLLMDriver:
     read_result()；基类提供会话管理与 DOM 探测工具。
     """
 
+    # Sites with a measurable reasoning stream can bound a frozen, empty reply.
+    empty_reply_timeout = 0
+
     def __init__(self, config):
         self.config = config or {}
         self._page = None
@@ -450,6 +453,15 @@ class WebLLMDriver:
             tracker["stable"] = 0
         else:
             tracker["stable"] += 1
+        if self.empty_reply_timeout:
+            # A re-render may briefly hide the reasoning and then restore it.
+            # Only a new high-water mark buys more time. Once any reply body
+            # has appeared, a transient empty page is not a pre-draft stall.
+            if thinking > tracker.get("peak_thinking", 0):
+                tracker["peak_thinking"] = thinking
+                tracker["last_thought_at"] = now
+            if text:
+                tracker["body_seen"] = True
         facts.update(text=text, thinking_chars=thinking, generating=active, done=done)
         completed = self._generation_completed(facts, tracker)
         elapsed = now - tracker["started_at"]
@@ -468,6 +480,10 @@ class WebLLMDriver:
         elif elapsed >= limit:
             state = "failed"
             timeout_kind = "deadline"
+        elif (self.empty_reply_timeout and not tracker.get("body_seen") and "last_thought_at" in tracker
+              and now - tracker["last_thought_at"] >= self.empty_reply_timeout):
+            state = "failed"
+            timeout_kind = "stalled"
         elif text:
             state = "generating"
         elif thinking or active:
@@ -481,6 +497,9 @@ class WebLLMDriver:
                     f"{getattr(self, 'provider_name', type(self).__name__)} "
                     f"发送后 {int(elapsed)}s 内无响应（正文 0 字、思考 0 字符），已提前停止等待"
                 )
+            elif timeout_kind == "stalled":
+                err_msg = (f"{self.provider_name} 连续 {self.empty_reply_timeout} 秒"
+                           "无正文，思考也未增长，已停止等待")
             else:
                 err_msg = f"生成超时（{int(limit)}s）"
         snapshot = {
@@ -674,11 +693,12 @@ class WebLLMDriver:
         try:
             completed = self.wait_complete(max_wait=self.config.get("max_wait"))
             if not completed:
-                from web_drivers.browser_pool import WebGenerationTimeout
+                from core.task_context import WebGenerationTimeout, WebReplyStalled
                 last = self.active_generation_status() or {}
                 self._log_sanitized_timeout_diagnostics(last)
                 self._mark_session_broken()
-                raise WebGenerationTimeout(
+                error = WebReplyStalled if last.get("timeout_kind") == "stalled" else WebGenerationTimeout
+                raise error(
                     last.get("error") or "网页模型生成未在期限内完成，未采用部分回复"
                 )
             self._refresh_session_id()

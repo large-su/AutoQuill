@@ -5,6 +5,7 @@ from unittest import mock
 from web_drivers.base import WebLLMDriver
 from web_drivers.parallel import ParallelWebRunner, SlotState
 from web_drivers.browser_pool import WebLoginRequired, WorkflowCancelled, generation_activity_scope
+from web_drivers.yuanbao import YuanbaoDriver
 
 
 class _Driver(WebLLMDriver):
@@ -24,6 +25,74 @@ class _Driver(WebLLMDriver):
 
 
 class GenerationContractTests(unittest.TestCase):
+    def test_yuanbao_stalled_thinking_leaves_time_for_recovery(self):
+        from core.task_context import WebReplyStalled
+        driver = YuanbaoDriver({"poll_interval": 2, "max_wait": 600})
+        driver._page = mock.Mock()
+        driver._page.is_closed.return_value = False
+        sample = {"thinking_chars": 15820, "text": "", "generating": True}
+        driver._generation_probe = lambda: dict(sample)
+        with mock.patch("web_drivers.base.time.time", return_value=1000) as clock, \
+                mock.patch("web_drivers.base.dispatch_prompt"):
+            # A transient re-render to zero and back is not progress.
+            def advance(_):
+                clock.return_value += 30
+                sample["thinking_chars"] = 0 if clock.return_value == 1030 else 15820
+            driver._page.wait_for_timeout.side_effect = advance
+            with self.assertRaisesRegex(WebReplyStalled, "无正文"):
+                driver.generate("写作")
+        status = driver.active_generation_status()
+        self.assertEqual(status["timeout_kind"], "stalled")
+        self.assertEqual(status["elapsed"], 90)
+        self.assertTrue(driver._session_broken)
+
+    def test_yuanbao_redisplay_after_body_does_not_count_as_empty_stall(self):
+        driver = YuanbaoDriver({"max_wait": 480})
+        sample = {"thinking_chars": 1500, "text": "我握住了", "generating": True}
+        driver._generation_probe = lambda: dict(sample)
+        with mock.patch("web_drivers.base.time.time", return_value=1000) as clock:
+            self.assertEqual(driver.poll_generation()["state"], "generating")
+            sample["text"] = ""
+            clock.return_value += 120
+            self.assertNotEqual(driver.poll_generation()["state"], "failed")
+
+    def test_yuanbao_progressing_thoughts_survive_long_generation(self):
+        driver = YuanbaoDriver({"poll_interval": 2, "max_wait": 600})
+        sample = {"text": "", "generating": True}
+        driver._generation_probe = lambda: dict(sample)
+        with mock.patch("web_drivers.base.time.time", return_value=1000) as clock:
+            for i in range(4):
+                clock.return_value += 80
+                sample["thinking_chars"] = 1000 * (i + 1)
+                self.assertEqual(driver.poll_generation()["state"], "thinking")
+            sample.update(text="正文。", generating=False, done=True)
+            clock.return_value += 80
+            for _ in range(3):
+                status = driver.poll_generation()
+            self.assertEqual(status["state"], "completed")
+
+    def test_yuanbao_abrupt_dialogue_end_can_resume_or_raise_interruption(self):
+        from web_drivers.browser_pool import WebResponseInterrupted
+        driver = YuanbaoDriver({"stable_count": 2, "max_wait": 600})
+        sample = {"text": "他看了半天，脸色变了。\n\n「这", "done": True}
+        driver._generation_probe = lambda: dict(sample)
+        with mock.patch("time.monotonic", return_value=10) as clock:
+            for _ in range(3):
+                self.assertEqual(driver.poll_generation()["state"], "generating")
+            clock.return_value += 3
+            sample["text"] += "是我的。」"
+            for _ in range(3):
+                status = driver.poll_generation()
+            self.assertEqual(status["state"], "completed")
+            driver.reset_generation_poll()
+            sample["text"] = "他看了半天，脸色变了。\n\n「这"
+            for _ in range(3):
+                self.assertEqual(driver.poll_generation()["state"], "generating")
+            clock.return_value += 15
+            with self.assertRaises(WebResponseInterrupted):
+                driver.poll_generation()
+            self.assertFalse(driver._completed)
+
     def test_deepseek_growth_restarts_stability_before_parallel_completion(self):
         from web_drivers.deepseek import DeepSeekDriver
         driver = DeepSeekDriver({'url': 'https://chat.deepseek.com/', 'stable_count': 2, 'max_wait': 60})

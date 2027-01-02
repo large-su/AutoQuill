@@ -3380,26 +3380,29 @@
       ],
       "writing_code_id": "ac926840751e201415e27c0100727153729764fc1e0314d5234c73999f9b8c68",
       "provenance": "git-tag",
-      "interval_end": "2027-01-02T03:03:23+00:00"
+      "interval_end": "2027-01-02T11:04:39+08:00"
     },
     {
       "version": "8.0.1",
       "tag": "v8.0.1",
-      "commit": null,
-      "source_commit": null,
+      "commit": "18425d721983c11fc6545254ebeb08e2fde77049",
+      "source_commit": "18425d721983c11fc6545254ebeb08e2fde77049",
       "parent": "e4b849b66669795cbd1d736ef7adc448814d80b1",
       "date": "2027-01-02",
-      "released_at": "2027-01-02T03:03:23+00:00",
-      "release_time_source": "build-time-estimate",
-      "summary": "v8.0.1: 覆盖旧版前检查新版启动，修复更新失败后无提示的问题",
+      "released_at": "2027-01-02T11:04:39+08:00",
+      "release_time_source": "git-commit",
+      "summary": "v8.0.1: 覆盖旧版前检查新版启动，修复更新失败后无提示的问题；fix: 更新重启受阻时提示原因并阻止重复安装已拦截的包；ci: 补齐 Linux 无头浏览器，统一 Windows 测试路径并回收模拟排班线程",
       "summaries": [
-        "v8.0.1: 覆盖旧版前检查新版启动，修复更新失败后无提示的问题"
+        "v8.0.1: 覆盖旧版前检查新版启动，修复更新失败后无提示的问题",
+        "fix: 更新重启受阻时提示原因并阻止重复安装已拦截的包",
+        "ci: 补齐 Linux 无头浏览器，统一 Windows 测试路径并回收模拟排班线程"
       ],
-      "changed_file_count": 20,
+      "changed_file_count": 21,
       "changed_files": [
         ".github/workflows/test.yml",
         "CHANGELOG.md",
         "README.md",
+        "core/evolution_history.json",
         "core/update_host.ps1",
         "core/update_stage.py",
         "core/version.py",
@@ -3421,6 +3424,52 @@
       "change_kind": "engineering",
       "writing_files_changed": [],
       "writing_code_id": "ac926840751e201415e27c0100727153729764fc1e0314d5234c73999f9b8c68",
+      "provenance": "git-tag",
+      "interval_end": "2027-01-02T06:13:18+00:00"
+    },
+    {
+      "version": "8.0.2",
+      "tag": "v8.0.2",
+      "commit": null,
+      "source_commit": null,
+      "parent": "18425d721983c11fc6545254ebeb08e2fde77049",
+      "date": "2027-01-02",
+      "released_at": "2027-01-02T06:13:18+00:00",
+      "release_time_source": "build-time-estimate",
+      "summary": "v8.0.2: 修复常规创作次数失效和元宝长时间空稿停滞",
+      "summaries": [
+        "v8.0.2: 修复常规创作次数失效和元宝长时间空稿停滞"
+      ],
+      "changed_file_count": 20,
+      "changed_files": [
+        "CHANGELOG.md",
+        "README.md",
+        "config/story.py",
+        "core/evolution.py",
+        "core/story_studio.py",
+        "core/task_context.py",
+        "core/version.py",
+        "docs/WRITING-STRATEGY.md",
+        "installer/AutoQuill.iss",
+        "tests/test_v610_soul_form_two_step.py",
+        "tests/test_v800_api_studio_v8.py",
+        "tests/test_web_generation_contract.py",
+        "tests/test_writing_choice.py",
+        "web_drivers/base.py",
+        "web_drivers/yuanbao.py",
+        "webui/static/app.js",
+        "webui/static/index.html",
+        "workflows/base.py",
+        "workflows/runner.py",
+        "workflows/workflow_generation.py"
+      ],
+      "change_kind": "mixed",
+      "writing_files_changed": [
+        "config/story.py",
+        "core/story_studio.py",
+        "workflows/workflow_generation.py"
+      ],
+      "writing_code_id": "64c230fb631a02d14cfa8b9e18ea49d04e4b52838fd56365bb4483e4f7fc9f86",
       "provenance": "working-tree",
       "pending": true,
       "interval_end": null

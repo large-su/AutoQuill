@@ -212,7 +212,7 @@ class TaskRunner:
                 control["used_web"] = True
             self._preflight(channel)
             log.info("本篇创作 %s / %s", strategy, channel)
-            yield
+            yield event
 
     @staticmethod
     def _inventory_skip(limit):
@@ -412,8 +412,12 @@ class TaskRunner:
                 log.info("\n%s\n%s · 第 %d/%d 轮\n%s",
                          "=" * 50, label, rnd, rounds, "=" * 50)
             try:
-                with self._article_scope() if self._article_scope else nullcontext():
+                with self._article_scope() if self._article_scope else nullcontext() as event:
                     succeeded = run_round(on_extracted=self._extracted, on_story=on_story)
+                meta = getattr(wf, "last_studio_meta", None)
+                if (not succeeded and self._article_scope and not clean and isinstance(meta, dict)
+                        and meta.get("empty_stall") and meta.get("channel") == "web"):
+                    succeeded = self._retry_empty_web_draft(wf, meta["strategy"], event, on_story)
                 if succeeded:
                     success += 1
                 elif wf.last_failure_reason:
@@ -436,6 +440,20 @@ class TaskRunner:
         if not success and last_error is not None:
             raise RuntimeError(f"{label}未完成：{last_error}") from last_error
         return success > 0
+
+    def _retry_empty_web_draft(self, wf, strategy, event, on_story):
+        """仅随机通道。网页尝试已退出，原题另起一次独立的 API 尝试。"""
+        from core.llm_route import route_scope
+        from core.writing_choice import strategy_scope
+        from web_drivers import release_owned_browser
+        _check_cancel()
+        release_owned_browser(web=True, browser=False)
+        ctx = self.last_context
+        with route_scope("api", event=event), strategy_scope(strategy):
+            self._preflight("api")
+            _check_cancel()
+            log.info("随机通道：网页停滞且未成稿，原题保留 %s，使用剩余创作次数从 API 起稿", strategy)
+            return wf.write_prepared(ctx["title"], ctx["answer"], ctx["url"], on_story, attempts_used=1)
 
     def report_progress(self, text, pct=None):
         """旧页面仍可从日志解析进度，轮询只能看到当前任务的进度。"""

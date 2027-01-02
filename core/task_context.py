@@ -48,6 +48,10 @@ class WebGenerationTimeout(WebInteractionError):
     """The website produced no timely response or exceeded the generation deadline."""
 
 
+class WebReplyStalled(WebGenerationTimeout):
+    """A confirmed web request stopped making progress before any body arrived."""
+
+
 _legacy_hook = None
 _unset = object()
 _cancel = ContextVar("web_cancel_scope", default=_unset)

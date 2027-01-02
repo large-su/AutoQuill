@@ -236,6 +236,78 @@ class ArticleRouteTest(IsolatedWritingTest):
         self.login.assert_not_called()
         dispatch.assert_not_called()
 
+    def test_random_empty_web_stall_reuses_material_once_under_a_fresh_api_route(self):
+        from core import story_studio as studio
+        from core.task_context import WebReplyStalled
+        from tests.test_v800_api_studio_v8 import GOOD_STORY, v8_gate
+        wf = ZhihuWorkflow(interactive=False)
+        self.draw.side_effect = [("v730", "web")]
+        self.enter(patch("workflows.zhihu.ZhihuWorkflow", return_value=wf))
+        select = self.enter(patch.object(wf, "_classic_material", return_value=("题目", "答复", {}, "url")))
+        checkin = self.enter(patch.object(wf, "maybe_checkin_interact"))
+        self.enter(patch.object(wf, "_record_diversity"))
+        self.enter(patch.object(wf, "_record_feedback"))
+        saved = {}
+
+        def save_story(_story):
+            saved.update(wf.last_studio_meta)
+            return "稿件.md"
+
+        save = self.enter(patch.object(wf, "save_story_file", side_effect=save_story))
+        publish = self.enter(patch.object(wf, "publish", return_value=True))
+        self.enter(patch.object(settings, "STORY_GENERATE_MAX_ATTEMPTS", 2))
+        self.enter(patch.object(studio, "references_for", return_value=[]))
+        self.enter(patch.object(studio, "local_prompt_context", return_value={}))
+        self.enter(patch.object(studio, "_resolve_atomic_provider_pair", return_value=(None, None)))
+
+        def web(*args):
+            self.observe()
+            raise WebReplyStalled("思考停滞，正文为零")
+
+        def api(stage, prompt, **kwargs):
+            if stage == "review":
+                return v8_gate()
+            self.observe()
+            return GOOD_STORY
+
+        self.enter(patch.object(studio._StudioCalls, "_web", side_effect=web))
+        self.enter(patch.object(studio._StudioCalls, "_api", side_effect=api))
+        result = self.run_task("single")
+        self.assertEqual(result["state"], "done", result["message"])
+        self.assertEqual(self.seen, [("v730", "web"), ("v730", "api")])
+        self.assertEqual(self.draw.call_count, 1)
+        self.assertEqual(saved["channel"], "api")
+        self.assertEqual(saved["attempts"], 2)
+        self.assertEqual([c.args[0] for c in self.record.call_args_list], ["web", "api"])
+        select.assert_called_once()
+        checkin.assert_called_once()
+        save.assert_called_once()
+        publish.assert_called_once_with(GOOD_STORY, "题目", "url", "稿件.md")
+
+    def test_fixed_web_or_no_spare_attempt_never_falls_back(self):
+        from core import story_studio as studio
+        from core.task_context import WebReplyStalled
+        wf = ZhihuWorkflow(interactive=False)
+        self.draw.side_effect = [("v730", "web")]
+        self.enter(patch("workflows.zhihu.ZhihuWorkflow", return_value=wf))
+        self.enter(patch.object(wf, "_classic_material", return_value=("题目", "答复", {}, "url")))
+        self.enter(patch.object(wf, "maybe_checkin_interact"))
+        publish = self.enter(patch.object(wf, "publish"))
+        self.enter(patch.object(studio, "references_for", return_value=[]))
+        self.enter(patch.object(studio, "local_prompt_context", return_value={}))
+        self.enter(patch.object(studio._StudioCalls, "_web", side_effect=WebReplyStalled("网页停滞")))
+        api = self.enter(patch.object(studio._StudioCalls, "_api"))
+        for mixed, limit in [(False, 3), (True, 1)]:
+            with self.subTest(mixed=mixed), patch.multiple(
+                    config, RANDOM_WRITING_CHANNEL=mixed, LLM_MODE="web", WRITING_STRATEGY="v730"
+            ), patch.object(settings, "STORY_GENERATE_MAX_ATTEMPTS", limit):
+                result = self.run_task("single")
+                self.assertIn("网页停滞", result["message"])
+                self.assertEqual(result["state"], "error")
+                self.assertTrue(result["no_retry"])
+        api.assert_not_called()
+        publish.assert_not_called()
+
     def test_real_batch_orchestration_records_each_concrete_pair(self):
         wf = ZhihuWorkflow()
         materials = [{"title": f"题{i}", "answer": "参考", "url": f"https://www.zhihu.com/question/{i}"}
